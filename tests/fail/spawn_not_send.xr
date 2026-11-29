@@ -1,0 +1,9 @@
+struct Handle {
+    p: *u8
+}
+
+fn main() {
+    let h = Handle { p: 0 as *u8 }
+    let t = spawn move { let x = h }
+}
+// error: this closure cannot run on another thread: it uses `h` (a `Handle`), and `Handle` has the field `p`: a raw pointer `*u8`; if `Handle` is in fact safe to move between threads, say so with `unsafe impl Send for Handle {}`

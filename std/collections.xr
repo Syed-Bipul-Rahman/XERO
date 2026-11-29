@@ -791,3 +791,8 @@ impl<K, V> Iterator for TreeValues<K, V> {
         }
     }
 }
+
+// A VecDeque owns its elements: it is as thread-safe as they are.
+unsafe impl<T: Send> Send for VecDeque<T> {}
+
+unsafe impl<T: Sync> Sync for VecDeque<T> {}

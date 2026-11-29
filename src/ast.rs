@@ -166,6 +166,8 @@ pub struct ImplDecl {
     /// `type Item = T`
     pub assoc_types: Vec<(Ident, TypeExpr)>,
     pub drop: Option<Block>,
+    /// `unsafe impl`: for `Send` and `Sync`, which the compiler cannot check.
+    pub is_unsafe: bool,
     pub span: Span,
 }
 

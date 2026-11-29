@@ -1,0 +1,36 @@
+// Send and Sync: what may go to another thread, and opting in with
+// unsafe impl.
+
+import std.sync.{Mutex, Atomic}
+
+struct Counter {
+    p: *i64
+}
+// we promise to only use it under the mutex
+unsafe impl Send for Counter {}
+
+fn main() {
+    let total = Atomic.new(0i64)
+    let m: Mutex<Vec<i32>> = Mutex.new(Vec.new())
+    let words = vec_of()
+    {
+        let a = spawn { total.fetch_add(10)
+            m.lock().get_mut().push(1) }
+        let b = spawn { total.fetch_add(words.len() as i64) }
+    }
+    println(total.load())
+    let c = Counter { p: 0 as *i64 }
+    let t = spawn move { let x = c
+        1 }
+    println(t.join())
+}
+
+fn vec_of() -> Vec<String> {
+    let mut v: Vec<String> = Vec.new()
+    v.push(String.from("a"))
+    v
+}
+
+// output:
+// 11
+// 1

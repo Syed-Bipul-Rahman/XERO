@@ -1,0 +1,11 @@
+struct Shared {
+    p: *i32
+}
+
+fn takes<T: Send>(x: T) {}
+
+fn main() {
+    let v: Vec<Shared> = Vec.new()
+    takes(v)
+}
+// error: `Vec<Shared>` cannot be sent to another thread: `Vec<Shared>` holds `Shared`, and `Shared` has the field `p`: a raw pointer `*i32`; if `Shared` is in fact safe to move between threads, say so with `unsafe impl Send for Shared {}` (`Send` is required by `T: Send`)

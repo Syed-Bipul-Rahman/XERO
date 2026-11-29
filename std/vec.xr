@@ -389,3 +389,8 @@ impl<T: Clone> Clone for Vec<T> {
         v
     }
 }
+
+// A Vec owns its elements: it is as thread-safe as they are.
+unsafe impl<T: Send> Send for Vec<T> {}
+
+unsafe impl<T: Sync> Sync for Vec<T> {}

@@ -1,0 +1,8 @@
+struct A {
+    x: i32
+}
+
+impl Send for A {}
+
+fn main() {}
+// error: `Send` is implemented automatically for types whose parts are `Send`; for a type it cannot check (one built on raw pointers), write `unsafe impl Send for ...` after making sure it is thread-safe

@@ -1,0 +1,19 @@
+import std.mem
+
+// a counter shared through a raw pointer, with no synchronization
+struct Shared {
+    p: *i64
+}
+
+impl Shared {
+    fn bump(&self) {
+        unsafe { *self.p = *self.p + 1 }
+    }
+}
+
+fn main() {
+    let s = Shared { p: unsafe { mem.alloc<i64>(1) } }
+    let t = spawn { s.bump() }
+    s.bump()
+}
+// error: this closure cannot run on another thread: it uses `s` (a `&Shared`), and `&Shared` needs `Shared` to be `Sync`, and `Shared` has the field `p`: a raw pointer `*i64`; if `Shared` is in fact safe to share between threads, say so with `unsafe impl Sync for Shared {}`

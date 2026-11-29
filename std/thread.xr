@@ -36,7 +36,8 @@ pub struct Thread<T, F> {
 }
 
 /// Start `f` on a new thread. `spawn { ... }` is shorthand for `thread.start(|| ...)`.
-pub fn start<T, F: FnOnce() -> T>(f: F) -> Thread<T, F> {
+/// What `f` captures and what it returns must be `Send`.
+pub fn start<T: Send, F: Send + FnOnce() -> T>(f: F) -> Thread<T, F> {
     unsafe {
         let out = mem.alloc<Option<T>>(1)
         ptr_write(out, None)

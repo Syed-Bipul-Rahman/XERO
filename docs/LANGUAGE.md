@@ -251,6 +251,38 @@ data race is a compile error (section 11).
   struct with a `drop` block holding references) keeps those borrows until
   it is destroyed, and must be destroyed before the data it borrows.
 
+### Send and Sync
+
+What a thread takes must be safe to use there. A value is `Send` when it can
+move to another thread, and `Sync` when threads can use it through shared
+references at once (`&T` is `Send` exactly when `T` is `Sync`; `&mut T` when
+`T` is `Send`). The compiler decides both from a type's parts: numbers,
+`bool`, `str`, and structs, enums, tuples, arrays and closures made of `Send`
+(`Sync`) parts are `Send` (`Sync`). Raw pointers and `dyn` objects are
+neither, since the compiler cannot see what they reach.
+
+`spawn` (and `thread.start`) requires what the block uses, and what it
+returns, to be `Send`; a generic function can require it too (`T: Send`).
+The standard library's own types built on raw pointers state their thread
+safety: `Vec`, `Box`, `String`, the collections and `Mutex<T>` are `Send`
+when `T` is (and `Sync` when it is, or always for `Mutex`); `Channel`,
+`Atomic` and `AtomicBool` are made to be shared.
+
+A type of your own built on raw pointers that you have made thread-safe says
+so with `unsafe impl`, the one place the compiler trusts you instead:
+
+```xero
+struct Counter {
+    p: *i64    // only touched through atomic operations
+}
+
+unsafe impl Send for Counter {}
+unsafe impl Sync for Counter {}
+```
+
+Without it, `spawn { counter.bump() }` is an error that names the variable
+and the raw pointer field that make it unsafe.
+
 ## 5. Functions and methods
 
 ```xero

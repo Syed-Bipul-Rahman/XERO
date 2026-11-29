@@ -271,6 +271,13 @@ impl Parser {
                 let alias = if self.eat_kw(Kw::As) { Some(self.ident()?) } else { None };
                 ItemKind::Import(Import { path, names, alias })
             }
+            Tok::Kw(Kw::Unsafe) if matches!(self.peek_at(1), Tok::Kw(Kw::Impl)) => {
+                // `unsafe impl Send for T {}`: the author vouches for it
+                self.bump();
+                let mut i = self.impl_decl()?;
+                i.is_unsafe = true;
+                ItemKind::Impl(i)
+            }
             Tok::Kw(Kw::Fn | Kw::Unsafe | Kw::Export) => ItemKind::Fn(self.fn_decl()?),
             Tok::Kw(Kw::Async) if matches!(self.peek_at(1), Tok::Kw(Kw::Fn)) => {
                 ItemKind::Fn(self.fn_decl()?)
@@ -693,6 +700,7 @@ impl Parser {
             methods,
             assoc_types,
             drop,
+            is_unsafe: false,
             span: start.to(self.prev_span()),
         })
     }

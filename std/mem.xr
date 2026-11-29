@@ -121,3 +121,8 @@ impl<T: Clone> Clone for Box<T> {
         Box.new(self.get().clone())
     }
 }
+
+// A Box owns its value: it is as thread-safe as the value.
+unsafe impl<T: Send> Send for Box<T> {}
+
+unsafe impl<T: Sync> Sync for Box<T> {}

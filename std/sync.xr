@@ -275,3 +275,24 @@ impl AtomicBool {
         unsafe { atomic_swap(&self.value as *u8, value as u8) != 0 }
     }
 }
+
+// ------------------------------------------------------- thread safety
+
+// A Mutex hands out its value to one thread at a time: shareable whenever
+// the value can move between threads.
+unsafe impl<T: Send> Send for Mutex<T> {}
+
+unsafe impl<T: Send> Sync for Mutex<T> {}
+
+// A guard must be dropped (unlocked) by the thread that locked.
+unsafe impl<T: Sync> Sync for MutexGuard<T> {}
+
+// A Channel moves values from one thread to another.
+unsafe impl<T: Send> Send for Channel<T> {}
+
+unsafe impl<T: Send> Sync for Channel<T> {}
+
+// Atomics are made to be shared.
+unsafe impl<T> Send for Atomic<T> {}
+
+unsafe impl<T> Sync for Atomic<T> {}

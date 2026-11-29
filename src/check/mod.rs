@@ -231,6 +231,8 @@ pub struct ImplDef {
     pub assoc: Vec<(Ident, TypeExpr)>,
     pub methods: HashMap<String, FnId>,
     pub drop_fn: Option<FnId>,
+    /// `unsafe impl` (only for `Send` and `Sync`).
+    pub is_unsafe: bool,
     pub span: Span,
 }
 
@@ -319,6 +321,9 @@ pub struct Checker {
     pub panic_on_checks: bool,
     /// Check `+`, `-` and `*` on integers for overflow (outside std).
     pub overflow_checks: bool,
+    /// `Send`/`Sync` answers, and the questions being answered (for cycles).
+    auto_cache: HashMap<(Ty, bool), bool>,
+    auto_stack: Vec<(Ty, bool)>,
     /// The symbol of the prelude's `panic`, for run-time checks that fail.
     pub panic_fn: Option<String>,
     queue: VecDeque<(FnKey, String)>,
@@ -356,6 +361,8 @@ pub struct Checker {
 pub struct ClosureDef {
     /// Types of the captured values (the closure's environment struct).
     pub fields: Vec<Ty>,
+    /// The captured variables' names (for messages).
+    pub names: Vec<String>,
     pub params: Vec<Ty>,
     pub ret: Ty,
     /// Symbol of the generated function `(env, params...) -> ret`.
@@ -389,6 +396,8 @@ impl Checker {
             diags: Vec::new(),
             instances: HashMap::new(),
             panic_fn: None,
+            auto_cache: HashMap::new(),
+            auto_stack: Vec::new(),
             overflow_checks: false,
             panic_on_checks: true,
             queue: VecDeque::new(),
@@ -1255,12 +1264,30 @@ impl Checker {
             assoc: decl.assoc_types,
             methods,
             drop_fn,
+            is_unsafe: decl.is_unsafe,
             span: decl.span,
         });
     }
 
     fn validate_impls(&mut self) {
+        let send = self.prelude_trait("Send");
+        let sync = self.prelude_trait("Sync");
         for iid in 0..self.impls.len() {
+            let span = self.impls[iid].span;
+            let tid = self.impls[iid].trait_id;
+            let marker = tid.is_some() && (tid == send || tid == sync);
+            if self.impls[iid].is_unsafe && !marker {
+                self.error(Diagnostic::new(
+                    span,
+                    "`unsafe impl` is only for `Send` and `Sync`, which the compiler cannot check",
+                ));
+                continue;
+            }
+            if marker && !self.impls[iid].is_unsafe {
+                let n = self.traits[tid.unwrap() as usize].name.clone();
+                self.error(Diagnostic::new(span, format!("`{n}` is implemented automatically for types whose parts are `{n}`; for a type it cannot check (one built on raw pointers), write `unsafe impl {n} for ...` after making sure it is thread-safe")));
+                continue;
+            }
             let Some(tid) = self.impls[iid].trait_id else {
                 continue;
             };
@@ -2099,6 +2126,24 @@ impl Checker {
                 {
                     let tys = self.ty_str(a);
                     let tname = self.trait_str(tid, &targs);
+                    // thread safety: say which part is not, and why
+                    let send = self.prelude_trait("Send") == Some(tid);
+                    if send || self.prelude_trait("Sync") == Some(tid) {
+                        let why = self.auto_why(a, send);
+                        let what = if matches!(a, Ty::Closure(_)) {
+                            "this closure cannot run on another thread".to_string()
+                        } else if send {
+                            format!("`{tys}` cannot be sent to another thread")
+                        } else {
+                            format!("`{tys}` cannot be shared between threads")
+                        };
+                        let tail = if matches!(a, Ty::Closure(_)) {
+                            String::new()
+                        } else {
+                            format!(" (`{tname}` is required by `{}: {tname}`)", g.name.name)
+                        };
+                        return Err(Diagnostic::new(span, format!("{what}: {why}{tail}")));
+                    }
                     return Err(Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name)));
                 }
                 if let Some((name, want, have)) =
@@ -2721,9 +2766,153 @@ impl Checker {
 
     /// Traits the compiler implements itself: `Future` for the futures of
     /// `async fn`s, and `Copy` for the copy types.
-    fn is_future_frame(&self, t: &Ty, tid: TraitId) -> bool {
-        (matches!(t, Ty::Frame(_)) && self.prelude_trait("Future") == Some(tid))
-            || (self.prelude_trait("Copy") == Some(tid) && self.is_copy(t))
+    fn is_future_frame(&mut self, t: &Ty, tid: TraitId) -> bool {
+        if matches!(t, Ty::Frame(_)) && self.prelude_trait("Future") == Some(tid) {
+            return true;
+        }
+        if self.prelude_trait("Copy") == Some(tid) {
+            return self.is_copy(t);
+        }
+        if self.prelude_trait("Send") == Some(tid) {
+            return self.auto_trait(t, true);
+        }
+        if self.prelude_trait("Sync") == Some(tid) {
+            return self.auto_trait(t, false);
+        }
+        false
+    }
+
+    /// Is `t` `Send` (`send`) or `Sync`? An `unsafe impl` says so; otherwise
+    /// a type is when all its parts are. Raw pointers and trait objects are
+    /// neither. A type that refers back to itself is assumed to be, at that
+    /// point (the usual rule for such cycles).
+    pub fn auto_trait(&mut self, t: &Ty, send: bool) -> bool {
+        let key = (t.clone(), send);
+        if let Some(&r) = self.auto_cache.get(&key) {
+            return r;
+        }
+        if self.auto_stack.contains(&key) {
+            return true;
+        }
+        self.auto_stack.push(key.clone());
+        let name = if send { "Send" } else { "Sync" };
+        let explicit = match self.prelude_trait(name) {
+            Some(tid) => self.find_trait_impl(t, tid).is_some(),
+            None => false,
+        };
+        let r = explicit || self.auto_parts(t, send);
+        self.auto_stack.pop();
+        if self.auto_stack.is_empty() {
+            self.auto_cache.insert(key, r);
+        }
+        r
+    }
+
+    /// Why `t` is not `Send` (`send`) or `Sync`: the first part that is
+    /// not, down to the raw pointer or trait object, and how to fix it.
+    pub fn auto_why(&mut self, t: &Ty, send: bool) -> String {
+        let ts = self.ty_str(t);
+        let tr = if send { "Send" } else { "Sync" };
+        match t {
+            Ty::Ptr(_) => format!("`{ts}` is a raw pointer, which the compiler cannot check"),
+            Ty::Dyn(_) => format!("`{ts}` is a trait object, which may hold anything"),
+            Ty::Ref(inner, m) => {
+                let inner_send = send && *m;
+                let is = if inner_send { "Send" } else { "Sync" };
+                let rest = self.auto_why(inner, inner_send);
+                format!(
+                    "`{ts}` needs `{}` to be `{is}`, and {rest}",
+                    self.ty_str(inner)
+                )
+            }
+            Ty::Closure(id) => {
+                let c = &self.closures[*id as usize];
+                let parts: Vec<(String, Ty)> = c
+                    .names
+                    .iter()
+                    .cloned()
+                    .zip(c.fields.iter().cloned())
+                    .collect();
+                for (n, f) in parts {
+                    if !self.auto_trait(&f, send) {
+                        let why = self.auto_why(&f, send);
+                        return format!("it uses `{n}` (a `{}`), and {why}", self.ty_str(&f));
+                    }
+                }
+                format!("`{ts}` is not `{tr}`")
+            }
+            Ty::Array(e, _) | Ty::Slice(e) => self.auto_why(&e.clone(), send),
+            Ty::Tuple(es) => {
+                for e in es.clone() {
+                    if !self.auto_trait(&e, send) {
+                        return self.auto_why(&e, send);
+                    }
+                }
+                format!("`{ts}` is not `{tr}`")
+            }
+            Ty::Adt(id, args) => {
+                // a generic argument first (`Vec<Shared>`: the `Shared`)
+                for a in args.clone() {
+                    if !self.auto_trait(&a, send) {
+                        let why = self.auto_why(&a, send);
+                        return format!("`{ts}` holds `{}`, and {why}", self.ty_str(&a));
+                    }
+                }
+                let a = &self.adts[*id as usize];
+                let names = a.field_names();
+                let fields: Vec<Ty> = a.fields.iter().map(|f| f.subst(args)).collect();
+                let name = a.name.clone();
+                for (i, f) in fields.iter().enumerate() {
+                    if !self.auto_trait(f, send) {
+                        let field = names.get(i).cloned().unwrap_or_else(|| i.to_string());
+                        let inner = match f {
+                            Ty::Ptr(_) => format!("a raw pointer `{}`", self.ty_str(f)),
+                            Ty::Dyn(_) => format!("a trait object `{}`", self.ty_str(f)),
+                            _ => self.auto_why(f, send),
+                        };
+                        return format!("`{name}` has the field `{field}`: {inner}; if `{name}` is in fact safe to {} between threads, say so with `unsafe impl {tr} for {name} {{}}`", if send { "move" } else { "share" });
+                    }
+                }
+                format!("`{ts}` is not `{tr}`")
+            }
+            _ => format!("`{ts}` is not `{tr}`"),
+        }
+    }
+
+    fn auto_parts(&mut self, t: &Ty, send: bool) -> bool {
+        match t {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Never | Ty::Str | Ty::FnPtr(..) => true,
+            // `&T` lets another thread read `T`: `T` must be `Sync`; `&mut T`
+            // moves access to `T` itself
+            Ty::Ref(inner, m) => {
+                if send && *m {
+                    self.auto_trait(inner, true)
+                } else {
+                    self.auto_trait(inner, false)
+                }
+            }
+            Ty::Ptr(_) | Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_) => false,
+            Ty::Array(e, _) | Ty::Slice(e) => self.auto_trait(e, send),
+            Ty::Tuple(ts) => ts.clone().iter().all(|e| self.auto_trait(e, send)),
+            Ty::Closure(id) => {
+                let fs = self.closures[*id as usize].fields.clone();
+                fs.iter().all(|e| self.auto_trait(e, send))
+            }
+            Ty::Frame(id) => {
+                let ps = self.frames[*id as usize].params.clone();
+                ps.iter().all(|e| self.auto_trait(e, send))
+            }
+            Ty::Adt(id, args) => {
+                let a = &self.adts[*id as usize];
+                let parts: Vec<Ty> = a
+                    .fields
+                    .iter()
+                    .chain(a.variants.iter().flatten())
+                    .map(|f| f.subst(args))
+                    .collect();
+                parts.iter().all(|e| self.auto_trait(e, send))
+            }
+        }
     }
 
     // ------------------------------------------------------- trait objects

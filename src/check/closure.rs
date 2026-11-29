@@ -284,6 +284,7 @@ impl FnCx<'_> {
                 let id = self.ck.closures.len() as u32;
                 self.ck.closures.push(ClosureDef {
                     fields: Vec::new(),
+                    names: Vec::new(),
                     params: Vec::new(),
                     ret: Ty::unit(),
                     fn_name: String::new(),
@@ -320,6 +321,7 @@ impl FnCx<'_> {
             };
             self.ck.closures[cid as usize] = ClosureDef {
                 fields: fields.clone(),
+                names: caps.iter().map(|(n, _, _)| n.clone()).collect(),
                 params: ptys.clone(),
                 ret: declared_ret.clone().unwrap_or(Ty::unit()),
                 fn_name: fn_name.clone(),
