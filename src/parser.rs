@@ -7,6 +7,9 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{Kw, Tok, Token};
 
+/// The error for `await` used as a prefix (it goes after the future).
+const AWAIT_IS_POSTFIX: &str = "`await` goes after the future it waits for: write `future.await` (inside an `async fn` or `async` block)";
+
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
@@ -313,11 +316,14 @@ impl Parser {
                 let value = self.expr()?;
                 ItemKind::Static { name, mutable, ty, value }
             }
-            Tok::Kw(k @ (Kw::Async | Kw::Spawn | Kw::Await)) => {
-                return self.err(format!(
-                    "`{}` is reserved for Xero's concurrency model and not yet implemented in this compiler version",
-                    crate::lexer::kw_name(k)
-                ))
+            Tok::Kw(Kw::Async) => {
+                return self.err("`async` blocks are expressions; at module level, write an `async fn`")
+            }
+            Tok::Kw(Kw::Spawn) => {
+                return self.err("`spawn { ... }` is an expression; use it inside a function body")
+            }
+            Tok::Kw(Kw::Await) => {
+                return self.err(AWAIT_IS_POSTFIX)
             }
             t => return self.err(format!("expected an item (fn, struct, enum, trait, impl, import, ...), found {}", t.describe())),
         };
@@ -1048,7 +1054,7 @@ impl Parser {
             }
             return self.err(match k {
                 Kw::Async => "`async fn` items must be declared at module level".to_string(),
-                Kw::Spawn | Kw::Await => format!("`{what}` is reserved for Xero's concurrency model and not yet implemented in this compiler version"),
+                Kw::Await => AWAIT_IS_POSTFIX.to_string(),
                 Kw::Own => "`own` is reserved; ownership is the default for every binding".to_string(),
                 _ => format!("`{what}` items must be declared at module level"),
             });
@@ -1606,12 +1612,7 @@ impl Parser {
                     is_async: true,
                 }))
             }
-            Tok::Kw(k @ Kw::Await) => {
-                return self.err(format!(
-                    "`{}` is reserved for Xero's concurrency model and not yet implemented in this compiler version",
-                    crate::lexer::kw_name(k)
-                ))
-            }
+            Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
             t => return self.err(format!("expected an expression, found {}", t.describe())),
         };
         Ok(Expr {

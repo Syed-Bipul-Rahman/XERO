@@ -1,0 +1,10 @@
+async fn one() -> i32 {
+    1
+}
+
+async fn two() -> i32 {
+    await one()
+}
+
+fn main() {}
+// error: `await` goes after the future it waits for

@@ -31,7 +31,7 @@ that are reserved but not implemented yet are marked **(reserved)**.
 | Control flow | `if` `else` `match` `for` `while` `loop` `break` `continue` |
 | Types | `struct` `enum` `trait` `impl` `type` `where` `extends` |
 | Ownership | `own` (reserved) `borrow` `move` `copy` `drop` `unsafe` |
-| Concurrency | `spawn` · `async` `await` (reserved) |
+| Concurrency | `spawn` `async` `await` |
 | Errors | `try` `catch` `throw` |
 | Literals | `true` `false` |
 | Misc | `as` `in` `is` `self` `Self` |
