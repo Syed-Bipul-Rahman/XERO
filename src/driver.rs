@@ -42,6 +42,8 @@ pub struct Options {
     pub packages: Vec<(String, PathBuf)>,
     /// Source appended to the root file (the test runner's `main`).
     pub root_suffix: Option<String>,
+    /// Emit debug information (`-g`).
+    pub debug: bool,
 }
 
 impl Options {
@@ -224,6 +226,7 @@ fn sys_target_module(target: &TargetInfo) -> String {
             ("EXECVE", 59, 221),
             ("WAIT4", 61, 260),
             ("PPOLL", 271, 73),
+            ("RT_SIGACTION", 13, 134),
         ];
         s.push('\n');
         for (n, a, b) in nrs {
@@ -232,6 +235,49 @@ fn sys_target_module(target: &TargetInfo) -> String {
                 if x86 { a } else { b }
             ));
         }
+    }
+    // `file_stat(path, out)`: out[0] = 1 file, 2 directory, 3 other;
+    // out[1] = size; out[2] = modification time in ns since 1970.
+    // Returns -errno on failure.
+    match os {
+        "linux" => s.push_str(
+            "\npub unsafe fn file_stat(path: *u8, out: *u64) -> i32 {\n\
+             \x20   // statx: the same layout on every architecture\n\
+             \x20   let mut buf = [0u64; 32]\n\
+             \x20   let p = &mut buf as *u64\n\
+             \x20   let r = syscall(SYS_STATX, -100i32, path, 0, 0x7ff, p) as i32\n\
+             \x20   if r < 0 {\n        return r\n    }\n\
+             \x20   let mode = (*(((p as *u8) + 28) as *u16)) as u32 & 0xF000\n\
+             \x20   *out = if mode == 0x8000 { 1 } else if mode == 0x4000 { 2 } else { 3 }\n\
+             \x20   *(out + 1) = *(p + 5)\n\
+             \x20   let sec = *(p + 14) as i64\n\
+             \x20   let nsec = *((p + 15) as *u32) as u64\n\
+             \x20   *(out + 2) = if sec < 0 { 0 } else { (sec as u64) * 1000000000 + nsec }\n\
+             \x20   0\n}\n",
+        ),
+        "macos" => {
+            // struct stat with 64-bit inodes: mode u16 at 4, mtime at 48, size at 96
+            let f = if target_arch(target) == "x86_64" {
+                "stat64"
+            } else {
+                "stat"
+            };
+            s.push_str(&format!(
+                "\nunsafe fn {f}(path: *u8, buf: *u8) -> i32\n\n\
+                 pub unsafe fn file_stat(path: *u8, out: *u64) -> i32 {{\n\
+                 \x20   let mut buf = [0u64; 24]\n\
+                 \x20   let b = &mut buf as *u64 as *u8\n\
+                 \x20   if {f}(path, b) < 0 {{\n        return 0 - errno()\n    }}\n\
+                 \x20   let mode = (*((b + 4) as *u16)) as u32 & 0xF000\n\
+                 \x20   *out = if mode == 0x8000 {{ 1 }} else if mode == 0x4000 {{ 2 }} else {{ 3 }}\n\
+                 \x20   *(out + 1) = *((b + 96) as *u64)\n\
+                 \x20   let sec = *((b + 48) as *i64)\n\
+                 \x20   let nsec = *((b + 56) as *i64)\n\
+                 \x20   *(out + 2) = if sec < 0 {{ 0 }} else {{ (sec as u64) * 1000000000 + (nsec as u64) }}\n\
+                 \x20   0\n}}\n"
+            ));
+        }
+        _ => {}
     }
     s
 }
@@ -517,6 +563,7 @@ pub fn compile_to_llvm(
     opts: &Options,
 ) -> Result<(String, String, bool), FrontendError> {
     let (modules, root, libc) = load(fe, &opts.input, opts)?;
+    let root_file = modules[root].ast.file;
     let mut ck = Checker::new(Target {
         ptr_bits: opts.target.ptr_bits,
     });
@@ -537,6 +584,12 @@ pub fn compile_to_llvm(
         opts.target.triple,
         opts.target.ptr_bits,
         own_runtime,
+        opts.debug.then(|| crate::codegen::DebugOptions {
+            sm: &fe.sm,
+            root_file,
+            codeview: opts.target.triple.contains("windows"),
+            optimized: opts.opt_level > 0,
+        }),
     );
     Ok((ll, xir_dump, libc))
 }
@@ -642,12 +695,11 @@ pub fn build(opts: &Options) -> Result<PathBuf, String> {
     let mut cmd = Command::new(find_clang()?);
     cmd.arg("-Wno-override-module")
         .arg(format!("--target={}", opts.target.triple))
-        .arg(format!("-O{}", opts.opt_level))
-        .arg("-x")
-        .arg("ir")
-        .arg(&ll_path)
-        .arg("-o")
-        .arg(&out);
+        .arg(format!("-O{}", opts.opt_level));
+    if opts.debug {
+        cmd.arg("-g");
+    }
+    cmd.arg("-x").arg("ir").arg(&ll_path).arg("-o").arg(&out);
     let is_x86 = opts.target.triple.starts_with("x86_64");
     match opts.emit {
         Emit::Asm => {
@@ -813,6 +865,11 @@ fn build_builtin(
     } else {
         link_with_system(opts, &obj_path, out, libc)
     };
+    if r.is_ok() && opts.debug && triple.contains("apple") {
+        // macOS keeps debug info in the objects: collect it into a .dSYM
+        // before they are deleted (best effort; lldb needs it)
+        let _ = Command::new("dsymutil").arg(out).output();
+    }
     let _ = std::fs::remove_dir_all(&tmpdir);
     r.map_err(|e| format!("error: {e}\n"))?;
     Ok(out.to_path_buf())
@@ -855,8 +912,15 @@ fn link_with_system(opts: &Options, obj: &Path, out: &Path, libc: bool) -> Resul
                 .arg(obj)
                 .arg("/defaultlib:libcmt")
                 .arg("/defaultlib:oldnames");
+            if opts.debug {
+                // a .pdb next to the executable
+                cmd.arg("/debug");
+            }
         } else {
             cmd.arg(obj).arg("-o").arg(out);
+            if opts.debug {
+                cmd.arg("-g");
+            }
             if os == "linux" && libc {
                 cmd.arg("-pthread").arg("-lm");
             }

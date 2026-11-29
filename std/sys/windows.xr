@@ -44,6 +44,7 @@ unsafe fn CreateProcessA(app: *u8, cmd: *u8, pa: *u8, ta: *u8, inherit: i32, fla
 unsafe fn GetExitCodeProcess(h: usize, code: *u32) -> i32
 unsafe fn PeekNamedPipe(h: usize, buf: *u8, size: u32, read: *u32, avail: *u32, left: *u32) -> i32
 unsafe fn ReadFile(h: usize, buf: *u8, n: u32, read: *u32, overlapped: *u8) -> i32
+unsafe fn WriteFile(h: usize, buf: *u8, n: u32, written: *u32, overlapped: *u8) -> i32
 unsafe fn _getcwd(buf: *u8, size: i32) -> *u8
 unsafe fn _chdir(path: *u8) -> i32
 unsafe fn _mkdir(path: *u8) -> i32
@@ -101,6 +102,12 @@ pub unsafe fn cond_new() -> *u8 {
 
 pub unsafe fn cond_wait(c: *u8, m: *u8) {
     SleepConditionVariableSRW(c, m, INFINITE, 0)
+}
+
+/// `cond_wait`, giving up after `ns` nanoseconds.
+pub unsafe fn cond_wait_ns(c: *u8, m: *u8, ns: u64) {
+    let ms = (ns + 999999) / 1000000
+    SleepConditionVariableSRW(c, m, if ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { ms as u32 }, 0)
 }
 
 pub unsafe fn cond_notify_one(c: *u8) {
@@ -284,7 +291,8 @@ pub unsafe fn path_rename(from: *u8, to: *u8) -> i32 {
 }
 
 /// What is at `path`: `out[0]` is 1 for a file, 2 for a directory and 3
-/// for anything else; `out[1]` is the size in bytes.
+/// for anything else; `out[1]` is the size in bytes; `out[2]` the time it
+/// was last modified, in nanoseconds since 1970.
 pub unsafe fn path_stat(path: *u8, out: *u64) -> i32 {
     // struct _stat64: st_mode (u16) at 6, st_size (i64) at 24; 56 bytes
     let mut buf = [0u64; 8]
@@ -295,6 +303,9 @@ pub unsafe fn path_stat(path: *u8, out: *u64) -> i32 {
     let mode = (*((b + 6) as *u16)) as u32 & 0xF000
     *out = if mode == 0x8000 { 1 } else if mode == 0x4000 { 2 } else { 3 }
     *(out + 1) = *((b + 24) as *u64)
+    // st_mtime: seconds since 1970
+    let sec = *((b + 40) as *i64)
+    *(out + 2) = if sec < 0 { 0 } else { (sec as u64) * 1000000000 }
     0
 }
 
@@ -416,10 +427,11 @@ unsafe fn inheritable(which: u32) -> usize {
 }
 
 /// Start the program `argv[0]` (searched for in `PATH`) with the
-/// null-terminated `argv`. With `capture`, its output and error output go
-/// to pipes whose read ends are stored in `pipes[0]` and `pipes[1]`.
+/// null-terminated `argv` and environment `envp`. With `capture`, its output and error output go
+/// to pipes whose read ends are stored in `pipes[0]` and `pipes[1]`; with
+/// `input`, its input comes from a pipe whose write end goes in `pipes[2]`.
 /// Returns a process handle, or `-errno` if it could not start.
-pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
+pub unsafe fn proc_spawn(argv: **u8, envp: **u8, capture: bool, input: bool, pipes: *isize) -> isize {
     let mut cmd: Vec<u8> = Vec.new()
     let mut i: usize = 0
     while *(argv + i) as usize != 0 {
@@ -430,6 +442,23 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
         i += 1
     }
     cmd.push(0)
+    // the environment block: each NAME=value with its NUL, then one more NUL
+    let mut env: Vec<u8> = Vec.new()
+    let mut k: usize = 0
+    while *(envp + k) as usize != 0 {
+        let e = *(envp + k)
+        let mut j: usize = 0
+        while *(e + j) != 0 {
+            env.push(*(e + j))
+            j += 1
+        }
+        env.push(0)
+        k += 1
+    }
+    if env.is_empty() {
+        env.push(0)
+    }
+    env.push(0)
     // SECURITY_ATTRIBUTES { nLength, lpSecurityDescriptor, bInheritHandle = 1 }
     let sa = [24u64, 0, 1]
     let sap = &sa as *u64 as *u8
@@ -437,15 +466,34 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
     let mut out_w: usize = 0
     let mut err_r: usize = 0
     let mut err_w: usize = 0
-    let stdin = inheritable(0xFFFFFFF6)
+    let mut in_w: usize = 0
+    let mut stdin: usize = 0
+    if input {
+        if CreatePipe(&mut stdin as *usize, &mut in_w as *usize, sap, 0) == 0 {
+            return win_error() as isize
+        }
+        // the write end stays here
+        SetHandleInformation(in_w, 1, 0)
+    } else {
+        stdin = inheritable(0xFFFFFFF6)
+    }
     if capture {
         if CreatePipe(&mut out_r as *usize, &mut out_w as *usize, sap, 0) == 0 {
-            return win_error() as isize
+            let e = win_error()
+            if input {
+                CloseHandle(stdin)
+                CloseHandle(in_w)
+            }
+            return e as isize
         }
         if CreatePipe(&mut err_r as *usize, &mut err_w as *usize, sap, 0) == 0 {
             let e = win_error()
             CloseHandle(out_r)
             CloseHandle(out_w)
+            if input {
+                CloseHandle(stdin)
+                CloseHandle(in_w)
+            }
             return e as isize
         }
         // the read ends stay here
@@ -465,7 +513,7 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
     *((sp + 96) as *usize) = err_w
     // PROCESS_INFORMATION: hProcess, hThread, ids
     let mut pi = [0usize; 3]
-    let ok = CreateProcessA(0 as *u8, cmd.as_slice() as *u8, 0 as *u8, 0 as *u8, 1, 0, 0 as *u8, 0 as *u8, sp, &mut pi as *usize as *u8)
+    let ok = CreateProcessA(0 as *u8, cmd.as_slice() as *u8, 0 as *u8, 0 as *u8, 1, 0, env.as_slice() as *u8, 0 as *u8, sp, &mut pi as *usize as *u8)
     let e = if ok == 0 { win_error() } else { 0 }
     for h in [stdin, out_w, err_w] {
         if h != 0 {
@@ -477,13 +525,33 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
             CloseHandle(out_r)
             CloseHandle(err_r)
         }
+        if input {
+            CloseHandle(in_w)
+        }
         return e as isize
     }
     CloseHandle(pi[1])
     *pipes = if capture { out_r as isize } else { -1 }
     *(pipes + 1) = if capture { err_r as isize } else { -1 }
+    *(pipes + 2) = if input { in_w as isize } else { -1 }
     pi[0] as isize
 }
+
+/// Write to a pipe; returns the bytes written or `-errno` (`-EPIPE` once
+/// the reader has gone).
+pub unsafe fn pipe_write(h: isize, buf: *u8, n: usize) -> isize {
+    let mut put: u32 = 0
+    let chunk = if n > 0x40000000 { 0x40000000 } else { n }
+    if WriteFile(h as usize, buf, chunk as u32, &mut put as *u32, 0 as *u8) == 0 {
+        let e = GetLastError()
+        // ERROR_NO_DATA / ERROR_BROKEN_PIPE: the program closed its input
+        return if e == 232 || e == 109 { -32 } else { win_error() as isize }
+    }
+    put as isize
+}
+
+/// Nothing to do on Windows: a closed pipe is an error, never a signal.
+pub unsafe fn ignore_broken_pipes() {}
 
 /// Wait until pipe `a` or `b` (-1 for none) has data or has closed;
 /// returns bit 1 for `a` and bit 2 for `b`.

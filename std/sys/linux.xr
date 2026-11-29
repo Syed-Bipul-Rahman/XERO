@@ -563,6 +563,20 @@ pub unsafe fn cond_wait(c: *u8, m: *u8) {
     raw_lock(m as *u32)
 }
 
+/// `cond_wait`, giving up after `ns` nanoseconds.
+pub unsafe fn cond_wait_ns(c: *u8, m: *u8, ns: u64) {
+    let seq = c as *u32
+    let waiters = seq + 1
+    atomic_add(waiters, 1)
+    let s = atomic_load(seq)
+    raw_unlock(m as *u32)
+    // FUTEX_WAIT's timeout is relative
+    let ts = [(ns / 1000000000) as i64, (ns % 1000000000) as i64]
+    syscall(target.SYS_FUTEX, seq, FUTEX_WAIT | FUTEX_PRIVATE, s, &ts as *i64)
+    atomic_sub(waiters, 1)
+    raw_lock(m as *u32)
+}
+
 pub unsafe fn cond_notify_one(c: *u8) {
     let seq = c as *u32
     atomic_add(seq, 1)
@@ -656,18 +670,10 @@ pub unsafe fn path_rename(from: *u8, to: *u8) -> i32 {
 }
 
 /// What is at `path`: `out[0]` is 1 for a file, 2 for a directory and 3
-/// for anything else; `out[1]` is the size in bytes.
+/// for anything else; `out[1]` is the size in bytes; `out[2]` the time it
+/// was last modified, in nanoseconds since 1970.
 pub unsafe fn path_stat(path: *u8, out: *u64) -> i32 {
-    let mut buf = [0u64; 32]
-    let p = &mut buf as *u64
-    let r = syscall(target.SYS_STATX, AT_FDCWD, path, 0, 0x7ff, p) as i32
-    if r < 0 {
-        return r
-    }
-    let mode = (*(((p as *u8) + 28) as *u16)) as u32 & 0xF000
-    *out = if mode == 0x8000 { 1 } else if mode == 0x4000 { 2 } else { 3 }
-    *(out + 1) = *(p + 5)
-    0
+    target.file_stat(path, out)
 }
 
 // a directory being read: fd, position and length in buf, then the buffer
@@ -728,7 +734,7 @@ pub unsafe fn dir_close(h: isize) {
 
 /// The paths to try for `prog`: itself if it has a `/`, else each
 /// directory of `PATH` joined with it (all NUL-terminated).
-unsafe fn exec_candidates(prog: *u8) -> Vec<Vec<u8>> {
+unsafe fn exec_candidates(prog: *u8, envp: **u8) -> Vec<Vec<u8>> {
     let mut n: usize = 0
     let mut slash = false
     while *(prog + n) != 0 {
@@ -747,7 +753,7 @@ unsafe fn exec_candidates(prog: *u8) -> Vec<Vec<u8>> {
         return out
     }
     let mut path = "/usr/local/bin:/usr/bin:/bin"
-    let mut e = env_block()
+    let mut e = envp
     while *e as usize != 0 {
         let s = *e
         if *s == 80 && *(s + 1) == 65 && *(s + 2) == 84 && *(s + 3) == 72 && *(s + 4) == 61 {
@@ -776,29 +782,39 @@ unsafe fn exec_candidates(prog: *u8) -> Vec<Vec<u8>> {
 }
 
 /// Start the program `argv[0]` (searched for in `PATH`) with the
-/// null-terminated `argv`. With `capture`, its output and error output go
-/// to pipes whose read ends are stored in `pipes[0]` and `pipes[1]`.
+/// null-terminated `argv` and environment `envp`. With `capture`, its output and error output go
+/// to pipes whose read ends are stored in `pipes[0]` and `pipes[1]`; with
+/// `input`, its input comes from a pipe whose write end goes in `pipes[2]`.
 /// Returns a process handle, or `-errno` if it could not start.
-pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
+pub unsafe fn proc_spawn(argv: **u8, envp: **u8, capture: bool, input: bool, pipes: *isize) -> isize {
     // everything the child needs is made before it exists: it only makes system calls
-    let cands = exec_candidates(*argv)
-    let envp = env_block()
+    let cands = exec_candidates(*argv, envp)
     let mut outp = [-1i32; 2]
     let mut errp = [-1i32; 2]
     let mut status = [-1i32; 2]
+    let mut inp = [-1i32; 2]
+    if input {
+        let r = syscall(target.SYS_PIPE2, &mut inp as *i32, target.O_CLOEXEC)
+        if r < 0 {
+            return r
+        }
+    }
     if capture {
         let r = syscall(target.SYS_PIPE2, &mut outp as *i32, target.O_CLOEXEC)
         if r < 0 {
+            close_pair(&inp)
             return r
         }
         let r = syscall(target.SYS_PIPE2, &mut errp as *i32, target.O_CLOEXEC)
         if r < 0 {
+            close_pair(&inp)
             close_pair(&outp)
             return r
         }
     }
     let r = syscall(target.SYS_PIPE2, &mut status as *i32, target.O_CLOEXEC)
     if r < 0 {
+        close_pair(&inp)
         close_pair(&outp)
         close_pair(&errp)
         return r
@@ -806,6 +822,9 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
     // fork: a new process (SIGCHLD tells the parent when it ends)
     let pid = syscall(target.SYS_CLONE, 17, 0, 0, 0, 0)
     if pid == 0 {
+        if input {
+            syscall(target.SYS_DUP3, inp[0], 0, 0)
+        }
         if capture {
             syscall(target.SYS_DUP3, outp[1], 1, 0)
             syscall(target.SYS_DUP3, errp[1], 2, 0)
@@ -828,12 +847,18 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
         syscall(target.SYS_EXIT_GROUP, 127)
     }
     syscall(target.SYS_CLOSE, status[1])
+    if input {
+        syscall(target.SYS_CLOSE, inp[0])
+    }
     if capture {
         syscall(target.SYS_CLOSE, outp[1])
         syscall(target.SYS_CLOSE, errp[1])
     }
     if pid < 0 {
         syscall(target.SYS_CLOSE, status[0])
+        if input {
+            syscall(target.SYS_CLOSE, inp[1])
+        }
         if capture {
             syscall(target.SYS_CLOSE, outp[0])
             syscall(target.SYS_CLOSE, errp[0])
@@ -846,6 +871,9 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
     syscall(target.SYS_CLOSE, status[0])
     if n == 4 {
         proc_wait(pid)
+        if input {
+            syscall(target.SYS_CLOSE, inp[1])
+        }
         if capture {
             syscall(target.SYS_CLOSE, outp[0])
             syscall(target.SYS_CLOSE, errp[0])
@@ -854,7 +882,27 @@ pub unsafe fn proc_spawn(argv: **u8, capture: bool, pipes: *isize) -> isize {
     }
     *pipes = outp[0] as isize
     *(pipes + 1) = errp[0] as isize
+    *(pipes + 2) = inp[1] as isize
     pid
+}
+
+/// Write to a pipe; returns the bytes written or `-errno` (`-EPIPE` once
+/// the reader has gone).
+pub unsafe fn pipe_write(h: isize, buf: *u8, n: usize) -> isize {
+    loop {
+        let r = syscall(target.SYS_WRITE, h, buf, n)
+        if r != -4 {
+            return r
+        }
+    }
+}
+
+/// Writing to a pipe nobody reads fails with an error instead of ending
+/// the program (SIGPIPE is ignored).
+pub unsafe fn ignore_broken_pipes() {
+    // struct sigaction { handler = SIG_IGN, flags, (restorer), mask }
+    let act = [1u64, 0, 0, 0]
+    syscall(target.SYS_RT_SIGACTION, 13, &act as *u64, 0, 8)
 }
 
 unsafe fn close_pair(p: &[i32; 2]) {
