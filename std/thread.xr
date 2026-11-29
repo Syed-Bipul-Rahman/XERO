@@ -7,6 +7,8 @@ module std.thread
 
 import std.mem
 import std.sys
+import std.time
+import std.time.{Duration}
 
 struct Packet<T, F> {
     f: F
@@ -74,9 +76,9 @@ impl<T, F> Thread<T, F> {
     }
 }
 
-/// Pause the current thread.
-pub fn sleep_ms(ms: u64) {
-    sys.sleep_ms(ms)
+/// Pause the current thread for `d` (the same as `time.sleep`).
+pub fn sleep(d: Duration) {
+    time.sleep(d)
 }
 
 /// Let other threads run.

@@ -617,20 +617,20 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 |---|---|
 | prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
-| `std.mem` | `Box<T>`, `alloc`, `realloc_array`, `dealloc`, `swap`, `replace`, `copy_values` |
+| `std.mem` | `Box<T>`, `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
 | `std.vec` | `Vec<T>`: `push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
 | `std.string` | `String`: `from new from_utf8 push_str push_byte push_int as_str as_bytes into_bytes len truncate equals clear`, `+` and `+=` with a `&str`, every `str` method, and `is_utf8` |
 | `std.collections` | `HashMap<K, V>` (`new with_capacity len is_empty insert get get_mut contains_key remove get_or_insert_with clear iter keys values`, `map[&key]`), `HashSet<T>` (`new len is_empty insert contains remove clear iter`), `TreeMap<K, V>` in key order (`new len is_empty insert get get_mut contains_key remove first last clear iter keys values`), `VecDeque<T>` (`new len is_empty push_back push_front pop_back pop_front front back get get_mut clear iter`, `d[i]`) |
 | `std.math` | `min max clamp abs isqrt sqrt pow_int gcd PI E` |
-| `std.io` | `read_into write_all exit_process STDIN STDOUT STDERR`, and `Error` (`code`, `message`, `is_not_found`, `==`, printable) with `error_from`: the error type of every OS operation (`std.fs`, `std.env`, `std.process`) |
+| `std.io` | `read_into write_all STDIN STDOUT STDERR`, and `Error` (`code`, `message`, `is_not_found`, `==`, printable) with `error_from`: the error type of every OS operation (`std.fs`, `std.env`, `std.process`) |
 | `std.fs` | `File` (`open`, `create`, `append`, `read`, `read_all`, `read_to_string`, `write`, `write_str`; closed when destroyed), `read_to_string`, `read`, `write`, `remove`, `rename`, `create_dir`, `create_dir_all`, `remove_dir`, `remove_dir_all`, `read_dir`, `metadata` (`is_file`, `is_dir`, `len`, `modified`), `exists`, `is_file`, `is_dir`, `parent`, `join`, `Error` (the same type as `io.Error`) and `error_from` |
 | `std.env` | `args`, `arg`, `arg_count`, `var`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir` |
 | `std.process` | `run` (collects `Output`: `status`, `stdout`, `stderr`, `success`), `run_with_input`, `status`, `exit` |
 | `std.time` | `Duration` (`from_secs from_millis from_micros from_nanos from_secs_f64 as_secs as_millis as_micros as_nanos as_secs_f64`, arithmetic, printable), `Instant` (`now elapsed duration_since`), `sleep`, `since_epoch`, `sleep_async` |
 | `std.os` | `NAME` (`"linux"`, `"macos"`, `"windows"`, `"wasm"`, `"none"`), `ARCH`, `POINTER_BITS` |
-| `std.thread` | `start` (what `spawn` calls), `Thread<T, F>` with `join`, `sleep_ms`, `yield_now` |
+| `std.thread` | `start` (what `spawn` calls), `Thread<T, F>` with `join`, `sleep` (takes a `Duration`), `yield_now` |
 | `std.task` | `block_on`, `yield_now`, `join`, `Executor` (`new`, `start`, `run`, `pending`) |
-| `std.sync` | `Mutex<T>` (`lock`, `with`, `into_inner`; guards `get`, `get_mut`, `set`), `Channel<T>` (`send`, `recv`, `try_recv`, `close`, `len`), `Atomic<T>` (`load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`), `AtomicBool` |
+| `std.sync` | `Mutex<T>` (`lock`, `with`, `into_inner`; guards `get`, `get_mut`, `set`), `Channel<T>` (`send`, `recv`, `try_recv`, `close`, `len`, `is_empty`), `Atomic<T>` (`load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`), `AtomicBool` |
 
 The standard library is written in Xero. Code you don't call is never compiled
 into your program.

@@ -112,8 +112,3 @@ pub fn write_all(fd: i32, bytes: &[u8]) -> Result<(), Error> {
     }
     Ok(())
 }
-
-/// Terminate the process immediately with `code`.
-pub fn exit_process(code: i32) -> ! {
-    sys.exit_process(code)
-}

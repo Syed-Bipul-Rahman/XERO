@@ -16,7 +16,7 @@ pub unsafe fn alloc<T>(count: usize) -> *T {
 }
 
 /// Resize storage previously returned by `alloc`.
-pub unsafe fn realloc_array<T>(ptr: *T, count: usize) -> *T {
+pub unsafe fn realloc<T>(ptr: *T, count: usize) -> *T {
     let size = size_of<T>() * count
     let p = sys.heap_realloc(ptr as *u8, if size == 0 { 1 } else { size }) as *T
     if p as usize == 0 {

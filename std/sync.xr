@@ -198,6 +198,11 @@ impl<T> Channel<T> {
         }
     }
 
+    /// Whether no values are waiting to be received.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     drop {
         unsafe {
             while (*self.queue).len > 0 {
