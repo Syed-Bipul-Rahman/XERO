@@ -960,6 +960,11 @@ impl<'a> Ck<'a> {
             if !*m && !storing {
                 continue;
             }
+            // a storing callee changes memory behind a shared reference only
+            // through raw pointers: never behind a `&&str` (`println("{}", s)`)
+            if !*m && !self.ck.mutable_behind_shared(inner) {
+                continue;
+            }
             if !self.ck.has_refs(inner) {
                 continue;
             }

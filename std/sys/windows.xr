@@ -56,6 +56,24 @@ unsafe fn _findclose(h: isize) -> i32
 unsafe fn __p__environ() -> ***u8
 unsafe fn SwitchToThread() -> i32
 
+// Windows Sockets (ws2_32): a SOCKET is a pointer-sized handle
+unsafe fn WSAStartup(version: u16, data: *u8) -> i32
+unsafe fn WSAGetLastError() -> i32
+unsafe fn socket(af: i32, ty: i32, proto: i32) -> usize
+unsafe fn bind(s: usize, addr: *u8, len: i32) -> i32
+unsafe fn listen(s: usize, backlog: i32) -> i32
+unsafe fn accept(s: usize, addr: *u8, len: *i32) -> usize
+unsafe fn connect(s: usize, addr: *u8, len: i32) -> i32
+unsafe fn send(s: usize, buf: *u8, n: i32, flags: i32) -> i32
+unsafe fn recv(s: usize, buf: *u8, n: i32, flags: i32) -> i32
+unsafe fn sendto(s: usize, buf: *u8, n: i32, flags: i32, addr: *u8, len: i32) -> i32
+unsafe fn recvfrom(s: usize, buf: *u8, n: i32, flags: i32, addr: *u8, len: *i32) -> i32
+unsafe fn getsockname(s: usize, addr: *u8, len: *i32) -> i32
+unsafe fn getpeername(s: usize, addr: *u8, len: *i32) -> i32
+unsafe fn setsockopt(s: usize, level: i32, name: i32, value: *u8, len: i32) -> i32
+unsafe fn shutdown(s: usize, how: i32) -> i32
+unsafe fn closesocket(s: usize) -> i32
+
 pub const THREADS: bool = true
 
 const INFINITE: u32 = 0xFFFFFFFF
@@ -598,4 +616,209 @@ pub unsafe fn proc_wait(p: isize) -> i32 {
     GetExitCodeProcess(p as usize, &mut code as *u32)
     CloseHandle(p as usize)
     code as i32
+}
+
+// ----------------------------------------------------------------- sockets
+// IPv4 only. Addresses are passed as the IP (`a.b.c.d` as the number
+// `a << 24 | b << 16 | c << 8 | d`) and the port; `out` receives
+// `out[0]` the IP and `out[1]` the port. These return `-errno` on failure
+// (WSA errors mapped to the C runtime's errno values).
+
+const AF_INET: i32 = 2
+const INVALID_SOCKET: usize = 0xFFFFFFFFFFFFFFFF
+// one call is enough per process; a second, from a race, is harmless
+static mut WSA_READY: bool = false
+
+/// The last Windows Sockets error as the closest `errno`, negated.
+fn wsa_error() -> i32 {
+    let e = unsafe { WSAGetLastError() }
+    let n = if e == 10004 {
+        4
+    } else if e == 10013 {
+        13
+    } else if e == 10022 {
+        22
+    } else if e == 10024 {
+        24
+    } else if e == 10035 {
+        // EWOULDBLOCK
+        140
+    } else if e == 10047 {
+        // EAFNOSUPPORT
+        102
+    } else if e == 10048 {
+        target.EADDRINUSE
+    } else if e == 10049 {
+        target.EADDRNOTAVAIL
+    } else if e == 10051 {
+        target.ENETUNREACH
+    } else if e == 10053 {
+        target.ECONNABORTED
+    } else if e == 10054 {
+        target.ECONNRESET
+    } else if e == 10057 {
+        target.ENOTCONN
+    } else if e == 10058 {
+        // sending after shutdown: EPIPE
+        32
+    } else if e == 10060 {
+        target.ETIMEDOUT
+    } else if e == 10061 {
+        target.ECONNREFUSED
+    } else if e == 10065 {
+        target.EHOSTUNREACH
+    } else {
+        e
+    }
+    0 - n
+}
+
+/// Fill the 16-byte `struct sockaddr_in` at `sa`.
+unsafe fn sockaddr_put(sa: *u8, ip: u32, port: u16) {
+    let mut i: usize = 0
+    while i < 16 {
+        *(sa + i) = 0
+        i += 1
+    }
+    *(sa as *u16) = AF_INET as u16
+    // the port and address in network byte order
+    *(sa + 2) = (port >> 8) as u8
+    *(sa + 3) = port as u8
+    *(sa + 4) = (ip >> 24) as u8
+    *(sa + 5) = (ip >> 16) as u8
+    *(sa + 6) = (ip >> 8) as u8
+    *(sa + 7) = ip as u8
+}
+
+unsafe fn sockaddr_get(sa: *u8, out: *u32) {
+    *out = ((*(sa + 4)) as u32 << 24) | ((*(sa + 5)) as u32 << 16) | ((*(sa + 6)) as u32 << 8) | (*(sa + 7)) as u32
+    *(out + 1) = ((*(sa + 2)) as u32 << 8) | (*(sa + 3)) as u32
+}
+
+/// At most what one call can send or receive (the length is an `int`).
+fn clamp(n: usize) -> i32 {
+    (if n > 0x40000000 { 0x40000000 } else { n }) as i32
+}
+
+/// A new socket: `kind` 1 is a TCP stream, 2 a UDP socket. Returns its handle.
+pub unsafe fn sock_open(kind: i32) -> isize {
+    if !WSA_READY {
+        // WSADATA is 408 bytes on 64-bit Windows; ask for Winsock 2.2
+        let mut data = [0u64; 64]
+        let r = WSAStartup(0x0202, &mut data as *u64 as *u8)
+        if r != 0 {
+            return -38
+        }
+        WSA_READY = true
+    }
+    let s = socket(AF_INET, kind, 0)
+    if s == INVALID_SOCKET {
+        return wsa_error() as isize
+    }
+    // not inherited by programs this one starts (HANDLE_FLAG_INHERIT)
+    SetHandleInformation(s, 1, 0)
+    s as isize
+}
+
+/// Bind to `ip:port`. `reuse` is ignored: SO_REUSEADDR on Windows would let
+/// another socket take over the port.
+pub unsafe fn sock_bind(h: isize, ip: u32, port: u16, reuse: bool) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    if bind(h as usize, p, 16) != 0 { wsa_error() } else { 0 }
+}
+
+pub unsafe fn sock_listen(h: isize, backlog: i32) -> i32 {
+    if listen(h as usize, backlog) != 0 { wsa_error() } else { 0 }
+}
+
+/// Wait for a connection; returns the new socket, and its peer in `out`.
+pub unsafe fn sock_accept(h: isize, out: *u32) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    loop {
+        let mut len: i32 = 16
+        let s = accept(h as usize, p, &mut len as *i32)
+        if s != INVALID_SOCKET {
+            SetHandleInformation(s, 1, 0)
+            sockaddr_get(p, out)
+            return s as isize
+        }
+        let e = wsa_error()
+        // the connection was reset before it was accepted: wait for the next
+        if e != 0 - target.ECONNABORTED && e != 0 - target.ECONNRESET {
+            return e as isize
+        }
+    }
+}
+
+pub unsafe fn sock_connect(h: isize, ip: u32, port: u16) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    if connect(h as usize, p, 16) != 0 { wsa_error() } else { 0 }
+}
+
+/// Send on a connected socket; `-EPIPE` or `-ECONNRESET` once the peer has gone.
+pub unsafe fn sock_send(h: isize, buf: *u8, n: usize) -> isize {
+    let r = send(h as usize, buf, clamp(n), 0)
+    if r < 0 { wsa_error() as isize } else { r as isize }
+}
+
+/// Receive from a connected socket; 0 once the peer has closed it.
+pub unsafe fn sock_recv(h: isize, buf: *u8, n: usize) -> isize {
+    let r = recv(h as usize, buf, clamp(n), 0)
+    if r < 0 { wsa_error() as isize } else { r as isize }
+}
+
+/// Send a datagram to `ip:port`.
+pub unsafe fn sock_send_to(h: isize, buf: *u8, n: usize, ip: u32, port: u16) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    let r = sendto(h as usize, buf, clamp(n), 0, p, 16)
+    if r < 0 { wsa_error() as isize } else { r as isize }
+}
+
+/// Receive a datagram; its sender goes in `out`.
+pub unsafe fn sock_recv_from(h: isize, buf: *u8, n: usize, out: *u32) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    loop {
+        let mut len: i32 = 16
+        let r = recvfrom(h as usize, buf, clamp(n), 0, p, &mut len as *i32)
+        if r >= 0 {
+            sockaddr_get(p, out)
+            return r as isize
+        }
+        // WSAECONNRESET here means an earlier datagram got an ICMP "port
+        // unreachable" back; that is no reason to fail this receive
+        let e = wsa_error()
+        if e != 0 - target.ECONNRESET {
+            return e as isize
+        }
+    }
+}
+
+/// The socket's own address (`peer` false) or its peer's, in `out`.
+pub unsafe fn sock_addr(h: isize, peer: bool, out: *u32) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    let mut len: i32 = 16
+    let r = if peer { getpeername(h as usize, p, &mut len as *i32) } else { getsockname(h as usize, p, &mut len as *i32) }
+    if r != 0 {
+        return wsa_error()
+    }
+    sockaddr_get(p, out)
+    0
+}
+
+/// Stop sending (`how` 1, SD_SEND), receiving (0) or both (2).
+pub unsafe fn sock_shutdown(h: isize, how: i32) -> i32 {
+    if shutdown(h as usize, how) != 0 { wsa_error() } else { 0 }
+}
+
+pub unsafe fn sock_close(h: isize) {
+    closesocket(h as usize)
 }

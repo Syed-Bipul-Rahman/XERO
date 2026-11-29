@@ -14,6 +14,7 @@ pub copy struct Error {
 
 const NOT_UTF8: i32 = -1
 const PATH_TOO_LONG: i32 = -2
+const BAD_ADDRESS: i32 = -3
 
 impl Error {
     /// The OS error number (`errno`), or a negative value for errors
@@ -49,6 +50,30 @@ impl Error {
             "not an executable program"
         } else if c == 38 {
             "not supported on this system"
+        } else if c == BAD_ADDRESS {
+            "invalid network address (expected IP:PORT)"
+        } else if c == 22 {
+            "invalid argument"
+        } else if c == 32 {
+            "broken pipe"
+        } else if c == target.ECONNREFUSED {
+            "connection refused"
+        } else if c == target.ECONNRESET {
+            "connection reset by peer"
+        } else if c == target.ECONNABORTED {
+            "connection aborted"
+        } else if c == target.EADDRINUSE {
+            "address already in use"
+        } else if c == target.EADDRNOTAVAIL {
+            "address not available"
+        } else if c == target.ENOTCONN {
+            "socket is not connected"
+        } else if c == target.ETIMEDOUT {
+            "connection timed out"
+        } else if c == target.ENETUNREACH {
+            "network is unreachable"
+        } else if c == target.EHOSTUNREACH {
+            "host is unreachable"
         } else {
             "I/O error"
         }

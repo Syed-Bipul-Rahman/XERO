@@ -81,6 +81,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("std.collections", include_str!("../std/collections.xr")),
     ("std.time", include_str!("../std/time.xr")),
     ("std.process", include_str!("../std/process.xr")),
+    ("std.net", include_str!("../std/net.xr")),
 ];
 
 /// The OS layer `std.sys`, chosen per target.
@@ -187,6 +188,41 @@ fn sys_target_module(target: &TargetInfo) -> String {
         "pub const ENOTEMPTY: i32 = {enotempty}\npub const O_NONBLOCK: i32 = {nonblock}\n\
          pub const CLOCK_MONOTONIC: i32 = {monotonic}\npub const DIRENT_NAME: usize = {dirent_name}\n"
     ));
+    // sockets: SOL_SOCKET, SO_REUSEADDR, SOCK_CLOEXEC (0: set FD_CLOEXEC
+    // with fcntl), MSG_NOSIGNAL (0: use SO_NOSIGPIPE), SO_NOSIGPIPE, and
+    // whether sockaddr_in starts with a length byte (BSD) or a u16 family
+    let (sol_socket, so_reuseaddr, sock_cloexec, msg_nosignal, so_nosigpipe, bsd) = match os {
+        "macos" => (0xffff, 4, 0, 0, 0x1022, true),
+        "windows" => (0xffff, 4, 0, 0, 0, false),
+        _ => (1, 2, 0x80000, 0x4000, 0, false),
+    };
+    s.push_str(&format!(
+        "pub const SOL_SOCKET: i32 = {sol_socket}\npub const SO_REUSEADDR: i32 = {so_reuseaddr}\n\
+         pub const SOCK_CLOEXEC: i32 = {sock_cloexec}\npub const MSG_NOSIGNAL: i32 = {msg_nosignal}\n\
+         pub const SO_NOSIGPIPE: i32 = {so_nosigpipe}\npub const SOCKADDR_BSD: bool = {bsd}\n"
+    ));
+    // the network error numbers (Windows: the C runtime's errno.h values,
+    // which the OS layer maps WSA errors to)
+    let net_errors: [(&str, i32, i32, i32); 9] = [
+        // (name, Linux, macOS, Windows)
+        ("EADDRINUSE", 98, 48, 100),
+        ("EADDRNOTAVAIL", 99, 49, 101),
+        ("ECONNABORTED", 103, 53, 106),
+        ("ECONNRESET", 104, 54, 108),
+        ("ECONNREFUSED", 111, 61, 107),
+        ("ENOTCONN", 107, 57, 126),
+        ("ETIMEDOUT", 110, 60, 138),
+        ("ENETUNREACH", 101, 51, 118),
+        ("EHOSTUNREACH", 113, 65, 110),
+    ];
+    for (n, l, m, w) in net_errors {
+        let v = match os {
+            "macos" => m,
+            "windows" => w,
+            _ => l,
+        };
+        s.push_str(&format!("pub const {n}: i32 = {v}\n"));
+    }
     if !errno.is_empty() {
         s.push_str(&format!(
             "\nunsafe fn {errno}() -> *i32\n\npub unsafe fn errno() -> i32 {{\n    *{errno}()\n}}\n"
@@ -227,6 +263,17 @@ fn sys_target_module(target: &TargetInfo) -> String {
             ("WAIT4", 61, 260),
             ("PPOLL", 271, 73),
             ("RT_SIGACTION", 13, 134),
+            ("SOCKET", 41, 198),
+            ("BIND", 49, 200),
+            ("LISTEN", 50, 201),
+            ("ACCEPT4", 288, 242),
+            ("CONNECT", 42, 203),
+            ("SENDTO", 44, 206),
+            ("RECVFROM", 45, 207),
+            ("GETSOCKNAME", 51, 204),
+            ("GETPEERNAME", 52, 205),
+            ("SETSOCKOPT", 54, 208),
+            ("SHUTDOWN", 48, 210),
         ];
         s.push('\n');
         for (n, a, b) in nrs {
@@ -725,6 +772,10 @@ pub fn build(opts: &Options) -> Result<PathBuf, String> {
             if opts.lib && !opts.target.triple.starts_with("wasm") {
                 return Err("error: `--lib` produces an object; use `--emit obj`\n".into());
             }
+            if opts.target.triple.contains("windows") {
+                // Windows Sockets, for std.net
+                cmd.arg("-lws2_32");
+            }
             if opts.target.triple.contains("linux") {
                 if libc {
                     cmd.arg("-pthread").arg("-lm");
@@ -911,7 +962,9 @@ fn link_with_system(opts: &Options, obj: &Path, out: &Path, libc: bool) -> Resul
                 .arg(format!("/out:{}", out.display()))
                 .arg(obj)
                 .arg("/defaultlib:libcmt")
-                .arg("/defaultlib:oldnames");
+                .arg("/defaultlib:oldnames")
+                // Windows Sockets, for std.net
+                .arg("/defaultlib:ws2_32");
             if opts.debug {
                 // a .pdb next to the executable
                 cmd.arg("/debug");
@@ -923,6 +976,10 @@ fn link_with_system(opts: &Options, obj: &Path, out: &Path, libc: bool) -> Resul
             }
             if os == "linux" && libc {
                 cmd.arg("-pthread").arg("-lm");
+            }
+            if os == "windows" {
+                // Windows Sockets, for std.net
+                cmd.arg("-lws2_32");
             }
         }
         match cmd.output() {

@@ -1,0 +1,507 @@
+// Networking: TCP connections and UDP datagrams over IPv4.
+//
+//   let listener = try TcpListener.bind("127.0.0.1:8080")
+//   let (mut client, from) = try listener.accept()
+//   let mut stream = try TcpStream.connect("localhost:8080")
+//   try stream.write_all("hello".as_bytes())
+//
+// Addresses are written `IP:PORT`, such as "127.0.0.1:8080" or
+// "0.0.0.0:0" (port 0: the system picks a free port; `local_addr` says
+// which). The host name "localhost" means 127.0.0.1; other names are not
+// looked up (there is no DNS resolution), and IPv6 is not supported yet.
+//
+// Sockets block: `accept`, `read` and `recv_from` wait until there is
+// something to return. A socket is closed when it is destroyed. Errors are
+// `fs.Error`s, such as "connection refused".
+
+module std.net
+
+import std.fs
+import std.fs.{Error}
+import std.sys
+
+const TCP: i32 = 1
+const UDP: i32 = 2
+// fs.Error's code for an address that does not parse
+const BAD_ADDRESS: i32 = -3
+
+/// The error for a negative result `r` (`-errno`) from the OS layer.
+fn os_error(r: isize) -> Error {
+    fs.error_from((0 - r) as i32)
+}
+
+fn bad_address() -> Error {
+    fs.error_from(BAD_ADDRESS)
+}
+
+// ------------------------------------------------------------- addresses
+
+/// An IPv4 address such as 127.0.0.1.
+pub copy struct Ipv4Addr {
+    bits: u32
+}
+
+impl Ipv4Addr {
+    /// 127.0.0.1, this machine.
+    pub const LOCALHOST: Ipv4Addr = Ipv4Addr { bits: 0x7F000001 }
+    /// 0.0.0.0: binding to it listens on every network interface.
+    pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { bits: 0 }
+
+    /// The address `a.b.c.d`.
+    pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr { bits: (a as u32 << 24) | (b as u32 << 16) | (c as u32 << 8) | d as u32 }
+    }
+
+    /// The address as a number, `a << 24 | b << 16 | c << 8 | d`.
+    pub fn from_bits(bits: u32) -> Ipv4Addr {
+        Ipv4Addr { bits: bits }
+    }
+
+    pub fn to_bits(&self) -> u32 {
+        self.bits
+    }
+
+    /// The four parts, `[a, b, c, d]`.
+    pub fn octets(&self) -> [u8; 4] {
+        [(self.bits >> 24) as u8, (self.bits >> 16) as u8, (self.bits >> 8) as u8, self.bits as u8]
+    }
+
+    /// Whether it is in 127.0.0.0/8 (this machine).
+    pub fn is_loopback(&self) -> bool {
+        (self.bits >> 24) == 127
+    }
+
+    /// Whether it is 0.0.0.0.
+    pub fn is_unspecified(&self) -> bool {
+        self.bits == 0
+    }
+
+    /// Parse four decimal numbers 0-255 separated by dots, such as
+    /// "192.168.0.1", or "localhost" (127.0.0.1).
+    pub fn parse(text: &str) -> Option<Ipv4Addr> {
+        if text == "localhost" {
+            return Some(Ipv4Addr.LOCALHOST)
+        }
+        let b = text.as_bytes()
+        let mut bits: u32 = 0
+        let mut part: u32 = 0
+        let mut digits = 0
+        let mut parts = 0
+        let mut i: usize = 0
+        while i <= b.len() {
+            if i == b.len() || b[i] == '.' {
+                if digits == 0 || parts == 4 {
+                    return None
+                }
+                bits = (bits << 8) | part
+                parts += 1
+                part = 0
+                digits = 0
+            } else if b[i] >= '0' && b[i] <= '9' {
+                part = part * 10 + (b[i] - '0') as u32
+                digits += 1
+                if digits > 3 || part > 255 {
+                    return None
+                }
+            } else {
+                return None
+            }
+            i += 1
+        }
+        if parts != 4 {
+            return None
+        }
+        Some(Ipv4Addr { bits: bits })
+    }
+}
+
+impl Eq for Ipv4Addr {
+    fn eq(&self, other: &Ipv4Addr) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl Display for Ipv4Addr {
+    fn fmt(&self, out: &mut String) {
+        let o = self.octets()
+        for i in 0..4 {
+            if i > 0 {
+                out.push_byte('.')
+            }
+            out.push_int(o[i] as i64)
+        }
+    }
+}
+
+impl Print for Ipv4Addr {
+    fn write_to(&self, fd: i32) {
+        let mut s = String.new()
+        self.fmt(&mut s)
+        write_str(fd, s.as_str())
+    }
+}
+
+/// An IPv4 address and a port: "127.0.0.1:8080".
+pub copy struct SocketAddr {
+    ip: Ipv4Addr
+    port: u16
+}
+
+impl SocketAddr {
+    pub fn new(ip: Ipv4Addr, port: u16) -> SocketAddr {
+        SocketAddr { ip: ip, port: port }
+    }
+
+    /// Parse `IP:PORT`, such as "127.0.0.1:8080" or "localhost:8080".
+    /// None if it is not of that form (host names other than "localhost"
+    /// are not looked up).
+    pub fn parse(text: &str) -> Option<SocketAddr> {
+        let colon = match text.rfind(":") {
+            Some(i) => i
+            None => return None
+        }
+        let ip = match Ipv4Addr.parse(&text[..colon]) {
+            Some(ip) => ip
+            None => return None
+        }
+        let digits = &text[colon + 1..]
+        if digits.is_empty() || digits.len() > 5 {
+            return None
+        }
+        let mut port: u32 = 0
+        for c in digits.as_bytes() {
+            if *c < '0' || *c > '9' {
+                return None
+            }
+            port = port * 10 + (*c - '0') as u32
+        }
+        if port > 65535 {
+            return None
+        }
+        Some(SocketAddr { ip: ip, port: port as u16 })
+    }
+
+    pub fn ip(&self) -> Ipv4Addr {
+        self.ip
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn set_ip(&mut self, ip: Ipv4Addr) {
+        self.ip = ip
+    }
+
+    pub fn set_port(&mut self, port: u16) {
+        self.port = port
+    }
+}
+
+impl Eq for SocketAddr {
+    fn eq(&self, other: &SocketAddr) -> bool {
+        self.ip.bits == other.ip.bits && self.port == other.port
+    }
+}
+
+impl Display for SocketAddr {
+    fn fmt(&self, out: &mut String) {
+        self.ip.fmt(out)
+        out.push_byte(':')
+        out.push_int(self.port as i64)
+    }
+}
+
+impl Print for SocketAddr {
+    fn write_to(&self, fd: i32) {
+        let mut s = String.new()
+        self.fmt(&mut s)
+        write_str(fd, s.as_str())
+    }
+}
+
+/// Something that names a socket address: a `SocketAddr`, or a `&str`
+/// such as "127.0.0.1:8080" (see `SocketAddr.parse`).
+pub trait ToSocketAddr {
+    fn to_socket_addr(&self) -> Result<SocketAddr, Error>
+}
+
+impl ToSocketAddr for SocketAddr {
+    fn to_socket_addr(&self) -> Result<SocketAddr, Error> {
+        Ok(*self)
+    }
+}
+
+impl ToSocketAddr for &str {
+    fn to_socket_addr(&self) -> Result<SocketAddr, Error> {
+        match SocketAddr.parse(*self) {
+            Some(a) => Ok(a)
+            None => Err(bad_address())
+        }
+    }
+}
+
+impl ToSocketAddr for String {
+    fn to_socket_addr(&self) -> Result<SocketAddr, Error> {
+        self.as_str().to_socket_addr()
+    }
+}
+
+/// The address the OS layer stored in `out` (IP, port).
+fn addr_from(out: &[u32; 2]) -> SocketAddr {
+    SocketAddr { ip: Ipv4Addr { bits: out[0] }, port: out[1] as u16 }
+}
+
+/// The socket's own address, or its peer's.
+fn sock_addr(h: isize, peer: bool) -> Result<SocketAddr, Error> {
+    let mut out = [0u32; 2]
+    let r = unsafe { sys.sock_addr(h, peer, &mut out as *u32) }
+    if r < 0 {
+        throw os_error(r as isize)
+    }
+    Ok(addr_from(&out))
+}
+
+/// A new socket of `kind`, bound to `addr`.
+fn bound(kind: i32, addr: SocketAddr) -> Result<Socket, Error> {
+    let s = try Socket.open(kind)
+    // SO_REUSEADDR for listeners only: on a UDP socket it would let two
+    // sockets share the port
+    let r = unsafe { sys.sock_bind(s.h, addr.ip.bits, addr.port, kind == TCP) }
+    if r < 0 {
+        throw os_error(r as isize)
+    }
+    Ok(s)
+}
+
+/// An open socket handle, closed when destroyed.
+struct Socket {
+    h: isize
+}
+
+impl Socket {
+    fn open(kind: i32) -> Result<Socket, Error> {
+        let h = unsafe { sys.sock_open(kind) }
+        if h < 0 {
+            throw os_error(h)
+        }
+        Ok(Socket { h: h })
+    }
+
+    drop {
+        unsafe { sys.sock_close(self.h) }
+    }
+}
+
+// ------------------------------------------------------------------- TCP
+
+/// A TCP socket waiting for connections.
+///
+///   let listener = try TcpListener.bind("0.0.0.0:8080")
+///   for conn in listener.incoming() {
+///       let mut stream = try conn
+///       try stream.write_all("hi\n".as_bytes())
+///   }
+pub struct TcpListener {
+    sock: Socket
+}
+
+impl TcpListener {
+    /// Listen on `addr` ("127.0.0.1:8080", or port 0 for any free port).
+    /// On Unix the port can be reused right after an earlier listener
+    /// closed it (SO_REUSEADDR).
+    pub fn bind<A: ToSocketAddr>(addr: A) -> Result<TcpListener, Error> {
+        let a = try addr.to_socket_addr()
+        let sock = try bound(TCP, a)
+        let r = unsafe { sys.sock_listen(sock.h, 128) }
+        if r < 0 {
+            throw os_error(r as isize)
+        }
+        Ok(TcpListener { sock: sock })
+    }
+
+    /// Wait for the next connection; returns it and the address it came from.
+    pub fn accept(&self) -> Result<(TcpStream, SocketAddr), Error> {
+        let mut out = [0u32; 2]
+        let h = unsafe { sys.sock_accept(self.sock.h, &mut out as *u32) }
+        if h < 0 {
+            throw os_error(h)
+        }
+        Ok((TcpStream { sock: Socket { h: h } }, addr_from(&out)))
+    }
+
+    /// The address it listens on (with the actual port, after binding port 0).
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        sock_addr(self.sock.h, false)
+    }
+
+    /// The connections as they arrive, forever: each is `accept()`'s
+    /// stream, or an error.
+    pub fn incoming(&self) -> Incoming {
+        Incoming { listener: self }
+    }
+}
+
+/// The iterator `TcpListener.incoming` returns.
+pub struct Incoming {
+    listener: &TcpListener
+}
+
+impl Iterator for Incoming {
+    type Item = Result<TcpStream, Error>
+
+    fn next(&mut self) -> Option<Result<TcpStream, Error>> {
+        Some(match self.listener.accept() {
+            Ok((s, _)) => Ok(s)
+            Err(e) => Err(e)
+        })
+    }
+}
+
+/// A TCP connection; closed when destroyed.
+pub struct TcpStream {
+    sock: Socket
+}
+
+impl TcpStream {
+    /// Connect to `addr`, such as "127.0.0.1:8080".
+    pub fn connect<A: ToSocketAddr>(addr: A) -> Result<TcpStream, Error> {
+        let a = try addr.to_socket_addr()
+        let sock = try Socket.open(TCP)
+        let r = unsafe { sys.sock_connect(sock.h, a.ip.bits, a.port) }
+        if r < 0 {
+            throw os_error(r as isize)
+        }
+        Ok(TcpStream { sock: sock })
+    }
+
+    /// Read what has arrived, waiting for at least one byte, into `buf`;
+    /// returns how many bytes were read, 0 once the peer has closed (or
+    /// shut down) its side.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        let len = buf.len()
+        let n = unsafe { sys.sock_recv(self.sock.h, buf as *u8, len) }
+        if n < 0 {
+            throw os_error(n)
+        }
+        Ok(n as usize)
+    }
+
+    /// Send some of `bytes`; returns how many were sent.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        let n = unsafe { sys.sock_send(self.sock.h, bytes as *u8, bytes.len()) }
+        if n < 0 {
+            throw os_error(n)
+        }
+        Ok(n as usize)
+    }
+
+    /// Send all of `bytes`.
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let mut done: usize = 0
+        while done < bytes.len() {
+            let n = unsafe { sys.sock_send(self.sock.h, (bytes as *u8) + done, bytes.len() - done) }
+            if n < 0 {
+                throw os_error(n)
+            }
+            done += n as usize
+        }
+        Ok(())
+    }
+
+    /// Send all of `text`.
+    pub fn write_str(&mut self, text: &str) -> Result<(), Error> {
+        self.write_all(text.as_bytes())
+    }
+
+    /// Read until the peer closes its side; returns everything read.
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, Error> {
+        let mut out: Vec<u8> = Vec.new()
+        let mut buf = [0u8; 8192]
+        loop {
+            let n = try self.read(&mut buf)
+            if n == 0 {
+                break
+            }
+            out.extend_from_slice(&buf[..n])
+        }
+        Ok(out)
+    }
+
+    /// Read until the peer closes its side, as UTF-8 text.
+    pub fn read_to_string(&mut self) -> Result<String, Error> {
+        let bytes = try self.read_to_end()
+        match String.from_utf8(bytes) {
+            Some(s) => Ok(s)
+            // the same error as fs.File.read_to_string's
+            None => Err(fs.error_from(-1))
+        }
+    }
+
+    /// Stop sending: the peer reads the end of the stream (0 bytes), while
+    /// this side can still read what it sends back.
+    pub fn shutdown_write(&mut self) -> Result<(), Error> {
+        let r = unsafe { sys.sock_shutdown(self.sock.h, 1) }
+        if r < 0 {
+            throw os_error(r as isize)
+        }
+        Ok(())
+    }
+
+    /// The address of the other end.
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
+        sock_addr(self.sock.h, true)
+    }
+
+    /// This end's address.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        sock_addr(self.sock.h, false)
+    }
+}
+
+// ------------------------------------------------------------------- UDP
+
+/// A UDP socket: sends and receives single datagrams.
+///
+///   let sock = try UdpSocket.bind("127.0.0.1:0")
+///   try sock.send_to("ping".as_bytes(), "127.0.0.1:9000")
+///   let mut buf = [0u8; 1500]
+///   let (n, from) = try sock.recv_from(&mut buf)
+pub struct UdpSocket {
+    sock: Socket
+}
+
+impl UdpSocket {
+    /// A socket bound to `addr` (port 0 for any free port).
+    pub fn bind<A: ToSocketAddr>(addr: A) -> Result<UdpSocket, Error> {
+        let a = try addr.to_socket_addr()
+        Ok(UdpSocket { sock: try bound(UDP, a) })
+    }
+
+    /// Send `bytes` as one datagram to `addr`; returns how many were sent.
+    pub fn send_to<A: ToSocketAddr>(&self, bytes: &[u8], addr: A) -> Result<usize, Error> {
+        let a = try addr.to_socket_addr()
+        let n = unsafe { sys.sock_send_to(self.sock.h, bytes as *u8, bytes.len(), a.ip.bits, a.port) }
+        if n < 0 {
+            throw os_error(n)
+        }
+        Ok(n as usize)
+    }
+
+    /// Wait for a datagram and copy it into `buf`; returns its length and
+    /// sender. The rest of a datagram longer than `buf` is lost.
+    pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Error> {
+        let mut out = [0u32; 2]
+        let len = buf.len()
+        let n = unsafe { sys.sock_recv_from(self.sock.h, buf as *u8, len, &mut out as *u32) }
+        if n < 0 {
+            throw os_error(n)
+        }
+        Ok((n as usize, addr_from(&out)))
+    }
+
+    /// The address it is bound to (with the actual port, after binding port 0).
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        sock_addr(self.sock.h, false)
+    }
+}

@@ -1807,6 +1807,48 @@ impl Checker {
         }
     }
 
+    /// Could code holding only a shared reference to a `t` change it? Only
+    /// by writing through a raw pointer it reaches (interior mutability, as
+    /// in `Channel`). False for plain data and plain references, such as a
+    /// `&str`: what they point to cannot be written through them.
+    pub fn mutable_behind_shared(&self, t: &Ty) -> bool {
+        self.mutable_behind_in(t, 0, &mut Vec::new())
+    }
+
+    fn mutable_behind_in(&self, t: &Ty, depth: u32, seen: &mut Vec<Ty>) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        match t {
+            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            Ty::Ref(e, _) | Ty::Array(e, _) | Ty::Slice(e) => {
+                self.mutable_behind_in(e, depth + 1, seen)
+            }
+            Ty::Tuple(ts) => ts
+                .iter()
+                .any(|t| self.mutable_behind_in(t, depth + 1, seen)),
+            Ty::Closure(id) => self.closures[*id as usize]
+                .fields
+                .iter()
+                .any(|t| self.mutable_behind_in(t, depth + 1, seen)),
+            Ty::Adt(id, args) => {
+                if seen.contains(t) {
+                    return false;
+                }
+                seen.push(t.clone());
+                let a = &self.adts[*id as usize];
+                let r = a
+                    .fields
+                    .iter()
+                    .chain(a.variants.iter().flatten())
+                    .any(|f| self.mutable_behind_in(&f.subst(args), depth + 1, seen));
+                seen.pop();
+                r
+            }
+            _ => false,
+        }
+    }
+
     /// Can destroying a value of type `t` read data it borrows? True when a
     /// `drop` block can see the borrows. `Vec`, `Box` and `String` only free
     /// memory and destroy their elements, so they just pass the question on.

@@ -56,6 +56,19 @@ unsafe fn posix_spawn_file_actions_adddup2(actions: *u8, fd: i32, to: i32) -> i3
 unsafe fn posix_spawn_file_actions_destroy(actions: *u8) -> i32
 unsafe fn signal(sig: i32, handler: usize) -> usize
 unsafe fn sched_yield() -> i32
+unsafe fn socket(domain: i32, ty: i32, proto: i32) -> i32
+unsafe fn bind(fd: i32, addr: *u8, len: u32) -> i32
+unsafe fn listen(fd: i32, backlog: i32) -> i32
+unsafe fn accept(fd: i32, addr: *u8, len: *u32) -> i32
+unsafe fn connect(fd: i32, addr: *u8, len: u32) -> i32
+unsafe fn send(fd: i32, buf: *u8, n: usize, flags: i32) -> isize
+unsafe fn recv(fd: i32, buf: *u8, n: usize, flags: i32) -> isize
+unsafe fn sendto(fd: i32, buf: *u8, n: usize, flags: i32, addr: *u8, len: u32) -> isize
+unsafe fn recvfrom(fd: i32, buf: *u8, n: usize, flags: i32, addr: *u8, len: *u32) -> isize
+unsafe fn getsockname(fd: i32, addr: *u8, len: *u32) -> i32
+unsafe fn getpeername(fd: i32, addr: *u8, len: *u32) -> i32
+unsafe fn setsockopt(fd: i32, level: i32, name: i32, value: *u8, len: u32) -> i32
+unsafe fn shutdown(fd: i32, how: i32) -> i32
 
 pub const THREADS: bool = true
 
@@ -456,4 +469,177 @@ pub unsafe fn proc_wait(p: isize) -> i32 {
         }
     }
     if (status & 0x7f) == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) }
+}
+
+// ----------------------------------------------------------------- sockets
+// IPv4 only. Addresses are passed as the IP (`a.b.c.d` as the number
+// `a << 24 | b << 16 | c << 8 | d`) and the port; `out` receives
+// `out[0]` the IP and `out[1]` the port. These return `-errno` on failure.
+
+const AF_INET: i32 = 2
+const F_SETFD: i32 = 2
+const FD_CLOEXEC: i32 = 1
+
+/// Fill the 16-byte `struct sockaddr_in` at `sa`.
+unsafe fn sockaddr_put(sa: *u8, ip: u32, port: u16) {
+    let mut i: usize = 0
+    while i < 16 {
+        *(sa + i) = 0
+        i += 1
+    }
+    if target.SOCKADDR_BSD {
+        // sin_len, then a one-byte sin_family
+        *sa = 16
+        *(sa + 1) = AF_INET as u8
+    } else {
+        *(sa as *u16) = AF_INET as u16
+    }
+    // the port and address in network byte order
+    *(sa + 2) = (port >> 8) as u8
+    *(sa + 3) = port as u8
+    *(sa + 4) = (ip >> 24) as u8
+    *(sa + 5) = (ip >> 16) as u8
+    *(sa + 6) = (ip >> 8) as u8
+    *(sa + 7) = ip as u8
+}
+
+unsafe fn sockaddr_get(sa: *u8, out: *u32) {
+    *out = ((*(sa + 4)) as u32 << 24) | ((*(sa + 5)) as u32 << 16) | ((*(sa + 6)) as u32 << 8) | (*(sa + 7)) as u32
+    *(out + 1) = ((*(sa + 2)) as u32 << 8) | (*(sa + 3)) as u32
+}
+
+/// Close-on-exec, and (where there is no MSG_NOSIGNAL) no SIGPIPE.
+unsafe fn sock_setup(fd: i32) {
+    if target.SOCK_CLOEXEC == 0 {
+        fcntl(fd, F_SETFD, FD_CLOEXEC)
+    }
+    if target.SO_NOSIGPIPE != 0 {
+        let one: i32 = 1
+        setsockopt(fd, target.SOL_SOCKET, target.SO_NOSIGPIPE, &one as *i32 as *u8, 4)
+    }
+}
+
+/// A new socket: `kind` 1 is a TCP stream, 2 a UDP socket. Returns its handle.
+pub unsafe fn sock_open(kind: i32) -> isize {
+    let fd = socket(AF_INET, kind | target.SOCK_CLOEXEC, 0)
+    if fd < 0 {
+        return fail() as isize
+    }
+    sock_setup(fd)
+    fd as isize
+}
+
+/// Bind to `ip:port`; with `reuse`, an address in TIME_WAIT can be reused.
+pub unsafe fn sock_bind(h: isize, ip: u32, port: u16, reuse: bool) -> i32 {
+    if reuse {
+        let one: i32 = 1
+        setsockopt(h as i32, target.SOL_SOCKET, target.SO_REUSEADDR, &one as *i32 as *u8, 4)
+    }
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    if bind(h as i32, p, 16) < 0 { fail() } else { 0 }
+}
+
+pub unsafe fn sock_listen(h: isize, backlog: i32) -> i32 {
+    if listen(h as i32, backlog) < 0 { fail() } else { 0 }
+}
+
+/// Wait for a connection; returns the new socket, and its peer in `out`.
+pub unsafe fn sock_accept(h: isize, out: *u32) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    loop {
+        let mut len: u32 = 16
+        let fd = accept(h as i32, p, &mut len as *u32)
+        if fd >= 0 {
+            sock_setup(fd)
+            sockaddr_get(p, out)
+            return fd as isize
+        }
+        // interrupted, or the connection was reset before it was accepted
+        let e = target.errno()
+        if e != 4 && e != target.ECONNABORTED {
+            return 0 - e as isize
+        }
+    }
+}
+
+pub unsafe fn sock_connect(h: isize, ip: u32, port: u16) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    if connect(h as i32, p, 16) < 0 { fail() } else { 0 }
+}
+
+/// Send on a connected socket; `-EPIPE` (no signal) once the peer has gone.
+pub unsafe fn sock_send(h: isize, buf: *u8, n: usize) -> isize {
+    loop {
+        let r = send(h as i32, buf, n, target.MSG_NOSIGNAL)
+        if r >= 0 || target.errno() != 4 {
+            return if r >= 0 { r } else { fail() as isize }
+        }
+    }
+}
+
+/// Receive from a connected socket; 0 once the peer has closed it.
+pub unsafe fn sock_recv(h: isize, buf: *u8, n: usize) -> isize {
+    loop {
+        let r = recv(h as i32, buf, n, 0)
+        if r >= 0 || target.errno() != 4 {
+            return if r >= 0 { r } else { fail() as isize }
+        }
+    }
+}
+
+/// Send a datagram to `ip:port`.
+pub unsafe fn sock_send_to(h: isize, buf: *u8, n: usize, ip: u32, port: u16) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    loop {
+        let r = sendto(h as i32, buf, n, target.MSG_NOSIGNAL, p, 16)
+        if r >= 0 || target.errno() != 4 {
+            return if r >= 0 { r } else { fail() as isize }
+        }
+    }
+}
+
+/// Receive a datagram; its sender goes in `out`.
+pub unsafe fn sock_recv_from(h: isize, buf: *u8, n: usize, out: *u32) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    loop {
+        let mut len: u32 = 16
+        let r = recvfrom(h as i32, buf, n, 0, p, &mut len as *u32)
+        if r >= 0 {
+            sockaddr_get(p, out)
+            return r
+        }
+        if target.errno() != 4 {
+            return fail() as isize
+        }
+    }
+}
+
+/// The socket's own address (`peer` false) or its peer's, in `out`.
+pub unsafe fn sock_addr(h: isize, peer: bool, out: *u32) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    let mut len: u32 = 16
+    let r = if peer { getpeername(h as i32, p, &mut len as *u32) } else { getsockname(h as i32, p, &mut len as *u32) }
+    if r < 0 {
+        return fail()
+    }
+    sockaddr_get(p, out)
+    0
+}
+
+/// Stop sending (`how` 1), receiving (0) or both (2).
+pub unsafe fn sock_shutdown(h: isize, how: i32) -> i32 {
+    if shutdown(h as i32, how) < 0 { fail() } else { 0 }
+}
+
+pub unsafe fn sock_close(h: isize) {
+    close(h as i32)
 }

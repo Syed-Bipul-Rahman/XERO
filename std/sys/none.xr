@@ -167,3 +167,49 @@ pub unsafe fn pipe_close(h: isize) {}
 pub unsafe fn proc_wait(p: isize) -> i32 {
     -1
 }
+
+pub unsafe fn sock_open(kind: i32) -> isize {
+    -38
+}
+
+pub unsafe fn sock_bind(h: isize, ip: u32, port: u16, reuse: bool) -> i32 {
+    -38
+}
+
+pub unsafe fn sock_listen(h: isize, backlog: i32) -> i32 {
+    -38
+}
+
+pub unsafe fn sock_accept(h: isize, out: *u32) -> isize {
+    -38
+}
+
+pub unsafe fn sock_connect(h: isize, ip: u32, port: u16) -> i32 {
+    -38
+}
+
+pub unsafe fn sock_send(h: isize, buf: *u8, n: usize) -> isize {
+    -38
+}
+
+pub unsafe fn sock_recv(h: isize, buf: *u8, n: usize) -> isize {
+    -38
+}
+
+pub unsafe fn sock_send_to(h: isize, buf: *u8, n: usize, ip: u32, port: u16) -> isize {
+    -38
+}
+
+pub unsafe fn sock_recv_from(h: isize, buf: *u8, n: usize, out: *u32) -> isize {
+    -38
+}
+
+pub unsafe fn sock_addr(h: isize, peer: bool, out: *u32) -> i32 {
+    -38
+}
+
+pub unsafe fn sock_shutdown(h: isize, how: i32) -> i32 {
+    -38
+}
+
+pub unsafe fn sock_close(h: isize) {}
