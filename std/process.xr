@@ -10,8 +10,8 @@
 module std.process
 
 import std.env
-import std.fs
-import std.fs.{Error}
+import std.io
+import std.io.{Error}
 import std.sys
 
 /// What a finished program left behind.
@@ -170,7 +170,7 @@ fn start(program: &str, args: &[&str], capture: bool, input: bool, pipes: *isize
     envp.push(0 as *u8)
     let p = unsafe { sys.proc_spawn(argv.as_slice() as **u8, envp.as_slice() as **u8, capture, input, pipes) }
     if p < 0 {
-        throw fs.error_from(0 - p as i32)
+        throw io.error_from(0 - p as i32)
     }
     Ok(p)
 }
@@ -179,7 +179,7 @@ fn c_string(s: &str) -> Result<Vec<u8>, Error> {
     let mut v: Vec<u8> = Vec.with_capacity(s.len() + 1)
     for b in s.as_bytes() {
         if *b == 0 {
-            throw fs.error_from(-2)
+            throw io.error_from(-2)
         }
         v.push(*b)
     }

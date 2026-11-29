@@ -2,86 +2,33 @@
 
 module std.fs
 
+import std.io
 import std.sys
-import std.sys.target
 import std.os
 import std.time.{Duration}
 
-/// An error from the operating system, such as a missing file.
-pub copy struct Error {
-    code: i32
-}
+/// An error from the operating system, such as a missing file. The same
+/// type as `io.Error`, which every OS operation in the library returns.
+pub type Error = io.Error
 
 const NOT_UTF8: i32 = -1
 const PATH_TOO_LONG: i32 = -2
 
-impl Error {
-    /// The OS error number (`errno`), or a negative value for errors
-    /// detected by Xero itself.
-    pub fn code(&self) -> i32 {
-        self.code
-    }
-
-    /// A short description of the error.
-    pub fn message(&self) -> &str {
-        let c = self.code
-        if c == NOT_UTF8 {
-            "file is not valid UTF-8"
-        } else if c == PATH_TOO_LONG {
-            "path is too long or contains a NUL byte"
-        } else if c == 2 {
-            "no such file or directory"
-        } else if c == 13 {
-            "permission denied"
-        } else if c == 17 {
-            "file exists"
-        } else if c == 20 {
-            "not a directory"
-        } else if c == 21 {
-            "is a directory"
-        } else if c == 24 {
-            "too many open files"
-        } else if c == 28 {
-            "no space left on device"
-        } else if c == target.ENOTEMPTY {
-            "directory not empty"
-        } else if c == 8 {
-            "not an executable program"
-        } else if c == 38 {
-            "not supported on this system"
-        } else {
-            "I/O error"
-        }
-    }
-}
-
-/// An error from an OS error number.
+/// An error from an OS error number; the same as `io.error_from`.
 pub fn error_from(code: i32) -> Error {
-    Error { code: code }
-}
-
-impl Display for Error {
-    fn fmt(&self, out: &mut String) {
-        out.push_str(self.message())
-    }
-}
-
-impl Print for Error {
-    fn write_to(&self, fd: i32) {
-        write_str(fd, self.message())
-    }
+    io.error_from(code)
 }
 
 /// Copy `path` into `buf` with a terminating NUL, as the OS wants it.
 pub fn c_path(path: &str, buf: &mut [u8; 4096]) -> Result<(), Error> {
     let bytes = path.as_bytes()
     if bytes.len() >= 4096 {
-        throw Error { code: PATH_TOO_LONG }
+        throw io.error_from(PATH_TOO_LONG)
     }
     let mut i: usize = 0
     while i < bytes.len() {
         if bytes[i] == 0 {
-            throw Error { code: PATH_TOO_LONG }
+            throw io.error_from(PATH_TOO_LONG)
         }
         buf[i] = bytes[i]
         i += 1
@@ -96,7 +43,7 @@ fn open_mode(path: &str, mode: i32) -> Result<File, Error> {
     try c_path(path, &mut buf)
     let fd = unsafe { sys.fd_open(&buf as *u8, mode) }
     if fd < 0 {
-        throw Error { code: 0 - fd }
+        throw io.error_from(0 - fd)
     }
     Ok(File { fd: fd })
 }
@@ -124,12 +71,7 @@ impl File {
 
     /// Read up to `buf.len()` bytes; returns how many were read (0 at the end).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        let len = buf.len()
-        let n = unsafe { sys.fd_read(self.fd, buf as *u8, len) }
-        if n < 0 {
-            throw Error { code: (0 - n) as i32 }
-        }
-        Ok(n as usize)
+        io.read_into(self.fd, buf)
     }
 
     /// Read everything from the current position to the end.
@@ -155,21 +97,13 @@ impl File {
         let bytes = try self.read_all()
         match String.from_utf8(bytes) {
             Some(s) => Ok(s)
-            None => Err(Error { code: NOT_UTF8 })
+            None => Err(io.error_from(NOT_UTF8))
         }
     }
 
     /// Write all of `bytes`.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let mut done: usize = 0
-        while done < bytes.len() {
-            let n = unsafe { sys.fd_write(self.fd, (bytes as *u8) + done, bytes.len() - done) }
-            if n < 0 {
-                throw Error { code: (0 - n) as i32 }
-            }
-            done += n as usize
-        }
-        Ok(())
+        io.write_all(self.fd, bytes)
     }
 
     /// Write all of `text`.
@@ -206,7 +140,7 @@ pub fn remove(path: &str) -> Result<(), Error> {
     try c_path(path, &mut buf)
     let r = unsafe { sys.file_remove(&buf as *u8) }
     if r < 0 {
-        throw Error { code: 0 - r }
+        throw io.error_from(0 - r)
     }
     Ok(())
 }
@@ -217,7 +151,7 @@ fn path_call(path: &str, f: fn(*u8) -> i32) -> Result<(), Error> {
     try c_path(path, &mut buf)
     let r = f(&buf as *u8)
     if r < 0 {
-        throw Error { code: 0 - r }
+        throw io.error_from(0 - r)
     }
     Ok(())
 }
@@ -312,7 +246,7 @@ pub fn rename(from: &str, to: &str) -> Result<(), Error> {
     try c_path(to, &mut b)
     let r = unsafe { sys.path_rename(&a as *u8, &b as *u8) }
     if r < 0 {
-        throw Error { code: 0 - r }
+        throw io.error_from(0 - r)
     }
     Ok(())
 }
@@ -352,7 +286,7 @@ pub fn metadata(path: &str) -> Result<Metadata, Error> {
     let mut out = [0u64; 3]
     let r = unsafe { sys.path_stat(&buf as *u8, &mut out as *u64) }
     if r < 0 {
-        throw Error { code: 0 - r }
+        throw io.error_from(0 - r)
     }
     Ok(Metadata { kind: out[0], len: out[1], modified: out[2] })
 }
@@ -383,7 +317,7 @@ pub fn read_dir(path: &str) -> Result<Vec<String>, Error> {
     try c_path(path, &mut buf)
     let h = unsafe { sys.dir_open(&buf as *u8) }
     if h < 0 {
-        throw Error { code: 0 - h as i32 }
+        throw io.error_from(0 - h as i32)
     }
     let mut names: Vec<String> = Vec.new()
     let mut name = [0u8; 1024]
@@ -391,7 +325,7 @@ pub fn read_dir(path: &str) -> Result<Vec<String>, Error> {
         let n = unsafe { sys.dir_next(h, &mut name as *u8) }
         if n < 0 {
             unsafe { sys.dir_close(h) }
-            throw Error { code: 0 - n as i32 }
+            throw io.error_from(0 - n as i32)
         }
         if n == 0 {
             break

@@ -1,34 +1,116 @@
-// Low-level I/O on file descriptors.
+// Low-level I/O on file descriptors, and `io.Error`, the error type of
+// every operation that asks the operating system for something (files,
+// directories, processes, the current directory, ...).
 
 module std.io
 
 import std.sys
+import std.sys.target
 
 pub const STDIN: i32 = 0
 pub const STDOUT: i32 = 1
 pub const STDERR: i32 = 2
 
-/// Read up to `buf.len()` bytes; returns the count, or `Err(errno)` on failure.
-pub fn read_into(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+/// An error from the operating system, such as a missing file.
+pub copy struct Error {
+    code: i32
+}
+
+/// `Error.code()` for text that is not valid UTF-8.
+const NOT_UTF8: i32 = -1
+/// `Error.code()` for a path or argument that is too long or has a NUL byte.
+const PATH_TOO_LONG: i32 = -2
+
+impl Error {
+    /// The OS error number (`errno`), or a negative value for errors
+    /// detected by Xero itself.
+    pub fn code(&self) -> i32 {
+        self.code
+    }
+
+    /// Whether this is "no such file or directory".
+    pub fn is_not_found(&self) -> bool {
+        self.code == 2
+    }
+
+    /// A short description of the error.
+    pub fn message(&self) -> &str {
+        let c = self.code
+        if c == NOT_UTF8 {
+            "file is not valid UTF-8"
+        } else if c == PATH_TOO_LONG {
+            "path is too long or contains a NUL byte"
+        } else if c == 2 {
+            "no such file or directory"
+        } else if c == 13 {
+            "permission denied"
+        } else if c == 17 {
+            "file exists"
+        } else if c == 20 {
+            "not a directory"
+        } else if c == 21 {
+            "is a directory"
+        } else if c == 24 {
+            "too many open files"
+        } else if c == 28 {
+            "no space left on device"
+        } else if c == target.ENOTEMPTY {
+            "directory not empty"
+        } else if c == 8 {
+            "not an executable program"
+        } else if c == 38 {
+            "not supported on this system"
+        } else {
+            "I/O error"
+        }
+    }
+}
+
+/// An error from an OS error number (or one of Xero's negative codes).
+pub fn error_from(code: i32) -> Error {
+    Error { code: code }
+}
+
+impl Display for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message())
+    }
+}
+
+impl Print for Error {
+    fn write_to(&self, fd: i32) {
+        write_str(fd, self.message())
+    }
+}
+
+impl Eq for Error {
+    fn eq(&self, other: &Error) -> bool {
+        self.code == other.code
+    }
+}
+
+/// Read up to `buf.len()` bytes from `fd`; returns how many were read (0
+/// at the end of input).
+pub fn read_into(fd: i32, buf: &mut [u8]) -> Result<usize, Error> {
     let len = buf.len()
     let n = unsafe { sys.fd_read(fd, buf as *u8, len) }
     if n < 0 {
-        return Err((0 - n) as i32)
+        throw Error { code: (0 - n) as i32 }
     }
     Ok(n as usize)
 }
 
-/// Write all bytes; returns the number written, or `Err(errno)` on failure.
-pub fn write_all(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
+/// Write all of `bytes` to `fd`.
+pub fn write_all(fd: i32, bytes: &[u8]) -> Result<(), Error> {
     let mut done: usize = 0
     while done < bytes.len() {
         let n = unsafe { sys.fd_write(fd, (bytes as *u8) + done, bytes.len() - done) }
         if n < 0 {
-            return Err((0 - n) as i32)
+            throw Error { code: (0 - n) as i32 }
         }
         done += n as usize
     }
-    Ok(done)
+    Ok(())
 }
 
 /// Terminate the process immediately with `code`.
