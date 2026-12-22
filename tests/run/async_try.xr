@@ -1,0 +1,56 @@
+// `try` and `throw` in an `async fn` return `Poll.Ready(Err(..))` / `Poll.Ready(None)`.
+
+import std.io
+import std.io.{Error}
+import std.task
+
+fn check(x: i32) -> Result<i32, Error> {
+    if x > 0 { Ok(x) } else { Err(io.error_from(2)) }
+}
+
+async fn add_one(x: i32) -> Result<i32, Error> {
+    let a = try check(x)
+    task.yield_now().await
+    let b = try check(a + 1)
+    Ok(b)
+}
+
+async fn refuse(x: i32) -> Result<i32, Error> {
+    task.yield_now().await
+    if x < 0 {
+        throw io.error_from(13)
+    }
+    let a = check(x) catch e { throw e }
+    Ok(a * 10)
+}
+
+async fn double(v: Option<i32>) -> Option<i32> {
+    let a = try v
+    task.yield_now().await
+    Some(a * 2)
+}
+
+fn main() {
+    println(task.block_on(add_one(1)).unwrap())
+    match task.block_on(add_one(0)) {
+        Ok(_) => println("ok?")
+        Err(e) => println(e)
+    }
+    match task.block_on(refuse(-1)) {
+        Ok(_) => println("ok?")
+        Err(e) => println(e)
+    }
+    println(task.block_on(refuse(0)).is_err())
+    println(task.block_on(refuse(4)).unwrap())
+    println(task.block_on(double(Some(21))).unwrap())
+    println(task.block_on(double(None)).is_none())
+}
+
+// output:
+// 2
+// no such file or directory
+// permission denied
+// true
+// 40
+// 42
+// true

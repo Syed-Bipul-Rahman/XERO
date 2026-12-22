@@ -528,6 +528,16 @@ impl<'a> FnCx<'a> {
         x(K::Variant(idx, vec![v]), poll_ty, span)
     }
 
+    /// The value a `return` hands back: `v` itself, or `Poll.Ready(v)` in an
+    /// `async fn` (whose frame's `poll` is what returns).
+    fn returned(&self, v: X, span: Span) -> X {
+        if self.async_cx.is_some() {
+            self.ready(v, span)
+        } else {
+            v
+        }
+    }
+
     /// The `poll` function for a future of type `t`, and its output type.
     fn poll_fn_of(&mut self, t: &Ty, span: Span) -> Result<(String, Ty)> {
         if let Ty::Frame(id) = t {
@@ -1766,6 +1776,7 @@ impl<'a> FnCx<'a> {
                 let v = self.expr_as(inner, &err_ty)?;
                 let idx = self.ck.adts[rid as usize].variant_index("Err").unwrap();
                 let val = x(K::Variant(idx, vec![v]), rt, span);
+                let val = self.returned(val, span);
                 Ok(x(K::Return(Some(Box::new(val))), Ty::Never, span))
             }
             E::Closure(c) => self.closure_expr(c, expected, span),
@@ -5668,15 +5679,16 @@ impl<'a> FnCx<'a> {
             );
             let val = self.new_local("ok", args[0].clone(), false, span, true);
             let err = self.new_local("err", args[1].clone(), false, span, true);
+            let errv = x(
+                K::Variant(
+                    er,
+                    vec![self.use_place(Place::Local(err), args[1].clone(), span)],
+                ),
+                rt,
+                span,
+            );
             let ret = x(
-                K::Return(Some(Box::new(x(
-                    K::Variant(
-                        er,
-                        vec![self.use_place(Place::Local(err), args[1].clone(), span)],
-                    ),
-                    rt,
-                    span,
-                )))),
+                K::Return(Some(Box::new(self.returned(errv, span)))),
                 Ty::Never,
                 span,
             );
@@ -5718,8 +5730,9 @@ impl<'a> FnCx<'a> {
                 a.variant_index("None").unwrap(),
             );
             let val = self.new_local("some", args[0].clone(), false, span, true);
+            let nonev = x(K::Variant(none, Vec::new()), rt, span);
             let ret = x(
-                K::Return(Some(Box::new(x(K::Variant(none, Vec::new()), rt, span)))),
+                K::Return(Some(Box::new(self.returned(nonev, span)))),
                 Ty::Never,
                 span,
             );
