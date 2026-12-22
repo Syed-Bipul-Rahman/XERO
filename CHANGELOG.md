@@ -1,3 +1,7 @@
+## Unreleased
+
+* Adds the `Send` and `Sync` traits: `spawn` and `thread.start` require what they take (and return) to be thread-safe. The compiler decides both from a type's parts; raw pointers and `dyn` objects are neither, and a type built on them opts in with `unsafe impl Send for T {}` (the only use of `unsafe impl`). `Vec`, `Box`, `VecDeque`, `Mutex`, `Channel` and `Atomic` state their thread safety this way. Errors name the variable and the field that is not thread-safe.
+
 ## 0.8.0
 
 * Adds `xeroc fmt`, a formatter: it keeps line breaks and comments and sets indentation, spacing and blank lines; `--check` reports unformatted files. Formatting is checked never to change a program's tokens. The repository's own code is formatted with it.
