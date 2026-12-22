@@ -1,3 +1,14 @@
+## Unreleased
+
+* Adds the `Send` and `Sync` traits: `spawn` and `thread.start` require what they take (and return) to be thread-safe. The compiler decides both from a type's parts; raw pointers and `dyn` objects are neither, and a type built on them opts in with `unsafe impl Send for T {}` (the only use of `unsafe impl`). `Vec`, `Box`, `VecDeque`, `Mutex`, `Channel` and `Atomic` state their thread safety this way. Errors name the variable and the field that is not thread-safe.
+* Adds `std.net`: `TcpListener` (`bind`, `accept`, `incoming`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `read_to_string`, `shutdown_write`, ...), `UdpSocket` (`bind`, `send_to`, `recv_from`) and `SocketAddr`/`Ipv4Addr`, over IPv4 on Linux (system calls), macOS and Linux with libc, and Windows (Winsock). `localhost` works; other host names are not resolved yet.
+* Adds `io.Error`, the one error type for everything that asks the operating system (`fs`, `env`, `process`, `io`, `net`), with `code`, `message` and `is_not_found`; `fs.Error` is the same type. `io.read_into` and `io.write_all` return it instead of a raw `errno`.
+* Changes `thread.sleep_ms(ms)` to `thread.sleep(Duration)`, and renames `mem.realloc_array` to `mem.realloc`; removes `io.exit_process` (use `process.exit`).
+* Adds lookups by borrowed key to `TreeMap` (a `String`-keyed map takes a `&str`), and `Channel.is_empty`.
+* Changes the errors for a misplaced `spawn`, `async` or `.await`, which wrongly said those were not implemented.
+* Fixes printing the same `&str` twice with format arguments failing to borrow-check.
+* Fixes several examples in the language reference.
+
 ## 0.8.0
 
 * Adds `xeroc fmt`, a formatter: it keeps line breaks and comments and sets indentation, spacing and blank lines; `--check` reports unformatted files. Formatting is checked never to change a program's tokens. The repository's own code is formatted with it.

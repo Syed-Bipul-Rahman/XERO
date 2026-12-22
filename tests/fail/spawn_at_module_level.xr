@@ -1,0 +1,6 @@
+spawn {
+    println("hello")
+}
+
+fn main() {}
+// error: `spawn { ... }` is an expression; use it inside a function body

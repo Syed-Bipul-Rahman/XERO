@@ -7,6 +7,9 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::lexer::{Kw, Tok, Token};
 
+/// The error for `await` used as a prefix (it goes after the future).
+const AWAIT_IS_POSTFIX: &str = "`await` goes after the future it waits for: write `future.await` (inside an `async fn` or `async` block)";
+
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
@@ -268,8 +271,19 @@ impl Parser {
                     }
                     path.push(self.ident()?);
                 }
-                let alias = if self.eat_kw(Kw::As) { Some(self.ident()?) } else { None };
+                let alias = if self.eat_kw(Kw::As) {
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
                 ItemKind::Import(Import { path, names, alias })
+            }
+            Tok::Kw(Kw::Unsafe) if matches!(self.peek_at(1), Tok::Kw(Kw::Impl)) => {
+                // `unsafe impl Send for T {}`: the author vouches for it
+                self.bump();
+                let mut i = self.impl_decl()?;
+                i.is_unsafe = true;
+                ItemKind::Impl(i)
             }
             Tok::Kw(Kw::Fn | Kw::Unsafe | Kw::Export) => ItemKind::Fn(self.fn_decl()?),
             Tok::Kw(Kw::Async) if matches!(self.peek_at(1), Tok::Kw(Kw::Fn)) => {
@@ -298,7 +312,11 @@ impl Parser {
             Tok::Kw(Kw::Const) => {
                 self.bump();
                 let name = self.ident()?;
-                let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                let ty = if self.eat(&Tok::Colon) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 self.expect(&Tok::Eq)?;
                 let value = self.expr()?;
                 ItemKind::Const { name, ty, value }
@@ -311,15 +329,27 @@ impl Parser {
                 let ty = self.ty()?;
                 self.expect(&Tok::Eq)?;
                 let value = self.expr()?;
-                ItemKind::Static { name, mutable, ty, value }
+                ItemKind::Static {
+                    name,
+                    mutable,
+                    ty,
+                    value,
+                }
             }
-            Tok::Kw(k @ (Kw::Async | Kw::Spawn | Kw::Await)) => {
+            Tok::Kw(Kw::Async) => {
+                return self
+                    .err("`async` blocks are expressions; at module level, write an `async fn`")
+            }
+            Tok::Kw(Kw::Spawn) => {
+                return self.err("`spawn { ... }` is an expression; use it inside a function body")
+            }
+            Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
+            t => {
                 return self.err(format!(
-                    "`{}` is reserved for Xero's concurrency model and not yet implemented in this compiler version",
-                    crate::lexer::kw_name(k)
+                    "expected an item (fn, struct, enum, trait, impl, import, ...), found {}",
+                    t.describe()
                 ))
             }
-            t => return self.err(format!("expected an item (fn, struct, enum, trait, impl, import, ...), found {}", t.describe())),
         };
         Ok(Item {
             vis,
@@ -693,6 +723,7 @@ impl Parser {
             methods,
             assoc_types,
             drop,
+            is_unsafe: false,
             span: start.to(self.prev_span()),
         })
     }
@@ -1048,8 +1079,10 @@ impl Parser {
             }
             return self.err(match k {
                 Kw::Async => "`async fn` items must be declared at module level".to_string(),
-                Kw::Spawn | Kw::Await => format!("`{what}` is reserved for Xero's concurrency model and not yet implemented in this compiler version"),
-                Kw::Own => "`own` is reserved; ownership is the default for every binding".to_string(),
+                Kw::Await => AWAIT_IS_POSTFIX.to_string(),
+                Kw::Own => {
+                    "`own` is reserved; ownership is the default for every binding".to_string()
+                }
                 _ => format!("`{what}` items must be declared at module level"),
             });
         }
@@ -1539,12 +1572,21 @@ impl Parser {
                                 break;
                             }
                             let pat = p.pattern()?;
-                            let guard = if p.eat_kw(Kw::If) { Some(p.expr()?) } else { None };
+                            let guard = if p.eat_kw(Kw::If) {
+                                Some(p.expr()?)
+                            } else {
+                                None
+                            };
                             p.expect(&Tok::FatArrow)?;
                             p.skip_newlines();
                             let body = p.expr_stmt()?;
                             let span = pat.span.to(body.span);
-                            arms.push(Arm { pat, guard, body, span });
+                            arms.push(Arm {
+                                pat,
+                                guard,
+                                body,
+                                span,
+                            });
                             match p.raw() {
                                 Tok::Comma | Tok::Semi | Tok::Newline => {
                                     p.pos += 1;
@@ -1552,7 +1594,9 @@ impl Parser {
                                 Tok::RBrace => {}
                                 t => {
                                     let d = t.describe();
-                                    return p.err(format!("expected `,` or newline after match arm, found {d}"));
+                                    return p.err(format!(
+                                        "expected `,` or newline after match arm, found {d}"
+                                    ));
                                 }
                             }
                         }
@@ -1564,7 +1608,11 @@ impl Parser {
             }
             Tok::Kw(Kw::Break) => {
                 self.bump();
-                let v = if self.value_follows() { Some(Box::new(self.expr()?)) } else { None };
+                let v = if self.value_follows() {
+                    Some(Box::new(self.expr()?))
+                } else {
+                    None
+                };
                 ExprKind::Break(v)
             }
             Tok::Kw(Kw::Continue) => {
@@ -1573,7 +1621,11 @@ impl Parser {
             }
             Tok::Kw(Kw::Return) => {
                 self.bump();
-                let v = if self.value_follows() { Some(Box::new(self.expr()?)) } else { None };
+                let v = if self.value_follows() {
+                    Some(Box::new(self.expr()?))
+                } else {
+                    None
+                };
                 ExprKind::Return(v)
             }
             Tok::Kw(Kw::Throw) => {
@@ -1606,12 +1658,7 @@ impl Parser {
                     is_async: true,
                 }))
             }
-            Tok::Kw(k @ Kw::Await) => {
-                return self.err(format!(
-                    "`{}` is reserved for Xero's concurrency model and not yet implemented in this compiler version",
-                    crate::lexer::kw_name(k)
-                ))
-            }
+            Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
             t => return self.err(format!("expected an expression, found {}", t.describe())),
         };
         Ok(Expr {

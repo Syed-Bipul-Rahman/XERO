@@ -7,6 +7,8 @@ module std.thread
 
 import std.mem
 import std.sys
+import std.time
+import std.time.{Duration}
 
 struct Packet<T, F> {
     f: F
@@ -36,7 +38,8 @@ pub struct Thread<T, F> {
 }
 
 /// Start `f` on a new thread. `spawn { ... }` is shorthand for `thread.start(|| ...)`.
-pub fn start<T, F: FnOnce() -> T>(f: F) -> Thread<T, F> {
+/// What `f` captures and what it returns must be `Send`.
+pub fn start<T: Send, F: Send + FnOnce() -> T>(f: F) -> Thread<T, F> {
     unsafe {
         let out = mem.alloc<Option<T>>(1)
         ptr_write(out, None)
@@ -74,12 +77,15 @@ impl<T, F> Thread<T, F> {
     }
 }
 
-/// Pause the current thread.
-pub fn sleep_ms(ms: u64) {
-    sys.sleep_ms(ms)
+/// Pause the current thread for `d` (the same as `time.sleep`).
+pub fn sleep(d: Duration) {
+    time.sleep(d)
 }
 
 /// Let other threads run.
 pub fn yield_now() {
     sys.yield_now()
 }
+
+// A handle can be joined from another thread: the result moves there.
+unsafe impl<T: Send, F: Send> Send for Thread<T, F> {}

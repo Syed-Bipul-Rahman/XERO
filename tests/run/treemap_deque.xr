@@ -29,11 +29,15 @@ fn main() {
     println(sorted)
     let mut words: TreeMap<String, usize> = TreeMap.new()
     for w in "pear apple fig apple".split(" ") {
-        let n = match words.get(&w.to_string()) { Some(c) => *c, None => 0 }
+        let n = match words.get(w) { Some(c) => *c, None => 0 }
         words.insert(w.to_string(), n + 1)
     }
     for (w, n) in words.iter() { print("{}:{} ", w, n) }
     println("")
+    // a `TreeMap<String, _>` is looked up by `&str`, like a `HashMap`
+    println(words.contains_key("fig"))
+    println(words.remove("apple").unwrap())
+    println(words.get("apple").is_none())
 
     let mut d: VecDeque<i32> = VecDeque.new()
     for i in 0..5 { d.push_back(i) }
@@ -69,6 +73,9 @@ fn main() {
 // 10000
 // true
 // apple:2 fig:1 pear:1 
+// true
+// 2
+// true
 // 7
 // -2
 // 4

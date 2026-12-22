@@ -231,6 +231,8 @@ pub struct ImplDef {
     pub assoc: Vec<(Ident, TypeExpr)>,
     pub methods: HashMap<String, FnId>,
     pub drop_fn: Option<FnId>,
+    /// `unsafe impl` (only for `Send` and `Sync`).
+    pub is_unsafe: bool,
     pub span: Span,
 }
 
@@ -319,6 +321,9 @@ pub struct Checker {
     pub panic_on_checks: bool,
     /// Check `+`, `-` and `*` on integers for overflow (outside std).
     pub overflow_checks: bool,
+    /// `Send`/`Sync` answers, and the questions being answered (for cycles).
+    auto_cache: HashMap<(Ty, bool), bool>,
+    auto_stack: Vec<(Ty, bool)>,
     /// The symbol of the prelude's `panic`, for run-time checks that fail.
     pub panic_fn: Option<String>,
     queue: VecDeque<(FnKey, String)>,
@@ -356,6 +361,10 @@ pub struct Checker {
 pub struct ClosureDef {
     /// Types of the captured values (the closure's environment struct).
     pub fields: Vec<Ty>,
+    /// The captured variables' names (for messages).
+    pub names: Vec<String>,
+    /// `move` closure: captures by value (else by reference).
+    pub is_move: bool,
     pub params: Vec<Ty>,
     pub ret: Ty,
     /// Symbol of the generated function `(env, params...) -> ret`.
@@ -389,6 +398,8 @@ impl Checker {
             diags: Vec::new(),
             instances: HashMap::new(),
             panic_fn: None,
+            auto_cache: HashMap::new(),
+            auto_stack: Vec::new(),
             overflow_checks: false,
             panic_on_checks: true,
             queue: VecDeque::new(),
@@ -1255,12 +1266,30 @@ impl Checker {
             assoc: decl.assoc_types,
             methods,
             drop_fn,
+            is_unsafe: decl.is_unsafe,
             span: decl.span,
         });
     }
 
     fn validate_impls(&mut self) {
+        let send = self.prelude_trait("Send");
+        let sync = self.prelude_trait("Sync");
         for iid in 0..self.impls.len() {
+            let span = self.impls[iid].span;
+            let tid = self.impls[iid].trait_id;
+            let marker = tid.is_some() && (tid == send || tid == sync);
+            if self.impls[iid].is_unsafe && !marker {
+                self.error(Diagnostic::new(
+                    span,
+                    "`unsafe impl` is only for `Send` and `Sync`, which the compiler cannot check",
+                ));
+                continue;
+            }
+            if marker && !self.impls[iid].is_unsafe {
+                let n = self.traits[tid.unwrap() as usize].name.clone();
+                self.error(Diagnostic::new(span, format!("`{n}` is implemented automatically for types whose parts are `{n}`; for a type it cannot check (one built on raw pointers), write `unsafe impl {n} for ...` after making sure it is thread-safe")));
+                continue;
+            }
             let Some(tid) = self.impls[iid].trait_id else {
                 continue;
             };
@@ -1807,6 +1836,48 @@ impl Checker {
         }
     }
 
+    /// Could code holding only a shared reference to a `t` change it? Only
+    /// by writing through a raw pointer it reaches (interior mutability, as
+    /// in `Channel`). False for plain data and plain references, such as a
+    /// `&str`: what they point to cannot be written through them.
+    pub fn mutable_behind_shared(&self, t: &Ty) -> bool {
+        self.mutable_behind_in(t, 0, &mut Vec::new())
+    }
+
+    fn mutable_behind_in(&self, t: &Ty, depth: u32, seen: &mut Vec<Ty>) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        match t {
+            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            Ty::Ref(e, _) | Ty::Array(e, _) | Ty::Slice(e) => {
+                self.mutable_behind_in(e, depth + 1, seen)
+            }
+            Ty::Tuple(ts) => ts
+                .iter()
+                .any(|t| self.mutable_behind_in(t, depth + 1, seen)),
+            Ty::Closure(id) => self.closures[*id as usize]
+                .fields
+                .iter()
+                .any(|t| self.mutable_behind_in(t, depth + 1, seen)),
+            Ty::Adt(id, args) => {
+                if seen.contains(t) {
+                    return false;
+                }
+                seen.push(t.clone());
+                let a = &self.adts[*id as usize];
+                let r = a
+                    .fields
+                    .iter()
+                    .chain(a.variants.iter().flatten())
+                    .any(|f| self.mutable_behind_in(&f.subst(args), depth + 1, seen));
+                seen.pop();
+                r
+            }
+            _ => false,
+        }
+    }
+
     /// Can destroying a value of type `t` read data it borrows? True when a
     /// `drop` block can see the borrows. `Vec`, `Box` and `String` only free
     /// memory and destroy their elements, so they just pass the question on.
@@ -2099,6 +2170,31 @@ impl Checker {
                 {
                     let tys = self.ty_str(a);
                     let tname = self.trait_str(tid, &targs);
+                    // thread safety: say which part is not, and why
+                    let send = self.prelude_trait("Send") == Some(tid);
+                    if send || self.prelude_trait("Sync") == Some(tid) {
+                        let why = self.auto_why(a, send);
+                        let thread_result = self.modules[module as usize].path == "std.thread"
+                            && g.name.name == "T";
+                        let what = if matches!(a, Ty::Closure(_)) {
+                            "this closure cannot run on another thread".to_string()
+                        } else if thread_result {
+                            format!("a thread cannot return `{tys}`")
+                        } else if send {
+                            format!("`{tys}` cannot be sent to another thread")
+                        } else {
+                            format!("`{tys}` cannot be shared between threads")
+                        };
+                        let tail = if matches!(a, Ty::Closure(_)) {
+                            String::new()
+                        } else if thread_result {
+                            " (what a thread returns goes back to the thread that joins it)"
+                                .to_string()
+                        } else {
+                            format!(" (`{tname}` is required by `{}: {tname}`)", g.name.name)
+                        };
+                        return Err(Diagnostic::new(span, format!("{what}: {why}{tail}")));
+                    }
                     return Err(Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name)));
                 }
                 if let Some((name, want, have)) =
@@ -2721,9 +2817,294 @@ impl Checker {
 
     /// Traits the compiler implements itself: `Future` for the futures of
     /// `async fn`s, and `Copy` for the copy types.
-    fn is_future_frame(&self, t: &Ty, tid: TraitId) -> bool {
-        (matches!(t, Ty::Frame(_)) && self.prelude_trait("Future") == Some(tid))
-            || (self.prelude_trait("Copy") == Some(tid) && self.is_copy(t))
+    fn is_future_frame(&mut self, t: &Ty, tid: TraitId) -> bool {
+        if matches!(t, Ty::Frame(_)) && self.prelude_trait("Future") == Some(tid) {
+            return true;
+        }
+        if self.prelude_trait("Copy") == Some(tid) {
+            return self.is_copy(t);
+        }
+        if self.prelude_trait("Send") == Some(tid) {
+            return self.auto_trait(t, true);
+        }
+        if self.prelude_trait("Sync") == Some(tid) {
+            return self.auto_trait(t, false);
+        }
+        false
+    }
+
+    /// Is `t` `Send` (`send`) or `Sync`? An `unsafe impl` says so; otherwise
+    /// a type is when all its parts are. Raw pointers and trait objects are
+    /// neither. A type that refers back to itself is assumed to be, at that
+    /// point (the usual rule for such cycles).
+    pub fn auto_trait(&mut self, t: &Ty, send: bool) -> bool {
+        let key = (t.clone(), send);
+        if let Some(&r) = self.auto_cache.get(&key) {
+            return r;
+        }
+        if self.auto_stack.contains(&key) {
+            return true;
+        }
+        self.auto_stack.push(key.clone());
+        let name = if send { "Send" } else { "Sync" };
+        let explicit = match self.prelude_trait(name) {
+            Some(tid) => self.find_trait_impl(t, tid).is_some(),
+            None => false,
+        };
+        let r = explicit || self.auto_parts(t, send);
+        self.auto_stack.pop();
+        if self.auto_stack.is_empty() {
+            self.auto_cache.insert(key, r);
+        }
+        r
+    }
+
+    /// Why `t` is not `Send` (`send`) or `Sync`: the first part that is
+    /// not, down to the raw pointer or trait object, and how to fix it.
+    pub fn auto_why(&mut self, t: &Ty, send: bool) -> String {
+        let mut seen = Vec::new();
+        self.auto_why_in(t, send, &mut seen)
+    }
+
+    /// A type for a message: futures and closures by what they are, not by
+    /// their internal names.
+    fn describe_ty(&self, t: &Ty) -> String {
+        match t {
+            Ty::Frame(_) => "a future".into(),
+            Ty::Closure(_) => "a closure".into(),
+            _ => format!("type `{}`", self.ty_str(t)),
+        }
+    }
+
+    fn auto_why_in(&mut self, t: &Ty, send: bool, seen: &mut Vec<(Ty, bool)>) -> String {
+        let ts = self.ty_str(t);
+        let tr = if send { "Send" } else { "Sync" };
+        let key = (t.clone(), send);
+        if seen.contains(&key) {
+            return format!("`{ts}` is not `{tr}`");
+        }
+        seen.push(key);
+        match t {
+            Ty::Ptr(_) => format!("`{ts}` is a raw pointer, which the compiler cannot check"),
+            Ty::Dyn(_) => format!("`{ts}` is a trait object, which may hold anything"),
+            Ty::Ref(inner, m) => {
+                let inner_send = send && *m;
+                let is = if inner_send { "Send" } else { "Sync" };
+                let rest = self.auto_why_in(inner, inner_send, seen);
+                if inner_send {
+                    format!(
+                        "`{ts}` gives exclusive access to `{}`, which must be `Send`, and {rest}",
+                        self.ty_str(inner)
+                    )
+                } else {
+                    format!(
+                        "`{ts}` shares `{}`, which must be `{is}`, and {rest}",
+                        self.ty_str(inner)
+                    )
+                }
+            }
+            Ty::Closure(id) => {
+                let c = &self.closures[*id as usize];
+                let by_ref = !c.is_move;
+                let parts: Vec<(String, Ty)> = c
+                    .names
+                    .iter()
+                    .cloned()
+                    .zip(c.fields.iter().cloned())
+                    .collect();
+                for (n, f) in parts {
+                    if self.auto_trait(&f, send) {
+                        continue;
+                    }
+                    // a variable used by reference: talk about the variable itself
+                    if let (true, Ty::Ref(inner, m)) = (by_ref, &f) {
+                        let inner = (**inner).clone();
+                        let need_send = send && *m;
+                        let rest = self.auto_why_in(&inner, need_send, seen);
+                        let how = if need_send {
+                            "changes it there, so it must be `Send`"
+                        } else {
+                            "uses it there while this thread can too, so it must be `Sync`"
+                        };
+                        return format!(
+                            "it borrows `{n}` ({}) and {how}; {rest}",
+                            self.describe_ty(&inner)
+                        );
+                    }
+                    let why = self.auto_why_in(&f, send, seen);
+                    return format!("it takes `{n}` ({}), and {why}", self.describe_ty(&f));
+                }
+                format!("a closure it uses is not `{tr}`")
+            }
+            Ty::Frame(id) => {
+                let block = self.frames[*id as usize].key.fid == u32::MAX;
+                let ps = self.frames[*id as usize].params.clone();
+                for p in ps {
+                    if !self.auto_trait(&p, send) {
+                        let why = self.auto_why_in(&p, send, seen);
+                        let holds = if block {
+                            "an `async` block's future holds what the block uses"
+                        } else {
+                            "an `async fn`'s future holds its arguments"
+                        };
+                        return format!("{holds}, and {why}");
+                    }
+                }
+                format!("this future is not `{tr}`")
+            }
+            Ty::Array(e, _) | Ty::Slice(e) => self.auto_why_in(&e.clone(), send, seen),
+            Ty::Tuple(es) => {
+                for e in es.clone() {
+                    if !self.auto_trait(&e, send) {
+                        return self.auto_why_in(&e, send, seen);
+                    }
+                }
+                format!("`{ts}` is not `{tr}`")
+            }
+            Ty::Adt(id, args) => {
+                let a = &self.adts[*id as usize];
+                let name = a.name.clone();
+                let is_std = self.modules[a.module as usize].is_std;
+                if is_std && name == "MutexGuard" && send {
+                    return format!("a `MutexGuard` must be dropped, which unlocks its mutex, by the thread that locked it");
+                }
+                // a generic argument first (`Vec<Shared>`: the `Shared`)
+                for g in args.clone() {
+                    if !self.auto_trait(&g, send) {
+                        let why = self.auto_why_in(&g, send, seen);
+                        return format!("`{ts}` holds `{}`, and {why}", self.ty_str(&g));
+                    }
+                }
+                let a = &self.adts[*id as usize];
+                let names = a.field_names();
+                let vnames = a.variant_names();
+                let fields: Vec<(String, Ty)> = if a.is_enum() {
+                    a.variants
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(vi, fs)| {
+                            let vn = vnames.get(vi).cloned().unwrap_or_default();
+                            fs.iter()
+                                .map(move |f| (format!("variant `{vn}`"), f.clone()))
+                                .collect::<Vec<_>>()
+                        })
+                        .map(|(n, f)| (n, f.subst(args)))
+                        .collect()
+                } else {
+                    a.fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            (
+                                format!(
+                                    "field `{}`",
+                                    names.get(i).cloned().unwrap_or_else(|| i.to_string())
+                                ),
+                                f.subst(args),
+                            )
+                        })
+                        .collect()
+                };
+                // a raw pointer or trait object right there explains it best:
+                // look at those before following other fields
+                let mut fields = fields;
+                fields.sort_by_key(|(_, f)| !matches!(f, Ty::Ptr(_) | Ty::Dyn(_)));
+                // a field that only leads back to a type being explained says
+                // nothing: prefer one whose explanation reaches a cause
+                let mut fallback: Option<String> = None;
+                for (what, f) in fields {
+                    if self.auto_trait(&f, send) {
+                        continue;
+                    }
+                    let direct = matches!(f, Ty::Ptr(_) | Ty::Dyn(_));
+                    if !direct {
+                        let mut seen2 = seen.clone();
+                        let inner = self.auto_why_in(&f, send, &mut seen2);
+                        let msg = format!(
+                            "`{name}` has the {what} of type `{}`, and {inner}",
+                            self.ty_str(&f)
+                        );
+                        if inner.ends_with("is not `Send`") || inner.ends_with("is not `Sync`") {
+                            fallback.get_or_insert(msg);
+                            continue;
+                        }
+                        return msg;
+                    }
+                    let kind = if matches!(f, Ty::Ptr(_)) {
+                        "a raw pointer"
+                    } else {
+                        "a trait object"
+                    };
+                    if is_std {
+                        return format!(
+                            "`{name}` holds {kind} (`{}`) and is not `{tr}`",
+                            self.ty_str(&f)
+                        );
+                    }
+                    // with generics, the impl needs them to be thread-safe too
+                    let (generics, for_generics) = if args.is_empty() {
+                        (String::new(), String::new())
+                    } else {
+                        let ps: Vec<String> = self.adts[*id as usize]
+                            .generics
+                            .iter()
+                            .map(|g| g.name.name.clone())
+                            .collect();
+                        let bs: Vec<String> = ps.iter().map(|p| format!("{p}: {tr}")).collect();
+                        (
+                            format!("<{}>", bs.join(", ")),
+                            format!("<{}>", ps.join(", ")),
+                        )
+                    };
+                    return format!(
+                        "`{name}` has the {what}, {kind} `{}`; if `{name}` is in fact safe to {} between threads, say so with `unsafe impl{generics} {tr} for {name}{for_generics} {{}}`",
+                        self.ty_str(&f),
+                        if send { "move" } else { "share" }
+                    );
+                }
+                fallback.unwrap_or_else(|| format!("`{ts}` is not `{tr}`"))
+            }
+            _ => format!("`{ts}` is not `{tr}`"),
+        }
+    }
+
+    fn auto_parts(&mut self, t: &Ty, send: bool) -> bool {
+        match t {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Never | Ty::Str | Ty::FnPtr(..) => true,
+            // `&T` lets another thread read `T`: `T` must be `Sync`; `&mut T`
+            // moves access to `T` itself
+            Ty::Ref(inner, m) => {
+                if send && *m {
+                    self.auto_trait(inner, true)
+                } else {
+                    self.auto_trait(inner, false)
+                }
+            }
+            Ty::Ptr(_) | Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_) => false,
+            Ty::Array(e, _) | Ty::Slice(e) => self.auto_trait(e, send),
+            Ty::Tuple(ts) => ts.clone().iter().all(|e| self.auto_trait(e, send)),
+            Ty::Closure(id) => {
+                let fs = self.closures[*id as usize].fields.clone();
+                fs.iter().all(|e| self.auto_trait(e, send))
+            }
+            // a future is judged by its arguments; values it keeps across an
+            // `.await` are not seen here, which is sound only while no safe
+            // API moves a started future (std's executors poll in place)
+            Ty::Frame(id) => {
+                let ps = self.frames[*id as usize].params.clone();
+                ps.iter().all(|e| self.auto_trait(e, send))
+            }
+            Ty::Adt(id, args) => {
+                let a = &self.adts[*id as usize];
+                let parts: Vec<Ty> = a
+                    .fields
+                    .iter()
+                    .chain(a.variants.iter().flatten())
+                    .map(|f| f.subst(args))
+                    .collect();
+                parts.iter().all(|e| self.auto_trait(e, send))
+            }
+        }
     }
 
     // ------------------------------------------------------- trait objects

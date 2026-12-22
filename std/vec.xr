@@ -40,7 +40,7 @@ impl<T> Vec<T> {
             if self.cap == 0 {
                 self.ptr = mem.alloc<T>(new_cap)
             } else {
-                self.ptr = mem.realloc_array(self.ptr, new_cap)
+                self.ptr = mem.realloc(self.ptr, new_cap)
             }
         }
         self.cap = new_cap
@@ -389,3 +389,8 @@ impl<T: Clone> Clone for Vec<T> {
         v
     }
 }
+
+// A Vec owns its elements: it is as thread-safe as they are.
+unsafe impl<T: Send> Send for Vec<T> {}
+
+unsafe impl<T: Sync> Sync for Vec<T> {}

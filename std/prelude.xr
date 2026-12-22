@@ -926,6 +926,18 @@ impl f32 {
 /// The compiler implements it; use it as a bound: `fn twice<T: Copy>(x: T)`.
 pub trait Copy {}
 
+/// Values that can move to another thread (`spawn` requires it of what it
+/// takes). The compiler decides: a type is `Send` when all its parts are;
+/// `&mut T` is `Send` when `T` is, `&T` when `T` is `Sync`. Raw pointers and
+/// `dyn` objects are not, so a type built on them states it, after checking,
+/// with `unsafe impl Send for MyType {}`.
+pub trait Send {}
+
+/// Values that threads can use through shared references at the same time
+/// (`&T` is `Send` when `T` is `Sync`). Decided like `Send`; a type built on
+/// raw pointers that synchronizes on its own states `unsafe impl Sync`.
+pub trait Sync {}
+
 /// Types that can make an independent copy of a value: `v.clone()`.
 /// Every `copy` type has it.
 pub trait Clone {

@@ -1,0 +1,10 @@
+struct A {
+    x: i32
+}
+
+unsafe impl Clone for A {
+    fn clone(&self) -> A { A { x: self.x } }
+}
+
+fn main() {}
+// error: `unsafe impl` is only for `Send` and `Sync`, which the compiler cannot check
