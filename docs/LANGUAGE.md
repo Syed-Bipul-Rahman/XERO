@@ -671,6 +671,7 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 | `std.env` | `args`, `arg`, `arg_count`, `var`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir` |
 | `std.process` | `run` (collects `Output`: `status`, `stdout`, `stderr`, `success`), `run_with_input`, `status` (all fail with `io.Error`), `exit` |
 | `std.time` | `Duration` (`from_secs from_millis from_micros from_nanos from_secs_f64 zero as_secs as_millis as_micros as_nanos as_secs_f64 subsec_nanos is_zero saturating_sub`, arithmetic, comparison, printable), `Instant` (`now elapsed duration_since`), `sleep`, `since_epoch`, `sleep_async` |
+| `std.net` | `TcpListener` (`bind`, `accept`, `incoming`, `local_addr`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `UdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), `SocketAddr` (`new`, `parse`, `ip`, `port`, printable), `Ipv4Addr`; sockets close when destroyed, errors are `io.Error`s |
 | `std.os` | `NAME` (`"linux"`, `"macos"`, `"windows"`, `"wasm"`, `"none"`), `ARCH`, `POINTER_BITS` |
 | `std.thread` | `start` (what `spawn` calls), `Thread<T, F>` with `join`, `sleep` (takes a `Duration`), `yield_now` |
 | `std.task` | `block_on`, `yield_now`, `join`, `Executor` (`new`, `start`, `run`, `pending`) |
@@ -785,6 +786,43 @@ last changed, as a `Duration` since 1970 (like `time.since_epoch()`).
 `time.sleep_async` sleeps without blocking other tasks; one timer thread,
 started on first use, wakes every sleeping task at its deadline.
 
+### Networking
+
+`std.net` has TCP connections and UDP datagrams over IPv4. Addresses are
+written `IP:PORT`; `"localhost"` means 127.0.0.1, and port 0 lets the system
+pick a free port (`local_addr` says which). Calls block until they are done,
+a socket is closed when it is destroyed, and errors are `fs.Error`s such as
+"connection refused".
+
+```xero
+import std.net.{SocketAddr, TcpListener, TcpStream, UdpSocket}
+
+let listener = try TcpListener.bind("127.0.0.1:0")
+let addr = try listener.local_addr()        // e.g. 127.0.0.1:40213
+{
+    let server = spawn {
+        // echo one connection back
+        let (mut conn, from) = listener.accept().unwrap()
+        let text = conn.read_to_string().unwrap()
+        conn.write_all(text.as_bytes()).unwrap()
+    }
+    let mut stream = try TcpStream.connect(addr)
+    try stream.write_str("hello")
+    try stream.shutdown_write()                 // the server reads the end
+    println(try stream.read_to_string())        // hello
+}
+
+let sock = try UdpSocket.bind("127.0.0.1:0")
+try sock.send_to("ping".as_bytes(), sock.local_addr().unwrap())
+let mut buf = [0u8; 1500]
+let (n, from) = try sock.recv_from(&mut buf)  // 4 bytes, from itself
+let a = SocketAddr.parse("10.0.0.1:8080").unwrap()
+println("{} {}", a.ip(), a.port())             // 10.0.0.1 8080
+```
+
+Host names other than `localhost` are not looked up, and IPv6 is not
+supported yet.
+
 ### The runtime
 
 On **Linux**, Xero programs don't use the C library. The standard library
@@ -806,9 +844,9 @@ choose explicitly.
 
 On **macOS** programs use the system library (`libSystem`), which is the only
 supported way to talk to the macOS kernel. On **Windows** they use the C
-runtime and `kernel32`. On bare-metal and wasm targets there is no OS: a
-program that prints or allocates must provide `write`, `malloc`, `free`,
-`realloc`, `memmove` and `abort` itself.
+runtime, `kernel32` and Windows Sockets (`ws2_32`). On bare-metal and wasm
+targets there is no OS: a program that prints or allocates must provide
+`write`, `malloc`, `free`, `realloc`, `memmove` and `abort` itself.
 
 ## 11. Concurrency
 
