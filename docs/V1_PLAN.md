@@ -1,4 +1,4 @@
-# Plan to 1.0 (work paused 2026-11-29)
+# Plan to 1.0
 
 Status of the work toward Xero 1.0, and how to pick it up again.
 Releases: v0.8.0 is the latest. v0.9, v0.10 and v0.11 (and v0.12 if
@@ -12,32 +12,14 @@ every 1.x, and nothing safe can corrupt memory or race. So before 1.0:
 soundness holes closed, syntax and std names frozen, and the tooling people
 expect.
 
-## v0.9 — soundness and standard library (in progress)
+## v0.9 — soundness and standard library (done, not released)
 
-Work is split across branches (all pushed to GitHub):
-
-| Branch | Content | State |
-|---|---|---|
-| `xeroc-bootstrap` | `Send` and `Sync` (commit f893279): spawn/thread.start require them, `unsafe impl` to opt in, std types opted in, clear errors, tests and docs | Done and tested; independent soundness review (below) still to do |
-| `v09-net` | `std.net`: SocketAddr, TcpListener, TcpStream, UdpSocket on Linux (syscalls), libc/macOS, Windows (winsock) | Last commit is WIP: builds, the address part of tests/run/net.xr runs; TCP/UDP, the libc and qemu runs, Windows linking of ws2_32 and the docs section are unverified |
-| `v09-std` | `io.Error` as the one OS error type (fs.Error kept compatible), std naming pass (docs/STD_REVIEW.md), doc fixes | Two finished commits (all tests pass); the last commit is WIP in the doc pass (keyword table, checking every doc example compiles) |
-
-To resume v0.9:
-1. Finish `v09-std`: complete the doc-example check and keyword table, then
-   review the WIP commit.
-2. Finish `v09-net`: run tests/run/net.xr fully (native, `--libc`, qemu
-   aarch64/riscv64), compile-check Windows and macOS objects, add the
-   "Networking" section to docs/LANGUAGE.md. `std.net` should switch from
-   `fs.Error` to `io.Error` once `v09-std` is merged.
-3. Review: a soundness hunt on Send/Sync (try to get a raw-pointer value
-   onto another thread through Box/Vec/Option/closures/dyn/generics/async
-   futures/statics; check MutexGuard, thread handles, Executor/Waker are not
-   accidentally Send; check ordinary scoped-thread code still compiles), and
-   a review of the other two branches.
-4. Merge `v09-std`, then `v09-net` into `xeroc-bootstrap` (likely
-   conflicts: src/driver.rs STD_MODULES, docs/LANGUAGE.md, std/fs.xr), run
-   the full suite (+ `--libc`, + qemu), push, run CI on all platforms.
-5. Add CHANGELOG entries under an "Unreleased" heading (no version bump).
+Merged on `xeroc-bootstrap`: `Send`/`Sync` (reviewed twice by the PM agent,
+its findings fixed), `std.net` (TCP/UDP), `io.Error` and the std naming
+pass (docs/STD_REVIEW.md), and the documentation fixes. Tested natively,
+with `--libc`, and under qemu for aarch64 and riscv64; Windows and macOS
+are compile-checked here and run in CI. Changelog entries are under
+"Unreleased".
 
 ## v0.10 — tooling
 
