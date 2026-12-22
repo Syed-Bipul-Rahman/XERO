@@ -11,9 +11,6 @@ import std.time.{Duration}
 /// type as `io.Error`, which every OS operation in the library returns.
 pub type Error = io.Error
 
-const NOT_UTF8: i32 = -1
-const PATH_TOO_LONG: i32 = -2
-
 /// An error from an OS error number; the same as `io.error_from`.
 pub fn error_from(code: i32) -> Error {
     io.error_from(code)
@@ -23,12 +20,12 @@ pub fn error_from(code: i32) -> Error {
 pub fn c_path(path: &str, buf: &mut [u8; 4096]) -> Result<(), Error> {
     let bytes = path.as_bytes()
     if bytes.len() >= 4096 {
-        throw io.error_from(PATH_TOO_LONG)
+        throw io.error_from(io.PATH_TOO_LONG)
     }
     let mut i: usize = 0
     while i < bytes.len() {
         if bytes[i] == 0 {
-            throw io.error_from(PATH_TOO_LONG)
+            throw io.error_from(io.PATH_TOO_LONG)
         }
         buf[i] = bytes[i]
         i += 1
@@ -97,7 +94,7 @@ impl File {
         let bytes = try self.read_all()
         match String.from_utf8(bytes) {
             Some(s) => Ok(s)
-            None => Err(io.error_from(NOT_UTF8))
+            None => Err(io.error_from(io.NOT_UTF8))
         }
     }
 

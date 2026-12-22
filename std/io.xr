@@ -17,11 +17,11 @@ pub copy struct Error {
 }
 
 /// `Error.code()` for text that is not valid UTF-8.
-const NOT_UTF8: i32 = -1
+pub const NOT_UTF8: i32 = -1
 /// `Error.code()` for a network address that could not be parsed (`std.net`).
-const BAD_ADDRESS: i32 = -3
+pub const BAD_ADDRESS: i32 = -3
 /// `Error.code()` for a path or argument that is too long or has a NUL byte.
-const PATH_TOO_LONG: i32 = -2
+pub const PATH_TOO_LONG: i32 = -2
 
 impl Error {
     /// The OS error number (`errno`), or a negative value for errors

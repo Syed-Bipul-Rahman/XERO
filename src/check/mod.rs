@@ -2185,8 +2185,6 @@ impl Checker {
                         } else {
                             format!("`{tys}` cannot be shared between threads")
                         };
-                        let thread_result = self.modules[module as usize].path == "std.thread"
-                            && g.name.name == "T";
                         let tail = if matches!(a, Ty::Closure(_)) {
                             String::new()
                         } else if thread_result {
@@ -2939,11 +2937,17 @@ impl Checker {
                 format!("a closure it uses is not `{tr}`")
             }
             Ty::Frame(id) => {
+                let block = self.frames[*id as usize].key.fid == u32::MAX;
                 let ps = self.frames[*id as usize].params.clone();
                 for p in ps {
                     if !self.auto_trait(&p, send) {
                         let why = self.auto_why_in(&p, send, seen);
-                        return format!("an `async fn`'s future holds its arguments, and {why}");
+                        let holds = if block {
+                            "an `async` block's future holds what the block uses"
+                        } else {
+                            "an `async fn`'s future holds its arguments"
+                        };
+                        return format!("{holds}, and {why}");
                     }
                 }
                 format!("this future is not `{tr}`")
@@ -2961,7 +2965,7 @@ impl Checker {
                 let a = &self.adts[*id as usize];
                 let name = a.name.clone();
                 let is_std = self.modules[a.module as usize].is_std;
-                if is_std && name == "MutexGuard" {
+                if is_std && name == "MutexGuard" && send {
                     return format!("a `MutexGuard` must be dropped, which unlocks its mutex, by the thread that locked it");
                 }
                 // a generic argument first (`Vec<Shared>`: the `Shared`)
@@ -3005,17 +3009,26 @@ impl Checker {
                 // look at those before following other fields
                 let mut fields = fields;
                 fields.sort_by_key(|(_, f)| !matches!(f, Ty::Ptr(_) | Ty::Dyn(_)));
+                // a field that only leads back to a type being explained says
+                // nothing: prefer one whose explanation reaches a cause
+                let mut fallback: Option<String> = None;
                 for (what, f) in fields {
                     if self.auto_trait(&f, send) {
                         continue;
                     }
                     let direct = matches!(f, Ty::Ptr(_) | Ty::Dyn(_));
                     if !direct {
-                        let inner = self.auto_why_in(&f, send, seen);
-                        return format!(
+                        let mut seen2 = seen.clone();
+                        let inner = self.auto_why_in(&f, send, &mut seen2);
+                        let msg = format!(
                             "`{name}` has the {what} of type `{}`, and {inner}",
                             self.ty_str(&f)
                         );
+                        if inner.ends_with("is not `Send`") || inner.ends_with("is not `Sync`") {
+                            fallback.get_or_insert(msg);
+                            continue;
+                        }
+                        return msg;
                     }
                     let kind = if matches!(f, Ty::Ptr(_)) {
                         "a raw pointer"
@@ -3028,23 +3041,28 @@ impl Checker {
                             self.ty_str(&f)
                         );
                     }
-                    let generics = if args.is_empty() {
-                        String::new()
+                    // with generics, the impl needs them to be thread-safe too
+                    let (generics, for_generics) = if args.is_empty() {
+                        (String::new(), String::new())
                     } else {
                         let ps: Vec<String> = self.adts[*id as usize]
                             .generics
                             .iter()
                             .map(|g| g.name.name.clone())
                             .collect();
-                        format!("<{}>", ps.join(", "))
+                        let bs: Vec<String> = ps.iter().map(|p| format!("{p}: {tr}")).collect();
+                        (
+                            format!("<{}>", bs.join(", ")),
+                            format!("<{}>", ps.join(", ")),
+                        )
                     };
                     return format!(
-                        "`{name}` has the {what}, {kind} `{}`; if `{name}` is in fact safe to {} between threads, say so with `unsafe impl{generics} {tr} for {name}{generics} {{}}`",
+                        "`{name}` has the {what}, {kind} `{}`; if `{name}` is in fact safe to {} between threads, say so with `unsafe impl{generics} {tr} for {name}{for_generics} {{}}`",
                         self.ty_str(&f),
                         if send { "move" } else { "share" }
                     );
                 }
-                format!("`{ts}` is not `{tr}`")
+                fallback.unwrap_or_else(|| format!("`{ts}` is not `{tr}`"))
             }
             _ => format!("`{ts}` is not `{tr}`"),
         }

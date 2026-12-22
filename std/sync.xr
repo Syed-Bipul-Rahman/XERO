@@ -298,3 +298,10 @@ unsafe impl<T: Sync> Sync for MutexGuard<T> {}
 unsafe impl<T: Send> Send for Channel<T> {}
 
 unsafe impl<T: Send> Sync for Channel<T> {}
+
+// `Atomic<T>` holds a plain `T`, so it is as thread-safe as `T` (the
+// integers it is used with are). A raw pointer in an Atomic is only ever
+// loaded and stored atomically, never dereferenced by the Atomic itself.
+unsafe impl<T> Send for Atomic<*T> {}
+
+unsafe impl<T> Sync for Atomic<*T> {}

@@ -28,10 +28,6 @@ import std.sys
 
 const TCP: i32 = 1
 const UDP: i32 = 2
-// io.Error's codes for text that is not UTF-8 and for an address that
-// does not parse
-const NOT_UTF8: i32 = -1
-const BAD_ADDRESS: i32 = -3
 
 /// The error with number `code` (an `errno`, or one of the codes above).
 /// Every error this module returns is made here.
@@ -252,7 +248,7 @@ impl ToSocketAddr for &str {
     fn to_socket_addr(&self) -> Result<SocketAddr, Error> {
         match SocketAddr.parse(*self) {
             Some(a) => Ok(a)
-            None => Err(error(BAD_ADDRESS))
+            None => Err(error(io.BAD_ADDRESS))
         }
     }
 }
@@ -450,7 +446,7 @@ impl TcpStream {
         match String.from_utf8(bytes) {
             Some(s) => Ok(s)
             // the same error as fs.File.read_to_string's
-            None => Err(error(NOT_UTF8))
+            None => Err(error(io.NOT_UTF8))
         }
     }
 
