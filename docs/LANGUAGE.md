@@ -31,14 +31,15 @@ that are reserved but not implemented yet are marked **(reserved)**.
 | Control flow | `if` `else` `match` `for` `while` `loop` `break` `continue` |
 | Types | `struct` `enum` `trait` `impl` `type` `where` `extends` |
 | Ownership | `own` (reserved) `borrow` `move` `copy` `drop` `unsafe` |
-| Concurrency | `spawn` · `async` `await` (reserved) |
+| Concurrency | `spawn` `async` `await` (postfix: `future.await`) |
 | Errors | `try` `catch` `throw` |
 | Literals | `true` `false` |
 | Misc | `as` `in` `is` `self` `Self` |
 
 Xero deliberately has no `class`, `new`, `null`, `extends` for classes,
 `implements`, `go` or `chan`. `struct`, `trait` and `impl` cover composition.
-Concurrency is `spawn { ... }` plus library types such as `Channel<T>` and `Mutex<T>` (section 11).
+Concurrency is `spawn { ... }` plus library types such as `Channel<T>` and `Mutex<T>` (section 11),
+and `async fn`, `async { ... }` and `.await` (section 12).
 
 ## 2. Items
 
@@ -70,7 +71,9 @@ explicitly. Struct fields are private to their module unless they are marked `pu
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
 `Result`, `Ok`, `Err`, `Print`, `print`, `println`, `eprint`, `eprintln`,
-`panic`, `assert`, `Vec`, `String` and `Box`.
+`format`, `panic`, `assert`, `assert_eq`, `assert_ne`, the operator and
+iterator traits, `Vec`, `String`, `Box`, `HashMap`, `HashSet`, `TreeMap` and
+`VecDeque` (section 10).
 
 ## 3. Types
 
@@ -222,9 +225,10 @@ The rules in detail:
   inside a loop is an error on the next iteration. The compiler inserts a
   one-bit drop flag only where ownership depends on control flow, and LLVM
   removes most of them.
-* **Moving a field out** (`let n = holder.name`) consumes the whole struct. The
-  remaining fields are dropped immediately and the struct can't be used again.
-  You can't move a field out of a type that has a `drop` block.
+* **Moving a field out** (`let n = holder.name`) moves only that field (rule
+  6). The other fields stay usable and are dropped at the end of the scope;
+  the struct as a whole can't be used again. You can't move a field out of a
+  type that has a `drop` block.
 * **Two-phase borrows**: `v.push(v.len())` is allowed. The receiver's `&mut`
   borrow only becomes active when the call starts.
 * `drop x` destroys `x` immediately.
@@ -422,7 +426,7 @@ time. It lives behind a pointer: `&dyn Shape`, `&mut dyn Shape` or
 automatically, and method calls go through a vtable (one per type and trait).
 
 ```xero
-let shapes: Vec<Box<dyn Shape>> = ...
+let mut shapes: Vec<Box<dyn Shape>> = Vec.new()
 shapes.push(Box.new(Circle { r: 1.0 }))
 shapes.push(Box.new(Rect { w: 2.0, h: 3.0 }))
 for s in &shapes {
@@ -615,22 +619,22 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 
 | Module | Contents |
 |---|---|
-| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`, `Future`, `Poll`, `Context`, `Waker` |
+| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
-| `std.mem` | `Box<T>`, `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
-| `std.vec` | `Vec<T>`: `push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
-| `std.string` | `String`: `from new from_utf8 push_str push_byte push_int as_str as_bytes into_bytes len truncate equals clear`, `+` and `+=` with a `&str`, every `str` method, and `is_utf8` |
-| `std.collections` | `HashMap<K, V>` (`new with_capacity len is_empty insert get get_mut contains_key remove get_or_insert_with clear iter keys values`, `map[&key]`), `HashSet<T>` (`new len is_empty insert contains remove clear iter`), `TreeMap<K, V>` in key order (`new len is_empty insert get get_mut contains_key remove first last clear iter keys values`), `VecDeque<T>` (`new len is_empty push_back push_front pop_back pop_front front back get get_mut clear iter`, `d[i]`) |
+| `std.mem` | `Box<T>` (`new get get_mut set into_inner as_ptr`; method calls reach the boxed value), `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
+| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
+| `std.string` | `String`: `from new from_utf8 push_str push_byte push_int as_str as_bytes into_bytes len is_empty truncate equals clear`, `+` and `+=` with a `&str`, every `str` method, and `is_utf8` |
+| `std.collections` | `HashMap<K, V>` (`new with_capacity len is_empty insert get get_mut contains_key remove get_or_insert_with clear iter keys values`, `map[&key]`), `HashSet<T>` (`new len is_empty insert contains remove clear iter`), `TreeMap<K, V>` in key order (`new len is_empty insert get get_mut contains_key remove first last clear iter keys values`), `VecDeque<T>` (`new len is_empty push_back push_front pop_back pop_front front back get get_mut clear iter`, `d[i]`). Map and set lookups take any borrowed form of the key (`&str` for a `String` key) |
 | `std.math` | `min max clamp abs isqrt sqrt pow_int gcd PI E` |
-| `std.io` | `read_into write_all STDIN STDOUT STDERR`, and `Error` (`code`, `message`, `is_not_found`, `==`, printable) with `error_from`: the error type of every OS operation (`std.fs`, `std.env`, `std.process`) |
+| `std.io` | `read_into` (`Result<usize, Error>`), `write_all` (`Result<(), Error>`), `STDIN STDOUT STDERR`, and `Error` (`code`, `message`, `is_not_found`, `==`, printable) with `error_from`: the error type of every OS operation (`std.fs`, `std.env`, `std.process`) |
 | `std.fs` | `File` (`open`, `create`, `append`, `read`, `read_all`, `read_to_string`, `write`, `write_str`; closed when destroyed), `read_to_string`, `read`, `write`, `remove`, `rename`, `create_dir`, `create_dir_all`, `remove_dir`, `remove_dir_all`, `read_dir`, `metadata` (`is_file`, `is_dir`, `len`, `modified`), `exists`, `is_file`, `is_dir`, `parent`, `join`, `Error` (the same type as `io.Error`) and `error_from` |
 | `std.env` | `args`, `arg`, `arg_count`, `var`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir` |
-| `std.process` | `run` (collects `Output`: `status`, `stdout`, `stderr`, `success`), `run_with_input`, `status`, `exit` |
-| `std.time` | `Duration` (`from_secs from_millis from_micros from_nanos from_secs_f64 as_secs as_millis as_micros as_nanos as_secs_f64`, arithmetic, printable), `Instant` (`now elapsed duration_since`), `sleep`, `since_epoch`, `sleep_async` |
+| `std.process` | `run` (collects `Output`: `status`, `stdout`, `stderr`, `success`), `run_with_input`, `status` (all fail with `io.Error`), `exit` |
+| `std.time` | `Duration` (`from_secs from_millis from_micros from_nanos from_secs_f64 zero as_secs as_millis as_micros as_nanos as_secs_f64 subsec_nanos is_zero saturating_sub`, arithmetic, comparison, printable), `Instant` (`now elapsed duration_since`), `sleep`, `since_epoch`, `sleep_async` |
 | `std.os` | `NAME` (`"linux"`, `"macos"`, `"windows"`, `"wasm"`, `"none"`), `ARCH`, `POINTER_BITS` |
 | `std.thread` | `start` (what `spawn` calls), `Thread<T, F>` with `join`, `sleep` (takes a `Duration`), `yield_now` |
 | `std.task` | `block_on`, `yield_now`, `join`, `Executor` (`new`, `start`, `run`, `pending`) |
-| `std.sync` | `Mutex<T>` (`lock`, `with`, `into_inner`; guards `get`, `get_mut`, `set`), `Channel<T>` (`send`, `recv`, `try_recv`, `close`, `len`, `is_empty`), `Atomic<T>` (`load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`), `AtomicBool` |
+| `std.sync` | `Mutex<T>` (`new`, `lock`, `with`, `into_inner`; guards `get`, `get_mut`, `set`), `Channel<T>` (`new`, `send`, `recv`, `try_recv`, `close`, `len`, `is_empty`), `Atomic<T>` (`new`, `load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`), `AtomicBool` (`new`, `load`, `store`, `swap`) |
 
 The standard library is written in Xero. Code you don't call is never compiled
 into your program.
@@ -858,7 +862,8 @@ fn main() {
   holds the function's state (its locals and where it stopped). The compiler
   turns the function into a state machine; there is no hidden allocation and
   no required runtime.
-* `future.await` (inside an `async fn`) waits for another future. While it is
+* `future.await` (inside an `async fn` or an `async` block) waits for another
+  future; `await` always goes after the future, never before it. While it is
   not ready, the enclosing function stops there, and continues when it is next
   polled.
 * A future does nothing until something polls it: `task.block_on(f)` runs one
@@ -887,8 +892,9 @@ fn main() {
 * `async { ... }` is a future made from a block: it borrows the variables it
   uses, and `async move { ... }` takes them, like closures:
   `ex.start(async move { worker(id).await })`.
-* A future that is created and then dropped without being awaited or run is a
-  compile error, since it would never do anything.
+* A future that is thrown away as soon as it is made (calling `fetch(1)` as a
+  statement, without `.await`) is a compile error, since it would never do
+  anything.
 * An `async fn` cannot call itself (its future would contain itself), and
   `.await` is not allowed in plain closures.
 
