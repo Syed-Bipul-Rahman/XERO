@@ -1,0 +1,50 @@
+// Formatting a value only reads it: printing a `&str` (or a struct of
+// references) twice, or formatting it while a `String` is being built, must
+// not count as storing the output buffer's borrow inside it.
+
+struct Pair {
+    a: &str
+    b: &str
+}
+
+impl Display for Pair {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.a)
+        out.push_byte('+')
+        out.push_str(self.b)
+    }
+}
+
+fn show(text: &str) {
+    match Some(1) {
+        Some(n) => println("{} -> {}", text, n)
+        None => println("{} -> none", text)
+    }
+    println("{} {}", text, 2)
+}
+
+fn main() {
+    let s = "x"
+    println("{}", s)
+    println("{}", s)
+    let t = format("[{}]", s)
+    let u = format("<{}>", s)
+    println("{} {}", t, u)
+    show("y")
+    let owned = String.from("z")
+    let p = Pair { a: owned.as_str(), b: s }
+    println("{}", p)
+    println("{} and {}", p, p)
+    let r = &s
+    println("{} {}", r, s)
+}
+
+// output:
+// x
+// x
+// [x] <x>
+// y -> 1
+// y 2
+// z+x
+// z+x and z+x
+// x x
