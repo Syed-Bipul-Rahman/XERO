@@ -155,12 +155,30 @@ pub fn yield_now() {
 // ------------------------------------------------- processes, files, memory
 // File functions return a negative error code (`-errno`) on failure.
 
+unsafe fn _set_invalid_parameter_handler(h: fn(*u16, *u16, *u16, u32, usize)) -> usize
+
+static mut CRT_READY: bool = false
+
+fn ignore_invalid_parameter(expr: *u16, func: *u16, file: *u16, line: u32, reserved: usize) {}
+
+/// By default the C runtime ends the program when a function gets a bad
+/// argument (such as a file descriptor that is not open); with this
+/// handler the function fails with `errno` instead, as on other systems.
+unsafe fn crt_ready() {
+    if !CRT_READY {
+        _set_invalid_parameter_handler(ignore_invalid_parameter)
+        CRT_READY = true
+    }
+}
+
 pub unsafe fn fd_write(fd: i32, buf: *u8, count: usize) -> isize {
+    crt_ready()
     let n = _write(fd, buf, (if count > 0x40000000 { 0x40000000 } else { count }) as u32) as isize
     if n < 0 { 0 - target.errno() as isize } else { n }
 }
 
 pub unsafe fn fd_read(fd: i32, buf: *u8, count: usize) -> isize {
+    crt_ready()
     let n = _read(fd, buf, (if count > 0x40000000 { 0x40000000 } else { count }) as u32) as isize
     if n < 0 { 0 - target.errno() as isize } else { n }
 }
@@ -175,11 +193,13 @@ pub unsafe fn fd_open(path: *u8, mode: i32) -> i32 {
     } else {
         target.O_WRONLY | target.O_CREAT | target.O_APPEND
     }
+    crt_ready()
     let fd = _open(path, flags | target.O_CLOEXEC, 0x180)
     if fd < 0 { 0 - target.errno() } else { fd }
 }
 
 pub unsafe fn fd_close(fd: i32) {
+    crt_ready()
     _close(fd)
 }
 
