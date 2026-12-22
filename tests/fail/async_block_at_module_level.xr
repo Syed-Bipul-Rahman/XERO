@@ -1,0 +1,6 @@
+async {
+    1
+}
+
+fn main() {}
+// error: `async` blocks are expressions; at module level, write an `async fn`

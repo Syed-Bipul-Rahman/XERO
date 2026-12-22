@@ -556,11 +556,11 @@ impl<K: Ord, V> TreeMap<K, V> {
         x
     }
 
-    pub fn get(&self, key: &K) -> Option<&V> {
+    pub fn get<Q>(&self, key: &Q) -> Option<&V> where K: Borrow<Q> {
         let mut cur = &self.root
         while cur is Some(b) {
             let n = b.get()
-            match key.cmp(&n.key) {
+            match key.cmp(borrow_as<K, Q>(&n.key)) {
                 Ordering.Less => cur = &n.left
                 Ordering.Greater => cur = &n.right
                 Ordering.Equal => return Some(&n.value)
@@ -569,11 +569,11 @@ impl<K: Ord, V> TreeMap<K, V> {
         None
     }
 
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V> where K: Borrow<Q> {
         tree_get_mut(&mut self.root, key)
     }
 
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key<Q>(&self, key: &Q) -> bool where K: Borrow<Q> {
         self.get(key).is_some()
     }
 
@@ -591,7 +591,7 @@ impl<K: Ord, V> TreeMap<K, V> {
     }
 
     /// Take the entry for `key` out; returns its value.
-    pub fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V> where K: Borrow<Q> {
         let mut out: Option<V> = None
         let root = self.root.take()
         self.root = tree_remove(root, key, &mut out)
@@ -641,11 +641,11 @@ impl<K: Ord, V> TreeMap<K, V> {
     }
 }
 
-fn tree_get_mut<K: Ord, V>(slot: &mut Option<Box<TreeNode<K, V>>>, key: &K) -> Option<&mut V> {
+fn tree_get_mut<K: Ord + Borrow<Q>, V, Q>(slot: &mut Option<Box<TreeNode<K, V>>>, key: &Q) -> Option<&mut V> {
     match slot {
         Some(b) => {
             let n = b.get_mut()
-            match key.cmp(&n.key) {
+            match key.cmp(borrow_as<K, Q>(&n.key)) {
                 Ordering.Less => tree_get_mut(&mut n.left, key)
                 Ordering.Greater => tree_get_mut(&mut n.right, key)
                 Ordering.Equal => Some(&mut n.value)
@@ -715,11 +715,11 @@ fn tree_merge<K: Ord, V>(a: Option<Box<TreeNode<K, V>>>, b: Option<Box<TreeNode<
     }
 }
 
-fn tree_remove<K: Ord, V>(t: Option<Box<TreeNode<K, V>>>, key: &K, out: &mut Option<V>) -> Option<Box<TreeNode<K, V>>> {
+fn tree_remove<K: Ord + Borrow<Q>, V, Q>(t: Option<Box<TreeNode<K, V>>>, key: &Q, out: &mut Option<V>) -> Option<Box<TreeNode<K, V>>> {
     let mut b = t catch {
         return None
     }
-    match key.cmp(&b.get().key) {
+    match key.cmp(borrow_as<K, Q>(&b.get().key)) {
         Ordering.Less => {
             let l = b.get_mut().left.take()
             b.get_mut().left = tree_remove(l, key, out)

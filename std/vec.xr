@@ -40,7 +40,7 @@ impl<T> Vec<T> {
             if self.cap == 0 {
                 self.ptr = mem.alloc<T>(new_cap)
             } else {
-                self.ptr = mem.realloc_array(self.ptr, new_cap)
+                self.ptr = mem.realloc(self.ptr, new_cap)
             }
         }
         self.cap = new_cap

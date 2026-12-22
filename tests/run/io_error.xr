@@ -1,0 +1,55 @@
+// `io.Error` is the one OS error type; `fs.Error` is the same type.
+
+import std.env
+import std.fs
+import std.io
+
+fn open_missing() -> Result<String, fs.Error> {
+    fs.read_to_string("/no/such/dir/file.txt")
+}
+
+fn widen(e: fs.Error) -> io.Error {
+    e
+}
+
+fn main() {
+    match open_missing() {
+        Ok(_) => println("unexpected")
+        Err(e) => {
+            println(e)
+            println(e.code())
+            println(e.is_not_found())
+            println(widen(e) == io.error_from(2))
+            println(e == fs.error_from(13))
+            println("[{}]", e)
+        }
+    }
+    let denied: io.Error = fs.error_from(13)
+    println(denied.message())
+    println(denied.is_not_found())
+    let cwd: Result<String, io.Error> = env.current_dir()
+    println(cwd.is_ok())
+    match io.write_all(io.STDOUT, "written\n".as_bytes()) {
+        Ok(()) => println("ok")
+        Err(e) => println(e)
+    }
+    let mut buf = [0u8; 4]
+    match io.read_into(-1, &mut buf) {
+        Ok(n) => println(n)
+        Err(e) => println(e.code() > 0)
+    }
+}
+
+// output:
+// no such file or directory
+// 2
+// true
+// true
+// false
+// [no such file or directory]
+// permission denied
+// false
+// true
+// written
+// ok
+// true
