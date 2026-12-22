@@ -1,0 +1,12 @@
+// An Atomic is only as thread-safe as what it holds: a MutexGuard must be
+// dropped by the thread that locked.
+import std.sync.{Mutex, Atomic}
+
+fn main() {
+    let m = Mutex.new(5)
+    let a = Atomic.new(m.lock())
+    let t = spawn move {
+        let b = a
+    }
+}
+// error: this closure cannot run on another thread: it takes `a` (type `Atomic<MutexGuard<i32>>`), and `Atomic<MutexGuard<i32>>` holds `MutexGuard<i32>`, and a `MutexGuard` must be dropped, which unlocks its mutex, by the thread that locked it

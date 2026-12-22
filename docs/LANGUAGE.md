@@ -268,9 +268,17 @@ neither, since the compiler cannot see what they reach.
 `spawn` (and `thread.start`) requires what the block uses, and what it
 returns, to be `Send`; a generic function can require it too (`T: Send`).
 The standard library's own types built on raw pointers state their thread
-safety: `Vec`, `Box`, `String`, the collections and `Mutex<T>` are `Send`
-when `T` is (and `Sync` when it is, or always for `Mutex`); `Channel`,
-`Atomic` and `AtomicBool` are made to be shared.
+safety: `Vec`, `Box`, `String` and the collections are `Send` when their
+elements are, and `Sync` when their elements are. `Mutex<T>` and
+`Channel<T>` are `Send` and `Sync` when `T` is `Send`: they hand the value
+to one thread at a time. `Atomic<T>` is as thread-safe as the `T` it holds
+(the integers it is meant for are). A `MutexGuard` is never `Send`: the
+thread that locked must unlock. A thread handle can be moved to another
+thread and joined there.
+
+`dyn Trait` objects are neither `Send` nor `Sync`, and there is no
+`dyn Trait + Send` yet, so a boxed closure cannot be sent to another thread
+(a job queue of `Box<dyn FnOnce()>` is not possible yet).
 
 A type of your own built on raw pointers that you have made thread-safe says
 so with `unsafe impl`, the one place the compiler trusts you instead:

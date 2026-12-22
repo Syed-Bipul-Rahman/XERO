@@ -1,0 +1,11 @@
+import std.mem.{Box}
+struct Node {
+    next: Option<Box<Node>>
+    p: *i64
+}
+fn main() {
+    let n = Box.new(Node { next: None, p: 0 as *i64 })
+    let t = spawn move { let x = n
+        1 }
+}
+// error: this closure cannot run on another thread: it takes `n` (type `Box<Node>`), and `Box<Node>` holds `Node`, and `Node` has the field `p`, a raw pointer `*i64`; if `Node` is in fact safe to move between threads, say so with `unsafe impl Send for Node {}`

@@ -271,7 +271,11 @@ impl Parser {
                     }
                     path.push(self.ident()?);
                 }
-                let alias = if self.eat_kw(Kw::As) { Some(self.ident()?) } else { None };
+                let alias = if self.eat_kw(Kw::As) {
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
                 ItemKind::Import(Import { path, names, alias })
             }
             Tok::Kw(Kw::Unsafe) if matches!(self.peek_at(1), Tok::Kw(Kw::Impl)) => {
@@ -308,7 +312,11 @@ impl Parser {
             Tok::Kw(Kw::Const) => {
                 self.bump();
                 let name = self.ident()?;
-                let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                let ty = if self.eat(&Tok::Colon) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 self.expect(&Tok::Eq)?;
                 let value = self.expr()?;
                 ItemKind::Const { name, ty, value }
@@ -321,18 +329,27 @@ impl Parser {
                 let ty = self.ty()?;
                 self.expect(&Tok::Eq)?;
                 let value = self.expr()?;
-                ItemKind::Static { name, mutable, ty, value }
+                ItemKind::Static {
+                    name,
+                    mutable,
+                    ty,
+                    value,
+                }
             }
             Tok::Kw(Kw::Async) => {
-                return self.err("`async` blocks are expressions; at module level, write an `async fn`")
+                return self
+                    .err("`async` blocks are expressions; at module level, write an `async fn`")
             }
             Tok::Kw(Kw::Spawn) => {
                 return self.err("`spawn { ... }` is an expression; use it inside a function body")
             }
-            Tok::Kw(Kw::Await) => {
-                return self.err(AWAIT_IS_POSTFIX)
+            Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
+            t => {
+                return self.err(format!(
+                    "expected an item (fn, struct, enum, trait, impl, import, ...), found {}",
+                    t.describe()
+                ))
             }
-            t => return self.err(format!("expected an item (fn, struct, enum, trait, impl, import, ...), found {}", t.describe())),
         };
         Ok(Item {
             vis,
@@ -1063,7 +1080,9 @@ impl Parser {
             return self.err(match k {
                 Kw::Async => "`async fn` items must be declared at module level".to_string(),
                 Kw::Await => AWAIT_IS_POSTFIX.to_string(),
-                Kw::Own => "`own` is reserved; ownership is the default for every binding".to_string(),
+                Kw::Own => {
+                    "`own` is reserved; ownership is the default for every binding".to_string()
+                }
                 _ => format!("`{what}` items must be declared at module level"),
             });
         }
@@ -1553,12 +1572,21 @@ impl Parser {
                                 break;
                             }
                             let pat = p.pattern()?;
-                            let guard = if p.eat_kw(Kw::If) { Some(p.expr()?) } else { None };
+                            let guard = if p.eat_kw(Kw::If) {
+                                Some(p.expr()?)
+                            } else {
+                                None
+                            };
                             p.expect(&Tok::FatArrow)?;
                             p.skip_newlines();
                             let body = p.expr_stmt()?;
                             let span = pat.span.to(body.span);
-                            arms.push(Arm { pat, guard, body, span });
+                            arms.push(Arm {
+                                pat,
+                                guard,
+                                body,
+                                span,
+                            });
                             match p.raw() {
                                 Tok::Comma | Tok::Semi | Tok::Newline => {
                                     p.pos += 1;
@@ -1566,7 +1594,9 @@ impl Parser {
                                 Tok::RBrace => {}
                                 t => {
                                     let d = t.describe();
-                                    return p.err(format!("expected `,` or newline after match arm, found {d}"));
+                                    return p.err(format!(
+                                        "expected `,` or newline after match arm, found {d}"
+                                    ));
                                 }
                             }
                         }
@@ -1578,7 +1608,11 @@ impl Parser {
             }
             Tok::Kw(Kw::Break) => {
                 self.bump();
-                let v = if self.value_follows() { Some(Box::new(self.expr()?)) } else { None };
+                let v = if self.value_follows() {
+                    Some(Box::new(self.expr()?))
+                } else {
+                    None
+                };
                 ExprKind::Break(v)
             }
             Tok::Kw(Kw::Continue) => {
@@ -1587,7 +1621,11 @@ impl Parser {
             }
             Tok::Kw(Kw::Return) => {
                 self.bump();
-                let v = if self.value_follows() { Some(Box::new(self.expr()?)) } else { None };
+                let v = if self.value_follows() {
+                    Some(Box::new(self.expr()?))
+                } else {
+                    None
+                };
                 ExprKind::Return(v)
             }
             Tok::Kw(Kw::Throw) => {

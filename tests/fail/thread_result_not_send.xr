@@ -1,0 +1,13 @@
+struct Shared {
+    p: *i64
+}
+
+fn make() -> Shared {
+    Shared { p: 0 as *i64 }
+}
+
+fn main() {
+    let t = spawn { make() }
+    let s = t.join()
+}
+// error: a thread cannot return `Shared`: `Shared` has the field `p`, a raw pointer `*i64`; if `Shared` is in fact safe to move between threads, say so with `unsafe impl Send for Shared {}` (what a thread returns goes back to the thread that joins it)

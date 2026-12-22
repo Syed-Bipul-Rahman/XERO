@@ -52,6 +52,15 @@ To resume v0.9:
   (`own` is still reserved); settle `copy struct` vs the `Copy` trait.
 - Remaining edge cases: moving fields one at a time in `async fn`s;
   constants from impls in array lengths; lexical scopes in debug info.
+- `dyn Trait + Send` (so boxed closures and trait objects can cross threads,
+  e.g. a job queue of `Box<dyn FnOnce()>`).
+- Judge a future's `Send` by the values it keeps across `.await` too (today
+  only its arguments; sound only while no safe API moves a started future:
+  must be done before any multi-threaded executor).
+- Fix: the compiler hangs on a polymorphically recursive type such as
+  `struct L<T> { v: T, next: Option<Box<L<(T, T)>>> }` (found in review).
+- Fix: a discarded `async { }` statement is reported at the start of the
+  function instead of at the block.
 - Error-message pass over the most common mistakes (borrow errors first).
 - A "learn Xero" guide (tutorial), in addition to the reference.
 - A written compatibility policy; then 1.0.0-rc.

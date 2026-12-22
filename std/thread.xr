@@ -86,3 +86,6 @@ pub fn sleep(d: Duration) {
 pub fn yield_now() {
     sys.yield_now()
 }
+
+// A handle can be joined from another thread: the result moves there.
+unsafe impl<T: Send, F: Send> Send for Thread<T, F> {}
