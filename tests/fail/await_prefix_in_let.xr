@@ -1,0 +1,11 @@
+async fn one() -> i32 {
+    1
+}
+
+async fn two() -> i32 {
+    let x = await one()
+    x + 1
+}
+
+fn main() {}
+// error: `await` goes after the future it waits for: write `future.await`
