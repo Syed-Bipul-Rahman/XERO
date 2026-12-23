@@ -10,6 +10,9 @@
 * Fixes several examples in the language reference.
 * Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.
 * Restricts what a dependency's `xero.toml` may say: dependency names must be plain names, git URLs use only the https, http, ssh, git and file transports and may not look like options, and a git dependency's path dependencies must be inside its repository.
+* Adds async networking to `std.net`: `AsyncTcpListener`, `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, ...) and `AsyncUdpSocket`, driven by a reactor thread, so one thread can serve many connections with `std.task`.
+* Fixes `try` and `throw` inside `async fn`s, which produced invalid code.
+* Fixes `xeroc fmt` refusing a file without a final line break.
 
 ## 0.8.0
 
