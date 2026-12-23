@@ -1138,3 +1138,123 @@ pub unsafe fn sock_shutdown(h: isize, how: i32) -> i32 {
 pub unsafe fn sock_close(h: isize) {
     syscall(target.SYS_CLOSE, h)
 }
+
+// ------------------------------------------------- non-blocking sockets
+// For std.net's async sockets: calls on a non-blocking socket that would
+// wait fail with `-EAGAIN` (or `-EINPROGRESS` for `sock_connect_start`)
+// instead, and `sock_poll` waits until one of several sockets is ready.
+
+const F_GETFL: usize = 3
+const F_SETFL: usize = 4
+
+/// Whether `sock_poll` reports a non-blocking connect that failed (as an
+/// error); false where it may not, so `sock_error` must be checked now and then.
+pub const POLL_REPORTS_CONNECT_FAILURE: bool = true
+
+/// Make calls on `h` fail with `-EAGAIN` instead of waiting.
+pub unsafe fn sock_set_nonblocking(h: isize) -> i32 {
+    let flags = syscall(target.SYS_FCNTL, h, F_GETFL, 0)
+    if flags < 0 {
+        return flags as i32
+    }
+    let r = syscall(target.SYS_FCNTL, h, F_SETFL, flags | target.O_NONBLOCK as isize)
+    if r < 0 { r as i32 } else { 0 }
+}
+
+/// `sock_accept` on a non-blocking socket: the new socket is non-blocking
+/// too; `-EAGAIN` when no connection is waiting.
+pub unsafe fn sock_accept_nonblocking(h: isize, out: *u32) -> isize {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    loop {
+        let mut len: u32 = 16
+        let r = syscall(target.SYS_ACCEPT4, h, p, &mut len as *u32, target.SOCK_CLOEXEC | target.O_NONBLOCK)
+        if r != -4 && r != 0 - target.ECONNABORTED as isize {
+            if r >= 0 {
+                sockaddr_get(p, out)
+            }
+            return r
+        }
+    }
+}
+
+/// Start connecting non-blocking socket `h` to `ip:port`: 0 when connected
+/// at once, `-EINPROGRESS` while the connection is being made (it is done
+/// when `h` is writable; `sock_error` then says how it went), or `-errno`.
+pub unsafe fn sock_connect_start(h: isize, ip: u32, port: u16) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    let r = syscall(target.SYS_CONNECT, h, p, 16) as i32
+    // interrupted: the connection goes on in the background
+    if r == -4 { 0 - target.EINPROGRESS } else { r }
+}
+
+/// The socket's pending error (`SO_ERROR`, which this clears): 0 or `-errno`.
+pub unsafe fn sock_error(h: isize) -> i32 {
+    let mut err: i32 = 0
+    let mut len: u32 = 4
+    let g = syscall(target.SYS_GETSOCKOPT, h, target.SOL_SOCKET, target.SO_ERROR, &mut err as *i32, &mut len as *u32)
+    if g < 0 { g as i32 } else { 0 - err }
+}
+
+/// Wait until some of `n` sockets are ready, or `timeout_ms` passes (-1:
+/// no limit). `items` holds a pair of words per socket: its handle, and
+/// what to wait for (1 readable, 2 writable). The second word is replaced
+/// by what happened: 1 readable, 2 writable, 4 an error or hang-up (or a
+/// bad handle), 0 nothing. Returns how many are ready, or `-errno`.
+pub unsafe fn sock_poll(items: *isize, n: usize, timeout_ms: i32) -> i32 {
+    // struct pollfd { i32 fd; i16 events; i16 revents }
+    let fds = heap_alloc(8 * n + 8)
+    let words = fds as *i32
+    let halves = fds as *i16
+    let mut i: usize = 0
+    while i < n {
+        let ev = *(items + 2 * i + 1)
+        *(words + 2 * i) = *(items + 2 * i) as i32
+        // POLLIN 1, POLLOUT 4
+        *(halves + 4 * i + 2) = (if (ev & 1) != 0 { 1 } else { 0 } | if (ev & 2) != 0 { 4 } else { 0 }) as i16
+        *(halves + 4 * i + 3) = 0
+        i += 1
+    }
+    // timespec { sec, nsec }
+    // (the kernel writes the time left back into it)
+    let mut ts = [(timeout_ms / 1000) as i64, ((timeout_ms % 1000) as i64) * 1000000]
+    let tp = if timeout_ms < 0 { 0 as *i64 } else { &mut ts as *i64 }
+    let r = syscall(target.SYS_PPOLL, fds, n, tp, 0, 8) as i32
+    i = 0
+    while i < n {
+        let re = if r > 0 { *(halves + 4 * i + 3) as isize } else { 0 }
+        // POLLIN, POLLOUT; POLLERR 8, POLLHUP 0x10, POLLNVAL 0x20
+        *(items + 2 * i + 1) = (if (re & 1) != 0 { 1 } else { 0 }) | (if (re & 4) != 0 { 2 } else { 0 }) | (if (re & 0x38) != 0 { 4 } else { 0 })
+        i += 1
+    }
+    heap_free(fds)
+    r
+}
+
+/// A way to wake a thread waiting in `sock_poll`: `out[0]` gets the handle
+/// to wait on (readable once signalled), `out[1]` the one to signal. Both
+/// are non-blocking. Returns 0 or `-errno`.
+pub unsafe fn wakeup_new(out: *isize) -> i32 {
+    let mut p = [0i32; 2]
+    let r = syscall(target.SYS_PIPE2, &mut p as *i32, target.O_CLOEXEC | target.O_NONBLOCK) as i32
+    if r < 0 {
+        return r
+    }
+    *out = p[0] as isize
+    *(out + 1) = p[1] as isize
+    0
+}
+
+/// Make `out[0]` of `wakeup_new` readable.
+pub unsafe fn wakeup_signal(w: isize) {
+    let b: u8 = 1
+    syscall(target.SYS_WRITE, w, &b as *u8, 1)
+}
+
+/// Take back every signal sent to `out[0]` of `wakeup_new`.
+pub unsafe fn wakeup_drain(r: isize) {
+    let mut buf = [0u8; 64]
+    while syscall(target.SYS_READ, r, &mut buf as *u8, 64) > 0 {}
+}

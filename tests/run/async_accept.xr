@@ -1,0 +1,87 @@
+// Many tasks waiting in `accept` on one listener: each connection goes to
+// exactly one of them, and wakes only that one (not every waiting task).
+
+import std.net.{AsyncTcpListener, AsyncTcpStream, SocketAddr}
+import std.sync.{Atomic, Mutex}
+import std.task.{Executor}
+
+/// Counts how often `f` is polled.
+struct Counted<F> {
+    f: F
+    polls: &Atomic<i32>
+}
+
+impl<F: Future> Future for Counted<F> {
+    type Output = F.Output
+    unsafe fn poll(&mut self, cx: &mut Context) -> Poll<F.Output> {
+        self.polls.fetch_add(1)
+        self.f.poll(cx)
+    }
+}
+
+/// Accept one connection, answer the number it sends with the number + 1000.
+async fn handler(listener: &AsyncTcpListener, polls: &Atomic<i32>, served: &Mutex<Vec<i32>>) {
+    let (mut conn, _) = Counted { f: listener.accept(), polls: polls }.await.unwrap()
+    let text = conn.read_to_string().await.unwrap()
+    let n = text.parse_int().unwrap() as i32
+    served.with(|v| v.push(n))
+    conn.write_str(format("{}", n + 1000).as_str()).await.unwrap()
+}
+
+/// Make `count` connections one after another, numbered from `first`.
+async fn client(addr: SocketAddr, first: i32, count: i32, ok: &Atomic<i32>) {
+    for n in first..first + count {
+        let mut s = AsyncTcpStream.connect(addr).await.unwrap()
+        s.write_str(format("{}", n).as_str()).await.unwrap()
+        s.shutdown_write().unwrap()
+        let reply = s.read_to_string().await.unwrap()
+        if reply.parse_int().unwrap() as i32 == n + 1000 {
+            ok.fetch_add(1)
+        }
+    }
+}
+
+fn main() {
+    let listener = AsyncTcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+    let polls: Atomic<i32> = Atomic.new(0)
+    let ok: Atomic<i32> = Atomic.new(0)
+    let served: Mutex<Vec<i32>> = Mutex.new(Vec.new())
+    {
+        let mut ex = Executor.new()
+        for _ in 0..64 {
+            ex.start(handler(&listener, &polls, &served))
+        }
+        // 8 clients at a time, 64 connections in all: one per handler
+        for c in 0..8 {
+            ex.start(client(addr, c * 8, 8, &ok))
+        }
+        ex.run()
+    }
+    println("answered {}", ok.load())
+    let each_once = served.with(|v| {
+        v.sort()
+        println("served {}", v.len())
+        let mut same = true
+        for i in 0..v.len() {
+            if v[i] != i as i32 {
+                same = false
+            }
+        }
+        same
+    })
+    println("each served once: {}", each_once)
+    // a first poll per handler, and about one more when its connection
+    // comes; waking every waiting handler per connection would take ~2000
+    let p = polls.load()
+    println("accept polls in bounds: {}", p >= 64 && p <= 160)
+    if p > 160 {
+        println("{} accept polls", p)
+    }
+}
+
+// output:
+// answered 64
+// served 64
+// each served once: true
+// accept polls in bounds: true
