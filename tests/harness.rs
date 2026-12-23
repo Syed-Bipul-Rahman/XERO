@@ -411,6 +411,233 @@ fn project_workflow() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// `xero.lock`: git dependencies (by tag and by branch, from local
+/// `file://` repositories) are locked to a commit, a build keeps that commit
+/// when upstream moves, `xeroc update` moves it, `--locked` refuses to
+/// change the lock, and path dependencies are recorded too.
+#[test]
+fn lock_file() {
+    let tmp = std::env::temp_dir().join(format!("xero-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let run = |dir: &Path, args: &[&str], env: &[(&str, &str)]| {
+        let o = Command::new(xeroc())
+            .args(args)
+            .envs(env.iter().copied())
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+        let err = String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n");
+        (o.status.success(), out, err)
+    };
+    let ok = |dir: &Path, args: &[&str]| {
+        let (good, out, err) = run(dir, args, &[]);
+        assert!(good, "xeroc {args:?} failed:\n{out}{err}");
+        (out, err)
+    };
+    let git = |dir: &Path, args: &[&str]| {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    // a library whose `version()` returns `v`, committed to a fresh repository
+    let lib = |name: &str, v: i32| {
+        let dir = tmp.join(name);
+        std::fs::write(
+            dir.join("src/lib.xr"),
+            format!("module {name}\n\npub fn version() -> i32 {{\n    {v}\n}}\n"),
+        )
+        .unwrap();
+        dir
+    };
+    let commit = |dir: &Path, msg: &str| {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "--quiet", "-m", msg]);
+        git(dir, &["rev-parse", "HEAD"])
+    };
+    let mut first = Vec::new();
+    for name in ["textutil", "strutil"] {
+        ok(&tmp, &["new", "--lib", name]);
+        let dir = lib(name, 1);
+        git(&dir, &["init", "--quiet"]);
+        git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&dir, &["config", "user.name", "Xero Test"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        first.push(commit(&dir, "one"));
+    }
+    git(&tmp.join("textutil"), &["tag", "v1"]);
+    ok(&tmp, &["new", "--lib", "helper"]);
+    ok(&tmp, &["new", "app"]);
+    let app = tmp.join("app");
+    let url = |name: &str| {
+        let p = tmp.join(name).display().to_string().replace('\\', "/");
+        format!("file://{}{p}", if p.starts_with('/') { "" } else { "/" })
+    };
+    let base_manifest = std::fs::read_to_string(app.join("xero.toml")).unwrap();
+    let manifest = format!(
+        "{base_manifest}textutil = {{ git = \"{}\", rev = \"v1\" }}\nstrutil = {{ git = \"{}\", rev = \"main\" }}\nhelper = {{ path = \"../helper\" }}\n",
+        url("textutil"),
+        url("strutil")
+    );
+    std::fs::write(app.join("xero.toml"), &manifest).unwrap();
+    std::fs::write(
+        app.join("src/main.xr"),
+        "import textutil\nimport strutil\nimport helper\n\nfn main() {\n    println(textutil.version())\n    println(strutil.version())\n    println(helper.add(1, 1))\n}\n",
+    )
+    .unwrap();
+    assert!(!app.join("xero.lock").exists());
+
+    // no lock: resolve and write one
+    let (out, err) = ok(&app, &["run"]);
+    assert_eq!(out, "1\n1\n2\n");
+    assert!(err.contains("updated xero.lock"), "{err}");
+    let lock = std::fs::read_to_string(app.join("xero.lock")).unwrap();
+    let expected = format!(
+        "# xero.lock: the exact dependencies of this project, written by xeroc.\n\
+         # Commit it; do not edit it by hand (`xeroc update` moves git dependencies).\n\
+         version = 1\n\
+         \n[[package]]\nname = \"helper\"\npath = \"../helper\"\n\
+         \n[[package]]\nname = \"strutil\"\ngit = \"{}\"\nrev = \"main\"\ncommit = \"{}\"\n\
+         \n[[package]]\nname = \"textutil\"\ngit = \"{}\"\nrev = \"v1\"\ncommit = \"{}\"\n",
+        url("strutil"),
+        first[1],
+        url("textutil"),
+        first[0]
+    );
+    assert_eq!(lock, expected);
+    assert!(app
+        .join(format!("build/deps/textutil-{}/xero.toml", first[0]))
+        .is_file());
+
+    // upstream moves: a normal build keeps the locked commits
+    let textutil2 = commit(&lib("textutil", 2), "two");
+    let strutil2 = commit(&lib("strutil", 2), "two");
+    let (out, err) = ok(&app, &["run"]);
+    assert_eq!(out, "1\n1\n2\n");
+    assert!(!err.contains("xero.lock"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("xero.lock")).unwrap(),
+        lock
+    );
+
+    // a fresh checkout fetches the locked commit; when the server will not
+    // serve a commit that is no longer a branch tip by hash (protocol v0),
+    // it falls back to a full clone
+    std::fs::remove_dir_all(app.join("build")).unwrap();
+    let (good, out, err) = run(
+        &app,
+        &["run", "--locked"],
+        &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "protocol.version"),
+            ("GIT_CONFIG_VALUE_0", "0"),
+        ],
+    );
+    assert!(good, "{out}{err}");
+    assert_eq!(out, "1\n1\n2\n");
+    assert!(err.contains("cloning the whole repository"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("xero.lock")).unwrap(),
+        lock
+    );
+
+    // a checkout that is not at the locked commit is an error
+    let cached = app.join(format!("build/deps/strutil-{}", first[1]));
+    git(&cached, &["checkout", "--quiet", "--detach", &strutil2]);
+    let (good, _, err) = run(&app, &["build"], &[]);
+    assert!(!good);
+    assert!(
+        err.contains(&format!("should hold commit {}", first[1])),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&cached).unwrap();
+
+    // `xeroc update strutil` moves only strutil; `xeroc update` the rest
+    let (out, _) = ok(&app, &["update", "strutil"]);
+    assert_eq!(
+        out,
+        format!("strutil: {} -> {}\n", &first[1][..7], &strutil2[..7])
+    );
+    let (out, _) = ok(&app, &["run", "--locked"]);
+    assert_eq!(out, "1\n2\n2\n");
+    let (out, _) = ok(&app, &["update"]);
+    assert_eq!(out, "xero.lock is up to date\n");
+    let lock = std::fs::read_to_string(app.join("xero.lock")).unwrap();
+    assert!(lock.contains(&format!("commit = \"{strutil2}\"")), "{lock}");
+    assert!(
+        lock.contains(&format!("commit = \"{}\"", first[0])),
+        "{lock}"
+    );
+    assert!(!lock.contains(&textutil2), "{lock}");
+    let (good, _, err) = run(&app, &["update", "helper"], &[]);
+    assert!(!good && err.contains("path dependency"), "{err}");
+    let (good, _, err) = run(&app, &["update", "nothere"], &[]);
+    assert!(
+        !good && err.contains("no dependency named `nothere`"),
+        "{err}"
+    );
+
+    // the manifest changes: `--locked` fails and leaves the lock alone ...
+    let moved = manifest.replace("rev = \"v1\"", "rev = \"main\"");
+    std::fs::write(app.join("xero.toml"), &moved).unwrap();
+    for cmd in ["build", "check", "test", "run"] {
+        let (good, _, err) = run(&app, &[cmd, "--locked"], &[]);
+        assert!(!good, "{cmd} --locked should fail");
+        assert!(
+            err.contains("dependency `textutil`") && err.contains("--locked"),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(app.join("xero.lock")).unwrap(),
+        lock
+    );
+    // ... and a normal build re-resolves only what changed
+    let (out, err) = ok(&app, &["run"]);
+    assert_eq!(out, "2\n2\n2\n");
+    assert!(
+        err.contains(&format!(
+            "textutil: v1 at {} -> main at {}",
+            &first[0][..7],
+            &textutil2[..7]
+        )),
+        "{err}"
+    );
+    let lock = std::fs::read_to_string(app.join("xero.lock")).unwrap();
+    assert!(lock.contains(&format!("rev = \"main\"\ncommit = \"{textutil2}\"")));
+    assert!(lock.contains(&format!("commit = \"{strutil2}\"")));
+
+    // removing a path dependency is a change `--locked` refuses too
+    let fewer = moved.replace("helper = { path = \"../helper\" }\n", "");
+    std::fs::write(app.join("xero.toml"), fewer).unwrap();
+    std::fs::write(
+        app.join("src/main.xr"),
+        "import textutil\n\nfn main() {\n    println(textutil.version())\n}\n",
+    )
+    .unwrap();
+    let (good, _, err) = run(&app, &["build", "--locked"], &[]);
+    assert!(!good && err.contains("helper: removed"), "{err}");
+    ok(&app, &["build"]);
+    let lock = std::fs::read_to_string(app.join("xero.lock")).unwrap();
+    assert!(!lock.contains("helper"), "{lock}");
+    ok(&app, &["build", "--locked"]);
+
+    // a project without dependencies gets no lock
+    ok(&tmp.join("helper"), &["build"]);
+    assert!(!tmp.join("helper/xero.lock").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// With overflow checks, `+` that overflows panics with a message; without
 /// them it wraps.
 #[test]
