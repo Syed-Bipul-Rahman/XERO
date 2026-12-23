@@ -171,6 +171,7 @@ test greeting::test_hello ... ok
 ```
 xeroc new <name> [--lib]            create a project (xero.toml, src/, tests/)
 xeroc build | run | check | test    in a project: no file name needed
+xeroc update [name]                 move git dependencies to their newest commit in xero.lock
 xeroc fmt [files...] [--check]      format source (in a project: src/ and tests/)
 xeroc build <file.xr> [options]     compile one file to a native executable
 xeroc run <file.xr> [-- args...]    compile and run
@@ -185,6 +186,7 @@ xeroc targets                       list supported targets
   --target <name>    cross-compile, e.g. aarch64-linux, riscv64-linux, wasm32, thumbv7em-none
   --lib              no `main` required (library object / wasm module)
   --libc, --no-libc  link the C library or not (Linux; automatic by default)
+  --locked           in a project: fail instead of changing xero.lock (for CI)
 ```
 
 ## Targets
@@ -243,7 +245,8 @@ Compiler and runtime support:
 * **Safety:** RAII and a borrow checker that needs no lifetime annotations;
   overflow checks in debug builds.
 * **Tooling:** projects (`xeroc new`, a `xero.toml` manifest with path and
-  git dependencies), `xeroc test`, a formatter (`xeroc fmt`), and debug
+  git dependencies, a committed `xero.lock` pinning their exact commits,
+  `xeroc update`), `xeroc test`, a formatter (`xeroc fmt`), and debug
   information for gdb and lldb (`-g`).
 * **Standard library:** modules, `Box`, `Vec`, `String`, format strings
   checked at compile time, `HashMap`, `HashSet`, `TreeMap` and `VecDeque`, files and directories

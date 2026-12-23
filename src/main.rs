@@ -18,6 +18,8 @@ PROJECTS (a directory with a xero.toml):
     xeroc run [-- args...]              build and run it
     xeroc check                         check it
     xeroc test [filter]                 run the fn test_...() functions in tests/*.xr
+    xeroc update [name]                 move git dependencies (or just `name`) to the
+                                        newest commit of their rev in xero.lock
     xeroc fmt [files...] [--check]      format source files (in a project: src/ and tests/)
 
 OPTIONS:
@@ -35,6 +37,11 @@ OPTIONS:
                          program declares C functions)
     --no-libc            never link the C library (Linux)
     --att                AT&T assembly syntax on x86 (default: Intel)
+    --locked             in a project: fail instead of changing xero.lock (for CI)
+
+xero.lock records the exact commit of every git dependency (and every path
+dependency); build, run, check and test use those commits, and write the file
+when xero.toml's dependencies change. Commit it.
 ";
 
 fn main() {
@@ -85,6 +92,9 @@ fn main() {
         }
         return;
     }
+    if cmd == "update" {
+        exit(run_update(&args[1..]));
+    }
     if !matches!(cmd, "build" | "run" | "check" | "test") {
         eprintln!("error: unknown command `{cmd}`\n\n{USAGE}");
         exit(2);
@@ -100,6 +110,7 @@ fn main() {
     let mut intel = true;
     let mut libc = Libc::Auto;
     let mut run_args = Vec::new();
+    let mut locked = false;
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
@@ -155,6 +166,7 @@ fn main() {
             "--libc" => libc = Libc::Yes,
             "--no-libc" => libc = Libc::No,
             "--att" => intel = false,
+            "--locked" => locked = true,
             s if s.starts_with("--emit=") => {
                 args_emit(&s[7..], &mut emit);
             }
@@ -194,10 +206,21 @@ fn main() {
                 eprintln!("error: {e}");
                 exit(2);
             });
-            packages = p.packages().unwrap_or_else(|e| {
+            let opts = xeroc::project::ResolveOptions {
+                locked,
+                update: None,
+            };
+            let resolved = p.resolve(&opts).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 exit(1);
             });
+            if resolved.wrote_lock {
+                eprintln!("   updated {}", xeroc::lock::LOCKFILE);
+                for c in &resolved.changes {
+                    eprintln!("     {c}");
+                }
+            }
+            packages = resolved.packages;
             let (root, is_lib) = p.root().unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 exit(1);
@@ -327,6 +350,58 @@ fn main() {
         Err(msg) => {
             eprint!("{msg}");
             exit(1);
+        }
+    }
+}
+
+/// `xeroc update [name]`: re-resolve the project's git dependencies (or
+/// just `name`) to the newest commit of their rev, rewrite `xero.lock`, and
+/// print what changed.
+fn run_update(args: &[String]) -> i32 {
+    let mut name = None;
+    for a in args {
+        if a.starts_with('-') {
+            eprintln!("error: unknown option `{a}` for `xeroc update`");
+            return 2;
+        }
+        if name.replace(a.clone()).is_some() {
+            eprintln!("error: `xeroc update` takes at most one dependency name");
+            return 2;
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let p = match xeroc::project::Project::find(&cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let opts = xeroc::project::ResolveOptions {
+        locked: false,
+        update: Some(match name {
+            Some(n) => xeroc::project::Update::Only(n),
+            None => xeroc::project::Update::All,
+        }),
+    };
+    match p.resolve(&opts) {
+        Ok(r) if r.lock.packages.is_empty() => {
+            println!("`{}` has no dependencies", p.manifest.name);
+            0
+        }
+        Ok(r) if r.changes.is_empty() => {
+            println!("{} is up to date", xeroc::lock::LOCKFILE);
+            0
+        }
+        Ok(r) => {
+            for c in &r.changes {
+                println!("{c}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
         }
     }
 }

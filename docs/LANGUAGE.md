@@ -1003,8 +1003,9 @@ Inside a project, `xeroc build`, `xeroc run`, `xeroc check` and `xeroc test`
 take no file name. `build` writes `build/<name>` (a library builds
 `build/<name>.o`). A dependency is imported by its name, which loads its
 `src/lib.xr`, or as `geometry.shapes` for its `src/shapes.xr`. Git
-dependencies are fetched into `build/deps` the first time, at the given tag or
-branch; dependencies of dependencies are included.
+dependencies are fetched into `build/deps` at the given tag, branch or commit,
+and pinned to an exact commit in `xero.lock` (see Lock files below);
+dependencies of dependencies are included.
 
 `xeroc test` builds each `tests/*.xr` and runs each of its `fn test_...()`
 functions in a separate process, with overflow checks on. A test passes when it
@@ -1026,6 +1027,66 @@ test greeting::test_hello ... ok
 
 1 passed, 0 failed
 ```
+
+### Lock files
+
+The first build of a project with dependencies writes `xero.lock` next to
+`xero.toml`. Commit it: it records the whole dependency graph, so every
+checkout builds with the same code even when a branch moves on.
+
+```toml
+# xero.lock: the exact dependencies of this project, written by xeroc.
+# Commit it; do not edit it by hand (`xeroc update` moves git dependencies).
+version = 1
+
+[[package]]
+name = "geometry"
+path = "../geometry"
+
+[[package]]
+name = "textutil"
+git = "https://github.com/someone/textutil"
+rev = "v1.2.0"
+commit = "4f1c2d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e"
+dependencies = ["strutil"]
+```
+
+There is one `[[package]]` per dependency, dependencies of dependencies
+included, sorted by name. `rev` is the tag, branch or commit asked for in the
+manifest (left out for the default branch), `commit` is the exact commit it
+resolved to, and `dependencies` lists the package's own dependencies (left out
+when there are none). A path dependency has no commit: it is used as it is on
+disk, and its `path` is as written in the manifest that names it. A `rev` may
+also be a full commit hash.
+
+* **No lock:** git dependencies are resolved to the newest commit of their
+  rev and `xero.lock` is written. A project without dependencies (such as one
+  `xeroc new` just made) gets no lock until it has some.
+* **A lock that matches `xero.toml`:** each git dependency is fetched at its
+  locked commit into `build/deps/<name>-<commit>` (a shallow fetch of just that
+  commit; if the server does not allow fetching by hash, a full clone), and
+  checked to be at that commit. Nothing is written.
+* **`xero.toml` changed:** a dependency that was added, or whose `git` or
+  `rev` changed, is resolved again; the others keep their locked commits.
+  Removed dependencies leave the lock, and `xero.lock` is rewritten. The
+  changes are printed.
+* **`xeroc update`** moves every git dependency to the newest commit of its
+  rev; `xeroc update textutil` moves just that one. It prints each change, as
+  `textutil: 4f1c2d0 -> 9a8b7c6`.
+* **`--locked`** (for `build`, `run`, `check` and `test`, e.g. in CI) fails
+  instead of changing `xero.lock` when it is missing or does not match
+  `xero.toml`; the error names the dependency (or lists the differences).
+
+A cached checkout is checked to be at its locked commit; files edited inside
+`build/deps` are not detected (delete `build/deps` to fetch again). Building
+from a cache needs no git; fetching does. Dependency names must be plain
+names; git URLs use the https, http, ssh, git or file transports and may
+not start with `-`. A git dependency's own path dependencies must be inside
+its repository.
+
+Only the lock of the project being built is used; the `xero.lock` files of
+dependencies are ignored. A locked commit that no longer exists upstream is an
+error that suggests `xeroc update <name>`.
 
 ### Formatting
 
