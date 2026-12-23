@@ -671,10 +671,10 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 | `std.env` | `args`, `arg`, `arg_count`, `var`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir` |
 | `std.process` | `run` (collects `Output`: `status`, `stdout`, `stderr`, `success`), `run_with_input`, `status` (all fail with `io.Error`), `exit` |
 | `std.time` | `Duration` (`from_secs from_millis from_micros from_nanos from_secs_f64 zero as_secs as_millis as_micros as_nanos as_secs_f64 subsec_nanos is_zero saturating_sub`, arithmetic, comparison, printable), `Instant` (`now elapsed duration_since`), `sleep`, `since_epoch`, `sleep_async` |
-| `std.net` | `TcpListener` (`bind`, `accept`, `incoming`, `local_addr`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `UdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), `SocketAddr` (`new`, `parse`, `ip`, `port`, printable), `Ipv4Addr`; sockets close when destroyed, errors are `io.Error`s |
+| `std.net` | `TcpListener` (`bind`, `accept`, `incoming`, `local_addr`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `UdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), `SocketAddr` (`new`, `parse`, `ip`, `port`, printable), `Ipv4Addr`; sockets close when destroyed, errors are `io.Error`s. Async versions (section 12): `AsyncTcpListener` (`bind`, `accept`, `local_addr`), `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `AsyncUdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), whose waiting operations are futures |
 | `std.os` | `NAME` (`"linux"`, `"macos"`, `"windows"`, `"wasm"`, `"none"`), `ARCH`, `POINTER_BITS` |
 | `std.thread` | `start` (what `spawn` calls), `Thread<T, F>` with `join`, `sleep` (takes a `Duration`), `yield_now` |
-| `std.task` | `block_on`, `yield_now`, `join`, `Executor` (`new`, `start`, `run`, `pending`) |
+| `std.task` | `block_on`, `yield_now`, `join`, `Executor` (`new`, `start`, `run`, `pending`); the async sockets of `std.net` and `time.sleep_async` work with both |
 | `std.sync` | `Mutex<T>` (`new`, `lock`, `with`, `into_inner`; guards `get`, `get_mut`, `set`), `Channel<T>` (`new`, `send`, `recv`, `try_recv`, `close`, `len`, `is_empty`), `Atomic<T>` (`new`, `load`, `store`, `swap`, `fetch_add`, `fetch_sub`, `compare_exchange`), `AtomicBool` (`new`, `load`, `store`, `swap`) |
 
 The standard library is written in Xero. Code you don't call is never compiled
@@ -821,7 +821,8 @@ println("{} {}", a.ip(), a.port())             // 10.0.0.1 8080
 ```
 
 Host names other than `localhost` are not looked up, and IPv6 is not
-supported yet.
+supported yet. For serving many connections on one thread, see the async
+sockets in section 12.
 
 ### The runtime
 
@@ -975,6 +976,89 @@ fn main() {
   anything.
 * An `async fn` cannot call itself (its future would contain itself), and
   `.await` is not allowed in plain closures.
+* `try` and `throw` work in an `async fn` returning a `Result` (or
+  `Option`). In an `async { ... }` block they don't, because the block has
+  no declared return type: use an `async fn`.
+* A future holds the locals that live across an `.await`, and is passed
+  around by value. Keep large buffers on the heap (`Vec<u8>`) rather than in
+  an array local of an `async fn`: arrays of a few KB there make compiling
+  very slow.
+
+### Async networking
+
+`std.net` has async sockets, so that one thread can serve many connections:
+`AsyncTcpListener`, `AsyncTcpStream` and `AsyncUdpSocket`. They work like
+the blocking `TcpListener`, `TcpStream` and `UdpSocket`, except that every
+operation that may wait (`accept`, `connect`, `read`, `write`, `write_all`,
+`read_to_end`, `read_to_string`, `send_to`, `recv_from`) returns a future.
+`shutdown_write`, `local_addr` and `peer_addr` don't wait.
+
+```xero
+import std.io.{Error}
+import std.net.{AsyncTcpListener, AsyncTcpStream}
+import std.task.{Executor}
+
+/// Echo one connection, then accept the next.
+async fn serve(listener: &AsyncTcpListener) -> Result<(), Error> {
+    loop {
+        let (mut conn, from) = try listener.accept().await
+        let mut buf = [0u8; 512]
+        loop {
+            let n = try conn.read(&mut buf).await     // 0: the client is done
+            if n == 0 {
+                break
+            }
+            try conn.write_all(&buf[..n]).await
+        }
+    }
+}
+
+fn main() {
+    let listener = AsyncTcpListener.bind("127.0.0.1:8080").unwrap()
+    let mut ex = Executor.new()
+    for _ in 0..100 {
+        ex.start(serve(&listener))       // up to 100 connections at once
+    }
+    ex.run()
+}
+```
+
+A client is written the same way:
+
+```xero
+let mut s = try AsyncTcpStream.connect("127.0.0.1:8080").await
+try s.write_all("hello".as_bytes()).await
+try s.shutdown_write()
+let reply = try s.read_to_string().await
+```
+
+* **How it works.** The sockets are non-blocking. When an operation would
+  have to wait, its future registers the socket (to become readable or
+  writable) with the *reactor* and returns `Pending`. The reactor is a
+  thread started on first use, like the one behind `time.sleep_async`. It
+  waits on every registered socket at once (`poll`, `WSAPoll` on Windows) and
+  wakes each task whose socket is ready; the task then tries the operation
+  again. Nothing busy-waits. Any executor works: `task.block_on`,
+  `task.Executor`, or your own, as long as its wakers may be called from
+  another thread.
+* **Several tasks can wait in `accept`** on the same listener (it takes
+  `&self`); each connection goes to one of them. That is how a server serves
+  many connections on one thread: `Executor` has no way to start tasks from
+  inside a task, so start a pool of tasks that each accept and serve
+  connections, as above.
+* **Dropping a future cancels it.** A future dropped while it waits (for
+  example the loser of a race you wrote yourself) takes its registration
+  out first, so its waker is never called afterwards. Data already read or
+  sent stays read or sent: a dropped `write_all` may have sent part of its
+  bytes.
+* `read` and `write` borrow the stream exclusively, as with `TcpStream`, so
+  one task reads or writes a stream at a time.
+* `connect` fails with an `io.Error` such as "connection refused" when the
+  connection cannot be made, like `TcpStream.connect`.
+* **Files are not async.** Regular files are always "ready" to the OS, so
+  there is nothing to wait for: `std.fs` calls simply run (and block the
+  thread for as long as the disk takes). To keep a slow file operation
+  from holding up other tasks, run it on another thread with `spawn`.
 
 ## 13. Projects, tests, formatting and debugging
 
