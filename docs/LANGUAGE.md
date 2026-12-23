@@ -671,7 +671,7 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 | `std.env` | `args`, `arg`, `arg_count`, `var`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir` |
 | `std.process` | `run` (collects `Output`: `status`, `stdout`, `stderr`, `success`), `run_with_input`, `status` (all fail with `io.Error`), `exit` |
 | `std.time` | `Duration` (`from_secs from_millis from_micros from_nanos from_secs_f64 zero as_secs as_millis as_micros as_nanos as_secs_f64 subsec_nanos is_zero saturating_sub`, arithmetic, comparison, printable), `Instant` (`now elapsed duration_since`), `sleep`, `since_epoch`, `sleep_async` |
-| `std.net` | `TcpListener` (`bind`, `accept`, `incoming`, `local_addr`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `UdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), `SocketAddr` (`new`, `parse`, `ip`, `port`, printable), `Ipv4Addr`; sockets close when destroyed, errors are `io.Error`s. Async versions (section 12): `AsyncTcpListener` (`bind`, `accept`, `local_addr`), `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `AsyncUdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), whose waiting operations are futures |
+| `std.net` | `TcpListener` (`bind`, `accept`, `incoming`, `local_addr`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `UdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), `SocketAddr` (`new`, `parse`, `ip`, `port`, printable), `Ipv4Addr`; sockets close when destroyed, errors are `io.Error`s. Async versions (section 12): `AsyncTcpListener` (`bind`, `accept`, `local_addr`), `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, `read_to_string`, `shutdown_write`, `peer_addr`, `local_addr`), `AsyncUdpSocket` (`bind`, `send_to`, `recv_from`, `local_addr`), whose waiting operations are futures |
 | `std.os` | `NAME` (`"linux"`, `"macos"`, `"windows"`, `"wasm"`, `"none"`), `ARCH`, `POINTER_BITS` |
 | `std.thread` | `start` (what `spawn` calls), `Thread<T, F>` with `join`, `sleep` (takes a `Duration`), `yield_now` |
 | `std.task` | `block_on`, `yield_now`, `join`, `Executor` (`new`, `start`, `run`, `pending`); the async sockets of `std.net` and `time.sleep_async` work with both |
@@ -990,7 +990,8 @@ fn main() {
 `AsyncTcpListener`, `AsyncTcpStream` and `AsyncUdpSocket`. They work like
 the blocking `TcpListener`, `TcpStream` and `UdpSocket`, except that every
 operation that may wait (`accept`, `connect`, `read`, `write`, `write_all`,
-`read_to_end`, `read_to_string`, `send_to`, `recv_from`) returns a future.
+`write_str`, `read_to_end`, `read_to_string`, `send_to`, `recv_from`)
+returns a future, of the same result as the blocking call.
 `shutdown_write`, `local_addr` and `peer_addr` don't wait.
 
 ```xero
@@ -1038,14 +1039,20 @@ let reply = try s.read_to_string().await
   thread started on first use, like the one behind `time.sleep_async`. It
   waits on every registered socket at once (`poll`, `WSAPoll` on Windows) and
   wakes each task whose socket is ready; the task then tries the operation
-  again. Nothing busy-waits. Any executor works: `task.block_on`,
+  again. Each socket is polled once however many tasks wait on it.
+  Nothing busy-waits. Any executor works: `task.block_on`,
   `task.Executor`, or your own, as long as its wakers may be called from
   another thread.
+* **Wakers are called with the reactor's lock held**, on the reactor
+  thread. A waker must only record that its task can run (set a flag,
+  unpark a thread, as `std.task`'s executors do); it must not poll a future,
+  start socket operations or block, or every async socket stalls.
 * **Several tasks can wait in `accept`** on the same listener (it takes
   `&self`); each connection goes to one of them. That is how a server serves
   many connections on one thread: `Executor` has no way to start tasks from
   inside a task, so start a pool of tasks that each accept and serve
-  connections, as above.
+  connections, as above. A new connection wakes one waiting `accept`, not
+  all of them.
 * **Dropping a future cancels it.** A future dropped while it waits (for
   example the loser of a race you wrote yourself) takes its registration
   out first, so its waker is never called afterwards. Data already read or
@@ -1054,7 +1061,10 @@ let reply = try s.read_to_string().await
 * `read` and `write` borrow the stream exclusively, as with `TcpStream`, so
   one task reads or writes a stream at a time.
 * `connect` fails with an `io.Error` such as "connection refused" when the
-  connection cannot be made, like `TcpStream.connect`.
+  connection cannot be made, like `TcpStream.connect`. On Windows, `WSAPoll`
+  before Windows 10 version 2004 never reports a failed connect, so there a
+  pending `connect` also checks the socket's error every 500 ms: a refused
+  connection may take that long to be noticed.
 * **Files are not async.** Regular files are always "ready" to the OS, so
   there is nothing to wait for: `std.fs` calls simply run (and block the
   thread for as long as the disk takes). To keep a slow file operation
