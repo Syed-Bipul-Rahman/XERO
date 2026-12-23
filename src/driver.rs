@@ -206,7 +206,7 @@ fn sys_target_module(target: &TargetInfo) -> String {
     ));
     // the network error numbers (Windows: the C runtime's errno.h values,
     // which the OS layer maps WSA errors to)
-    let net_errors: [(&str, i32, i32, i32); 9] = [
+    let net_errors: [(&str, i32, i32, i32); 11] = [
         // (name, Linux, macOS, Windows)
         ("EADDRINUSE", 98, 48, 100),
         ("EADDRNOTAVAIL", 99, 49, 101),
@@ -217,6 +217,10 @@ fn sys_target_module(target: &TargetInfo) -> String {
         ("ETIMEDOUT", 110, 60, 138),
         ("ENETUNREACH", 101, 51, 118),
         ("EHOSTUNREACH", 113, 65, 110),
+        // a non-blocking call that would wait (Windows: WSAEWOULDBLOCK, as
+        // EWOULDBLOCK), and a non-blocking connect under way
+        ("EAGAIN", 11, 35, 140),
+        ("EINPROGRESS", 115, 36, 112),
     ];
     for (n, l, m, w) in net_errors {
         let v = match os {
@@ -278,6 +282,7 @@ fn sys_target_module(target: &TargetInfo) -> String {
             ("SETSOCKOPT", 54, 208),
             ("GETSOCKOPT", 55, 209),
             ("SHUTDOWN", 48, 210),
+            ("FCNTL", 72, 25),
         ];
         s.push('\n');
         for (n, a, b) in nrs {

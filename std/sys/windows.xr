@@ -73,6 +73,9 @@ unsafe fn getpeername(s: usize, addr: *u8, len: *i32) -> i32
 unsafe fn setsockopt(s: usize, level: i32, name: i32, value: *u8, len: i32) -> i32
 unsafe fn shutdown(s: usize, how: i32) -> i32
 unsafe fn closesocket(s: usize) -> i32
+unsafe fn getsockopt(s: usize, level: i32, name: i32, value: *u8, len: *i32) -> i32
+unsafe fn ioctlsocket(s: usize, cmd: u32, arg: *u32) -> i32
+unsafe fn WSAPoll(fds: *u8, n: u32, timeout: i32) -> i32
 
 pub const THREADS: bool = true
 
@@ -666,7 +669,12 @@ fn errno_of(e: i32) -> i32 {
         24
     } else if e == 10035 {
         // EWOULDBLOCK
-        140
+        target.EAGAIN
+    } else if e == 10036 {
+        target.EINPROGRESS
+    } else if e == 10037 {
+        // EALREADY
+        103
     } else if e == 10047 {
         // EAFNOSUPPORT
         102
@@ -852,4 +860,164 @@ pub unsafe fn sock_shutdown(h: isize, how: i32) -> i32 {
 
 pub unsafe fn sock_close(h: isize) {
     closesocket(h as usize)
+}
+
+// ------------------------------------------------- non-blocking sockets
+// For std.net's async sockets: calls on a non-blocking socket that would
+// wait fail with `-EAGAIN` (WSAEWOULDBLOCK) or, for `sock_connect_start`,
+// `-EINPROGRESS` instead, and `sock_poll` (WSAPoll) waits until one of
+// several sockets is ready.
+
+// _IOW('f', 126, u_long)
+const FIONBIO: u32 = 0x8004667E
+
+/// Make calls on `h` fail with `-EAGAIN` instead of waiting.
+pub unsafe fn sock_set_nonblocking(h: isize) -> i32 {
+    let mut on: u32 = 1
+    if ioctlsocket(h as usize, FIONBIO, &mut on as *u32) != 0 { wsa_error() } else { 0 }
+}
+
+/// `sock_accept` on a non-blocking socket: the new socket is non-blocking
+/// too; `-EAGAIN` when no connection is waiting.
+pub unsafe fn sock_accept_nonblocking(h: isize, out: *u32) -> isize {
+    let s = sock_accept(h, out)
+    if s >= 0 {
+        // accepted sockets inherit the listener's mode; make sure
+        let r = sock_set_nonblocking(s)
+        if r < 0 {
+            closesocket(s as usize)
+            return r as isize
+        }
+    }
+    s
+}
+
+/// Start connecting non-blocking socket `h` to `ip:port`: 0 when connected
+/// at once, `-EINPROGRESS` while the connection is being made (it is done
+/// when `h` is writable, or has failed when `sock_poll` reports an error;
+/// `sock_error` then says how it went), or `-errno`.
+pub unsafe fn sock_connect_start(h: isize, ip: u32, port: u16) -> i32 {
+    let mut sa = [0u64; 2]
+    let p = &mut sa as *u64 as *u8
+    sockaddr_put(p, ip, port)
+    if connect(h as usize, p, 16) == 0 {
+        return 0
+    }
+    let w = WSAGetLastError()
+    // a non-blocking connect reports WSAEWOULDBLOCK
+    if w == 10035 || w == 10036 { 0 - target.EINPROGRESS } else { errno_of(w) }
+}
+
+/// The socket's pending error (`SO_ERROR`, which this clears): 0 or `-errno`.
+pub unsafe fn sock_error(h: isize) -> i32 {
+    let mut err: i32 = 0
+    let mut len: i32 = 4
+    if getsockopt(h as usize, target.SOL_SOCKET, target.SO_ERROR, &mut err as *i32 as *u8, &mut len as *i32) != 0 {
+        return wsa_error()
+    }
+    if err == 0 { 0 } else { errno_of(err) }
+}
+
+/// Wait until some of `n` sockets are ready, or `timeout_ms` passes (-1:
+/// no limit). `items` holds a pair of words per socket: its handle, and
+/// what to wait for (1 readable, 2 writable). The second word is replaced
+/// by what happened: 1 readable, 2 writable, 4 an error or hang-up (or a
+/// bad handle), 0 nothing. Returns how many are ready, or `-errno`.
+pub unsafe fn sock_poll(items: *isize, n: usize, timeout_ms: i32) -> i32 {
+    // struct WSAPOLLFD { SOCKET fd; i16 events; i16 revents } (16 bytes)
+    let fds = malloc(16 * n + 16)
+    let words = fds as *usize
+    let halves = fds as *i16
+    let mut i: usize = 0
+    while i < n {
+        let ev = *(items + 2 * i + 1)
+        *(words + 2 * i) = *(items + 2 * i) as usize
+        // POLLRDNORM 0x100, POLLWRNORM 0x10 (WSAPoll rejects POLLPRI)
+        *(halves + 8 * i + 4) = (if (ev & 1) != 0 { 0x100 } else { 0 } | if (ev & 2) != 0 { 0x10 } else { 0 }) as i16
+        *(halves + 8 * i + 5) = 0
+        i += 1
+    }
+    let mut r = WSAPoll(fds, n as u32, timeout_ms)
+    if r < 0 {
+        r = wsa_error()
+    }
+    i = 0
+    while i < n {
+        let re = if r > 0 { *(halves + 8 * i + 5) as isize } else { 0 }
+        // POLLRDNORM | POLLRDBAND, POLLWRNORM; POLLERR 1, POLLHUP 2, POLLNVAL 4
+        *(items + 2 * i + 1) = (if (re & 0x300) != 0 { 1 } else { 0 }) | (if (re & 0x10) != 0 { 2 } else { 0 }) | (if (re & 7) != 0 { 4 } else { 0 })
+        i += 1
+    }
+    free(fds)
+    r
+}
+
+/// A way to wake a thread waiting in `sock_poll`: `out[0]` gets the handle
+/// to wait on (readable once signalled), `out[1]` the one to signal. Both
+/// are non-blocking. Returns 0 or `-errno`. WSAPoll takes only sockets, so
+/// this is a connected pair of loopback TCP sockets.
+pub unsafe fn wakeup_new(out: *isize) -> i32 {
+    let l = sock_open(1)
+    if l < 0 {
+        return l as i32
+    }
+    let mut addr = [0u32; 2]
+    let mut r = sock_bind(l, 0x7F000001, 0, false)
+    if r == 0 {
+        r = sock_listen(l, 1)
+    }
+    if r == 0 {
+        r = sock_addr(l, false, &mut addr as *u32)
+    }
+    let mut w: isize = -1
+    if r == 0 {
+        w = sock_open(1)
+        if w < 0 {
+            r = w as i32
+        }
+    }
+    if r == 0 {
+        r = sock_connect(w, 0x7F000001, addr[1] as u16)
+    }
+    let mut rd: isize = -1
+    if r == 0 {
+        rd = sock_accept(l, &mut addr as *u32)
+        if rd < 0 {
+            r = rd as i32
+        }
+    }
+    closesocket(l as usize)
+    if r == 0 {
+        // each signal is one byte: send it at once (no Nagle delay)
+        let one: i32 = 1
+        setsockopt(w as usize, 6, 1, &one as *i32 as *u8, 4)
+        r = sock_set_nonblocking(w)
+    }
+    if r == 0 {
+        r = sock_set_nonblocking(rd)
+    }
+    if r != 0 {
+        if w >= 0 {
+            closesocket(w as usize)
+        }
+        if rd >= 0 {
+            closesocket(rd as usize)
+        }
+        return r
+    }
+    *out = rd
+    *(out + 1) = w
+    0
+}
+
+/// Make `out[0]` of `wakeup_new` readable.
+pub unsafe fn wakeup_signal(w: isize) {
+    let b: u8 = 1
+    send(w as usize, &b as *u8, 1, 0)
+}
+
+/// Take back every signal sent to `out[0]` of `wakeup_new`.
+pub unsafe fn wakeup_drain(r: isize) {
+    let mut buf = [0u8; 64]
+    while recv(r as usize, &mut buf as *u8, 64, 0) > 0 {}
 }
