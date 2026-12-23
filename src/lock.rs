@@ -260,6 +260,9 @@ pub fn parse_lock(text: &str) -> Result<Lock, String> {
     for r in raws {
         let at = |m: &str| format!("the `[[package]]` at line {}: {m}", r.line);
         let name = r.name.ok_or_else(|| at("needs a `name`"))?;
+        if !crate::project::valid_name(&name) {
+            return Err(at(&format!("`{name}` is not a valid package name")));
+        }
         let source = match (r.path, r.git) {
             (Some(p), None) => LockedSource::Path(p),
             (None, Some(url)) => {
@@ -269,6 +272,8 @@ pub fn parse_lock(text: &str) -> Result<Lock, String> {
                 if !is_commit_hash(&commit) {
                     return Err(at(&format!("`{commit}` is not a full commit hash")));
                 }
+                crate::project::check_git_source(&name, &url, r.rev.as_deref())
+                    .map_err(|e| at(&e))?;
                 LockedSource::Git {
                     url,
                     rev: r.rev,
@@ -353,6 +358,16 @@ mod tests {
     #[test]
     fn rejects_bad_locks() {
         assert!(parse_lock("[[package]]\nname = \"a\"\npath = \"x\"\n").is_err());
+        // the lock is read like the manifest: no odd names or option-like URLs
+        let c = "0123456789012345678901234567890123456789";
+        assert!(parse_lock(&format!(
+            "version = 1\n[[package]]\nname = \"../a\"\ngit = \"u\"\ncommit = \"{c}\"\n"
+        ))
+        .is_err());
+        assert!(parse_lock(&format!(
+            "version = 1\n[[package]]\nname = \"a\"\ngit = \"--upload-pack=x\"\ncommit = \"{c}\"\n"
+        ))
+        .is_err());
         assert!(parse_lock("version = 2\n").is_err());
         assert!(parse_lock("version = 1\n[[package]]\nname = \"a\"\ngit = \"u\"\n").is_err());
         assert!(parse_lock(

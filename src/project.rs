@@ -179,7 +179,9 @@ impl Project {
                                 "dependency `{}` ({url}{}) {} `{LOCKFILE}`, and `--locked` does not allow changing it; build without `--locked` to update `{LOCKFILE}`, and commit it",
                                 dep.name,
                                 rev.as_ref().map(|r| format!(" {r}")).unwrap_or_default(),
-                                if old.as_ref().and_then(|l| l.get(&dep.name)).is_some() {
+                                if old.is_none() {
+                                    "cannot be locked: there is no"
+                                } else if old.as_ref().and_then(|l| l.get(&dep.name)).is_some() {
                                     "has a different source than in"
                                 } else {
                                     "is not in"
@@ -317,10 +319,13 @@ impl Project {
             .join(format!(".{name}-{commit}.tmp{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         eprintln!("   fetching {name} {} from {url}", short(commit));
+        if let Err(e) = git(None, &["--version"], None) {
+            return Err(format!("cannot fetch `{name}`: {e}"));
+        }
         let fetched = git(None, &["init", "--quiet"], Some(&tmp)).is_ok()
             && git(
                 Some(&tmp),
-                &["fetch", "--quiet", "--depth", "1", url, commit],
+                &["fetch", "--quiet", "--depth", "1", "--", url, commit],
                 None,
             )
             .is_ok()
@@ -338,7 +343,7 @@ impl Project {
             let _ = std::fs::remove_dir_all(&tmp);
             if let Err(e) = git(
                 None,
-                &["clone", "--quiet", "--no-checkout", url],
+                &["clone", "--quiet", "--no-checkout", "--", url],
                 Some(&tmp),
             ) {
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -380,14 +385,26 @@ impl Project {
             "   fetching {name} from {url}{}",
             rev.map(|r| format!(" ({r})")).unwrap_or_default()
         );
+        if let Err(e) = git(None, &["--version"], None) {
+            return Err(format!("cannot fetch `{name}`: {e}"));
+        }
         let mut args = vec!["clone", "--quiet", "--depth", "1"];
         if let Some(r) = rev {
             args.extend(["--branch", r]);
         }
-        args.push(url);
+        args.extend(["--", url]);
         if let Err(e) = git(None, &args, Some(&tmp)) {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(format!("fetching `{name}` from `{url}` failed: {e}"));
+            // a short commit hash cannot be fetched by name
+            let hint = match rev {
+                Some(r)
+                    if r.len() < 40 && r.len() >= 4 && r.chars().all(|c| c.is_ascii_hexdigit()) =>
+                {
+                    " (to pin a commit, `rev` must be its full 40-character hash)"
+                }
+                _ => "",
+            };
+            return Err(format!("fetching `{name}` from `{url}` failed: {e}{hint}"));
         }
         let commit = match head(&tmp) {
             Ok(c) => c,
@@ -433,6 +450,8 @@ pub struct Resolved {
     pub wrote_lock: bool,
 }
 
+const GIT_MISSING: &str = "git is not installed (it is needed to fetch git dependencies)";
+
 /// Runs git (in `dir`, if given; `target` is appended as the last argument)
 /// and returns its trimmed stdout, or its stderr as the error.
 fn git(dir: Option<&Path>, args: &[&str], target: Option<&Path>) -> Result<String, String> {
@@ -447,7 +466,13 @@ fn git(dir: Option<&Path>, args: &[&str], target: Option<&Path>) -> Result<Strin
     if let Some(t) = target {
         cmd.arg(t);
     }
-    let o = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
+    let o = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GIT_MISSING.to_string()
+        } else {
+            format!("cannot run git: {e}")
+        }
+    })?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     } else {
@@ -456,6 +481,14 @@ fn git(dir: Option<&Path>, args: &[&str], target: Option<&Path>) -> Result<Strin
 }
 
 fn head(dir: &Path) -> Result<String, String> {
+    // a checkout at a locked commit is detached, so `.git/HEAD` holds the
+    // hash itself: a cached build then needs no git at all
+    if let Ok(h) = std::fs::read_to_string(dir.join(".git").join("HEAD")) {
+        let h = h.trim();
+        if crate::lock::is_commit_hash(h) {
+            return Ok(h.to_string());
+        }
+    }
     git(Some(dir), &["rev-parse", "HEAD"], None)
         .map_err(|e| format!("cannot read the commit of `{}`: {e}", dir.display()))
 }
@@ -539,6 +572,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
                         )))
                     }
                 };
+                check_dependency(&key, &source).map_err(at)?;
                 deps.push(Dependency { name: key, source });
             }
             _ => return Err(at("a key outside any section".into())),
@@ -555,6 +589,40 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         version,
         deps,
     })
+}
+
+/// What a manifest may say about a dependency. The name becomes part of a
+/// directory name and the URL and rev are passed to git, so neither may
+/// look like an option or hold anything but plain text.
+pub fn check_dependency(name: &str, source: &Source) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "`{name}` is not a valid dependency name (letters, digits and `_`, starting with a letter)"
+        ));
+    }
+    if let Source::Git { url, rev } = source {
+        check_git_source(name, url, rev.as_deref())?;
+    }
+    Ok(())
+}
+
+pub fn check_git_source(name: &str, url: &str, rev: Option<&str>) -> Result<(), String> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+    };
+    if !plain(url) || url.starts_with("ext::") {
+        return Err(format!(
+            "dependency `{name}` has an invalid git URL `{url}`"
+        ));
+    }
+    if let Some(r) = rev {
+        if !plain(r) || r.contains(char::is_whitespace) {
+            return Err(format!("dependency `{name}` has an invalid `rev` `{r}`"));
+        }
+    }
+    Ok(())
 }
 
 pub fn valid_name(n: &str) -> bool {
@@ -683,4 +751,31 @@ pub fn test_main(names: &[String]) -> String {
     }
     s.push_str("}\n");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dep(line: &str) -> Result<Manifest, String> {
+        parse_manifest(&format!(
+            "[package]\nname = \"app\"\n[dependencies]\n{line}\n"
+        ))
+    }
+
+    #[test]
+    fn rejects_dependencies_that_could_escape_or_inject() {
+        // names become directory names
+        assert!(dep(r#""../x" = { git = "file:///r" }"#).is_err());
+        assert!(dep(r#""a/b" = { path = "../b" }"#).is_err());
+        // URLs and revs are passed to git: nothing that looks like an option
+        assert!(dep(r#"x = { git = "--upload-pack=touch pwned" }"#).is_err());
+        assert!(dep(r#"x = { git = "-u" }"#).is_err());
+        assert!(dep(r#"x = { git = "ext::sh -c touch% pwned" }"#).is_err());
+        assert!(dep(r#"x = { git = "file:///r", rev = "--upload-pack=x" }"#).is_err());
+        assert!(dep(r#"x = { git = "file:///r", rev = "a b" }"#).is_err());
+        // ordinary ones are fine
+        assert!(dep(r#"x = { git = "https://example.com/x.git", rev = "v1.2" }"#).is_ok());
+        assert!(dep(r#"x_2 = { path = "../x" }"#).is_ok());
+    }
 }

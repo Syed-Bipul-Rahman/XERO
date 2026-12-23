@@ -1074,8 +1074,13 @@ also be a full commit hash.
   rev; `xeroc update textutil` moves just that one. It prints each change, as
   `textutil: 4f1c2d0 -> 9a8b7c6`.
 * **`--locked`** (for `build`, `run`, `check` and `test`, e.g. in CI) fails
-  with the list of differences instead of changing `xero.lock`, when it is
-  missing or does not match `xero.toml`.
+  instead of changing `xero.lock` when it is missing or does not match
+  `xero.toml`; the error names the dependency (or lists the differences).
+
+A cached checkout is checked to be at its locked commit; files edited inside
+`build/deps` are not detected (delete `build/deps` to fetch again). Building
+from a cache needs no git; fetching does. Dependency names must be plain
+names, and git URLs and revs may not start with `-`.
 
 Only the lock of the project being built is used; the `xero.lock` files of
 dependencies are ignored. A locked commit that no longer exists upstream is an
