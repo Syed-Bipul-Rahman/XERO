@@ -15,9 +15,16 @@
 //! `import geometry` (its `src/lib.xr`) or `import geometry.shapes` (its
 //! `src/shapes.xr`). Tests are the `fn test_...()` functions in
 //! `tests/*.xr`; each runs in its own process.
+//!
+//! `xero.lock` (see [`crate::lock`]) pins every git dependency to a commit;
+//! [`Project::resolve`] reads and writes it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::lock::{
+    is_commit_hash, parse_lock, short, Change, Lock, LockedPackage, LockedSource, LOCKFILE,
+};
 
 pub const MANIFEST: &str = "xero.toml";
 
@@ -93,10 +100,39 @@ impl Project {
         self.dir.join("build")
     }
 
-    /// Every dependency, transitively, as (name, its `src` directory).
-    /// Git dependencies are fetched into `build/deps` the first time.
+    /// Every dependency, transitively, as (name, its `src` directory),
+    /// using and updating `xero.lock` (see [`Project::resolve`]).
     pub fn packages(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        Ok(self.resolve(&ResolveOptions::default())?.packages)
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.dir.join(LOCKFILE)
+    }
+
+    /// Resolves the dependency graph against `xero.lock`.
+    ///
+    /// A git dependency whose `git` and `rev` are as locked is fetched at the
+    /// locked commit; one that is new or changed in `xero.toml` (or that
+    /// `opts.update` names) is resolved to the newest commit of its rev.
+    /// Each commit is checked out into `build/deps/<name>-<commit>`. The lock
+    /// is rewritten when the graph differs from it (with `opts.locked`, that
+    /// is an error instead). No lock is created for a project without
+    /// dependencies.
+    pub fn resolve(&self, opts: &ResolveOptions) -> Result<Resolved, String> {
+        let lock_path = self.lock_path();
+        let old = if lock_path.is_file() {
+            let text = std::fs::read_to_string(&lock_path)
+                .map_err(|e| format!("cannot read `{}`: {e}", lock_path.display()))?;
+            Some(parse_lock(&text).map_err(|e| format!("{}: {e}", lock_path.display()))?)
+        } else {
+            None
+        };
+        if opts.locked && opts.update.is_some() {
+            return Err("`--locked` cannot be combined with `xeroc update`".into());
+        }
         let mut out: Vec<(String, PathBuf)> = Vec::new();
+        let mut entries: Vec<LockedPackage> = Vec::new();
         let mut work: Vec<(Project, Dependency)> = self
             .manifest
             .deps
@@ -106,7 +142,68 @@ impl Project {
         while let Some((owner, dep)) = work.pop() {
             let dir = match &dep.source {
                 Source::Path(p) => owner.dir.join(p),
-                Source::Git { url, rev } => self.fetch_git(&dep.name, url, rev.as_deref())?,
+                Source::Git { url, rev } => {
+                    if let Some(seen) = entries.iter().find(|e| e.name == dep.name) {
+                        match &seen.source {
+                            LockedSource::Git { url: u, rev: r, .. } if u == url && r == rev => {
+                                continue
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "two different packages are both named `{}`",
+                                    dep.name
+                                ))
+                            }
+                        }
+                    }
+                    let fresh = match &opts.update {
+                        Some(Update::All) => true,
+                        Some(Update::Only(n)) => *n == dep.name,
+                        None => false,
+                    };
+                    let locked = old
+                        .as_ref()
+                        .and_then(|l| l.get(&dep.name))
+                        .and_then(|p| match &p.source {
+                            LockedSource::Git {
+                                url: u,
+                                rev: r,
+                                commit,
+                            } if !fresh && u == url && r == rev => Some(commit.clone()),
+                            _ => None,
+                        });
+                    let (dir, commit) = match locked {
+                        Some(c) => (self.fetch_commit(&dep.name, url, &c)?, c),
+                        None if opts.locked => {
+                            return Err(format!(
+                                "dependency `{}` ({url}{}) {} `{LOCKFILE}`, and `--locked` does not allow changing it; build without `--locked` to update `{LOCKFILE}`, and commit it",
+                                dep.name,
+                                rev.as_ref().map(|r| format!(" {r}")).unwrap_or_default(),
+                                if old.as_ref().and_then(|l| l.get(&dep.name)).is_some() {
+                                    "has a different source than in"
+                                } else {
+                                    "is not in"
+                                }
+                            ))
+                        }
+                        None => match rev {
+                            Some(r) if is_commit_hash(r) => {
+                                (self.fetch_commit(&dep.name, url, r)?, r.clone())
+                            }
+                            _ => self.fetch_rev(&dep.name, url, rev.as_deref())?,
+                        },
+                    };
+                    entries.push(LockedPackage {
+                        name: dep.name.clone(),
+                        source: LockedSource::Git {
+                            url: url.clone(),
+                            rev: rev.clone(),
+                            commit,
+                        },
+                        dependencies: Vec::new(),
+                    });
+                    dir
+                }
             };
             let dir = dir.canonicalize().map_err(|_| {
                 format!(
@@ -139,58 +236,253 @@ impl Project {
                     dep.name, sub.manifest.name, sub.manifest.name
                 ));
             }
+            let mut sub_deps: Vec<String> =
+                sub.manifest.deps.iter().map(|d| d.name.clone()).collect();
+            sub_deps.sort();
+            sub_deps.dedup();
+            match entries.iter_mut().find(|e| e.name == dep.name) {
+                Some(e) => e.dependencies = sub_deps,
+                None => {
+                    let Source::Path(p) = &dep.source else {
+                        unreachable!("git packages are entered above")
+                    };
+                    entries.push(LockedPackage {
+                        name: dep.name.clone(),
+                        source: LockedSource::Path(p.to_string_lossy().replace('\\', "/")),
+                        dependencies: sub_deps,
+                    });
+                }
+            }
             out.push((dep.name.clone(), dir.join("src")));
             for d in &sub.manifest.deps {
                 work.push((sub.clone(), d.clone()));
             }
         }
-        Ok(out)
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let new = Lock { packages: entries };
+        if let Some(Update::Only(n)) = &opts.update {
+            match new.get(n).map(|p| &p.source) {
+                Some(LockedSource::Git { .. }) => {}
+                Some(LockedSource::Path(_)) => {
+                    return Err(format!(
+                        "`{n}` is a path dependency: it is always used as it is on disk, there is nothing to update"
+                    ))
+                }
+                None => return Err(format!("this project has no dependency named `{n}`")),
+            }
+        }
+        let changes = old.clone().unwrap_or_default().diff(&new);
+        let write = match &old {
+            Some(o) => *o != new,
+            None => !new.packages.is_empty(),
+        };
+        if write {
+            if opts.locked {
+                let list: Vec<String> = changes.iter().map(|c| format!("    {c}")).collect();
+                return Err(format!(
+                    "`{LOCKFILE}` {} and `--locked` does not allow changing it{}{}\nbuild without `--locked` to update `{LOCKFILE}`, and commit it",
+                    if old.is_some() { "does not match `xero.toml`," } else { "is missing," },
+                    if list.is_empty() { "" } else { ":\n" },
+                    list.join("\n")
+                ));
+            }
+            std::fs::write(&lock_path, new.render())
+                .map_err(|e| format!("cannot write `{}`: {e}", lock_path.display()))?;
+        }
+        Ok(Resolved {
+            packages: out,
+            lock: new,
+            changes,
+            wrote_lock: write,
+        })
     }
 
-    fn fetch_git(&self, name: &str, url: &str, rev: Option<&str>) -> Result<PathBuf, String> {
-        let tag = rev.unwrap_or("default");
-        let safe: String = tag
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let dir = self.build_dir().join("deps").join(format!("{name}-{safe}"));
+    fn deps_dir(&self) -> Result<PathBuf, String> {
+        let d = self.build_dir().join("deps");
+        std::fs::create_dir_all(&d).map_err(|e| format!("cannot create `{}`: {e}", d.display()))?;
+        Ok(d)
+    }
+
+    /// `build/deps/<name>-<commit>`, holding exactly `commit` of `url`:
+    /// fetched shallowly by hash, or (if the server refuses that) cloned in
+    /// full and checked out.
+    fn fetch_commit(&self, name: &str, url: &str, commit: &str) -> Result<PathBuf, String> {
+        let dir = self.deps_dir()?.join(format!("{name}-{commit}"));
         if dir.join(MANIFEST).is_file() {
+            check_head(name, &dir, commit, true)?;
             return Ok(dir);
         }
-        std::fs::create_dir_all(dir.parent().unwrap())
-            .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+        let tmp = self
+            .deps_dir()?
+            .join(format!(".{name}-{commit}.tmp{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        eprintln!("   fetching {name} {} from {url}", short(commit));
+        let fetched = git(None, &["init", "--quiet"], Some(&tmp)).is_ok()
+            && git(
+                Some(&tmp),
+                &["fetch", "--quiet", "--depth", "1", url, commit],
+                None,
+            )
+            .is_ok()
+            && git(
+                Some(&tmp),
+                &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+                None,
+            )
+            .is_ok();
+        if !fetched {
+            eprintln!(
+                "   (fetching commit {} by hash failed; cloning the whole repository of {name})",
+                short(commit)
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            if let Err(e) = git(
+                None,
+                &["clone", "--quiet", "--no-checkout", url],
+                Some(&tmp),
+            ) {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(format!("fetching `{name}` from `{url}` failed: {e}"));
+            }
+            if git(
+                Some(&tmp),
+                &["checkout", "--quiet", "--detach", commit],
+                None,
+            )
+            .is_err()
+            {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(format!(
+                    "commit {commit} of `{name}`, locked in `{LOCKFILE}`, is not in `{url}` (was the history rewritten?); run `xeroc update {name}` to lock its newest commit"
+                ));
+            }
+        }
+        if let Err(e) = check_head(name, &tmp, commit, false) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        place(&tmp, &dir)?;
+        Ok(dir)
+    }
+
+    /// Clones the newest commit of `rev` (a tag or branch; the default
+    /// branch if none) into `build/deps/<name>-<commit>`.
+    fn fetch_rev(
+        &self,
+        name: &str,
+        url: &str,
+        rev: Option<&str>,
+    ) -> Result<(PathBuf, String), String> {
+        let deps = self.deps_dir()?;
+        let tmp = deps.join(format!(".{name}.tmp{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
         eprintln!(
             "   fetching {name} from {url}{}",
             rev.map(|r| format!(" ({r})")).unwrap_or_default()
         );
-        let mut cmd = Command::new("git");
-        cmd.args([
-            "-c",
-            "advice.detachedHead=false",
-            "clone",
-            "--quiet",
-            "--depth",
-            "1",
-        ]);
+        let mut args = vec!["clone", "--quiet", "--depth", "1"];
         if let Some(r) = rev {
-            cmd.args(["--branch", r]);
+            args.extend(["--branch", r]);
         }
-        cmd.arg(url).arg(&dir);
-        let status = cmd
-            .status()
-            .map_err(|e| format!("cannot run git to fetch `{name}`: {e}"))?;
-        if !status.success() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("fetching `{name}` from `{url}` failed"));
+        args.push(url);
+        if let Err(e) = git(None, &args, Some(&tmp)) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(format!("fetching `{name}` from `{url}` failed: {e}"));
         }
-        Ok(dir)
+        let commit = match head(&tmp) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(format!("`{name}`: {e}"));
+            }
+        };
+        let dir = deps.join(format!("{name}-{commit}"));
+        if dir.join(MANIFEST).is_file() && check_head(name, &dir, &commit, true).is_ok() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        } else {
+            place(&tmp, &dir)?;
+        }
+        Ok((dir, commit))
     }
+}
+
+/// How [`Project::resolve`] treats `xero.lock`.
+#[derive(Debug, Clone, Default)]
+pub struct ResolveOptions {
+    /// `--locked`: fail instead of changing `xero.lock`.
+    pub locked: bool,
+    /// `xeroc update`: re-resolve these git dependencies to the newest
+    /// commit of their rev.
+    pub update: Option<Update>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Update {
+    All,
+    Only(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    /// Every dependency, transitively, as (name, its `src` directory).
+    pub packages: Vec<(String, PathBuf)>,
+    /// The graph as resolved (what `xero.lock` now holds, if written).
+    pub lock: Lock,
+    /// How it differs from the previous `xero.lock`.
+    pub changes: Vec<Change>,
+    pub wrote_lock: bool,
+}
+
+/// Runs git (in `dir`, if given; `target` is appended as the last argument)
+/// and returns its trimmed stdout, or its stderr as the error.
+fn git(dir: Option<&Path>, args: &[&str], target: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "advice.detachedHead=false"]);
+    if let Some(d) = dir {
+        // `--git-dir` too, so a directory that is not a repository never
+        // falls back to the repository around the project
+        cmd.arg("-C").arg(d).arg("--git-dir").arg(d.join(".git"));
+    }
+    cmd.args(args);
+    if let Some(t) = target {
+        cmd.arg(t);
+    }
+    let o = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+    }
+}
+
+fn head(dir: &Path) -> Result<String, String> {
+    git(Some(dir), &["rev-parse", "HEAD"], None)
+        .map_err(|e| format!("cannot read the commit of `{}`: {e}", dir.display()))
+}
+
+/// Checks that the checkout in `dir` is at `commit`.
+fn check_head(name: &str, dir: &Path, commit: &str, cached: bool) -> Result<(), String> {
+    let found = head(dir)?;
+    if found == commit {
+        return Ok(());
+    }
+    Err(if cached {
+        format!(
+            "`{}` should hold commit {commit} of `{name}` (as locked in `{LOCKFILE}`), but is at {found}; delete it and build again",
+            dir.display()
+        )
+    } else {
+        format!("fetched `{name}` at commit {found}, but `{LOCKFILE}` locks it at {commit}")
+    })
+}
+
+/// Moves a finished checkout from `tmp` to `dir`.
+fn place(tmp: &Path, dir: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::rename(tmp, dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(tmp);
+        format!("cannot move a dependency into `{}`: {e}", dir.display())
+    })
 }
 
 /// The subset of TOML a manifest uses: `[sections]`, `key = "string"`, and
