@@ -1,0 +1,172 @@
+// Async sockets: a transfer larger than the socket buffers (so writing
+// really has to wait), dropping futures that are waiting, errors, and UDP.
+
+import std.net.{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, Ipv4Addr, SocketAddr, TcpListener, TcpStream}
+import std.sync.{AtomicBool}
+import std.task
+import std.task.{Executor}
+import std.time
+import std.time.{Duration}
+
+/// Runs `f`, recording in `waited` whether it ever had to wait.
+struct Watched<F> {
+    f: F
+    waited: &AtomicBool
+}
+
+impl<F: Future> Future for Watched<F> {
+    type Output = F.Output
+    unsafe fn poll(&mut self, cx: &mut Context) -> Poll<F.Output> {
+        let p = self.f.poll(cx)
+        if !p.is_ready() {
+            self.waited.store(true)
+        }
+        p
+    }
+}
+
+async fn send_all(s: &mut AsyncTcpStream, data: &[u8], waited: &AtomicBool) -> usize {
+    let n = Watched { f: s.write_all(data), waited: waited }.await.unwrap()
+    s.shutdown_write().unwrap()
+    n
+}
+
+async fn receive_all(s: &mut AsyncTcpStream, waited: &AtomicBool) -> Vec<u8> {
+    // read nothing until the writer has filled the buffers and had to wait
+    while !waited.load() {
+        time.sleep_async(Duration.from_millis(1)).await
+    }
+    s.read_to_end().await.unwrap()
+}
+
+static mut WAKES: u32 = 0
+
+fn count_wake(data: *u8) {
+    unsafe { atomic_add(&mut WAKES as *u32, 1) }
+}
+
+fn wakes() -> u32 {
+    unsafe { atomic_load(&mut WAKES as *u32) }
+}
+
+async fn udp_receive(sock: &AsyncUdpSocket) -> String {
+    let mut buf = [0u8; 32]
+    let (n, from) = sock.recv_from(&mut buf).await.unwrap()
+    let mut v: Vec<u8> = Vec.new()
+    v.extend_from_slice(&buf[..n])
+    String.from_utf8(v).unwrap()
+}
+
+async fn udp_send(sock: &AsyncUdpSocket, to: SocketAddr) -> usize {
+    // let the receiver start waiting first
+    time.sleep_async(Duration.from_millis(10)).await
+    sock.send_to("datagram".as_bytes(), to).await.unwrap()
+}
+
+fn main() {
+    let listener = AsyncTcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+
+    // accept and connect at the same time
+    let (accepted, connected) = task.block_on(task.join(listener.accept(), AsyncTcpStream.connect(addr)))
+    let (mut server, from) = accepted.unwrap()
+    let mut client = connected.unwrap()
+    println(from == client.local_addr().unwrap())
+    println(client.peer_addr().unwrap() == addr)
+
+    // 16 MiB: more than the socket buffers hold
+    let mut data: Vec<u8> = Vec.with_capacity(16777216)
+    for i in 0..16777216 {
+        data.push((i % 251) as u8)
+    }
+    let waited = AtomicBool.new(false)
+    let (sent, got) = task.block_on(task.join(send_all(&mut client, data.as_slice(), &waited), receive_all(&mut server, &waited)))
+    println(sent)
+    println(got.len())
+    println(waited.load())
+    let mut same = got.len() == data.len()
+    let mut i: usize = 0
+    while same && i < got.len() {
+        same = got[i] == data[i]
+        i += 1
+    }
+    println(same)
+
+    // a waiting accept that is dropped is no longer woken
+    {
+        let mut f = listener.accept()
+        let mut cx = Context.new(Waker.new(0 as *u8, count_wake))
+        println(unsafe { f.poll(&mut cx) }.is_ready())
+    }
+    let mut blocking = TcpStream.connect(addr).unwrap()
+    time.sleep(Duration.from_millis(50))
+    println(wakes())
+    // ... and accepting again works
+    let (mut conn, _) = task.block_on(listener.accept()).unwrap()
+
+    // the same for a waiting read
+    let mut buf = [0u8; 16]
+    {
+        let mut f = conn.read(&mut buf)
+        let mut cx = Context.new(Waker.new(0 as *u8, count_wake))
+        println(unsafe { f.poll(&mut cx) }.is_ready())
+    }
+    blocking.write_str("late").unwrap()
+    time.sleep(Duration.from_millis(50))
+    println(wakes())
+    let n = task.block_on(conn.read(&mut buf)).unwrap()
+    println(n)
+    println(buf[0] == 'l' && buf[3] == 'e')
+
+    // errors
+    let port = {
+        // a port that was free a moment ago: nobody listens there now
+        let l = TcpListener.bind("127.0.0.1:0").unwrap()
+        l.local_addr().unwrap().port()
+    }
+    match task.block_on(AsyncTcpStream.connect(SocketAddr.new(Ipv4Addr.LOCALHOST, port))) {
+        Ok(_) => println("connected?")
+        Err(e) => println("connect: {}", e)
+    }
+    match task.block_on(AsyncTcpStream.connect("nowhere")) {
+        Ok(_) => println("connected?")
+        Err(e) => println("connect: {}", e)
+    }
+    match AsyncTcpListener.bind(addr) {
+        Ok(_) => println("listening twice?")
+        Err(e) => println("listen: {}", e)
+    }
+
+    // UDP: the receiver waits until the datagram arrives
+    let a = AsyncUdpSocket.bind("127.0.0.1:0").unwrap()
+    let b = AsyncUdpSocket.bind("127.0.0.1:0").unwrap()
+    let (text, n) = task.block_on(task.join(udp_receive(&b), udp_send(&a, b.local_addr().unwrap())))
+    println(&text)
+    println(n)
+    // in an Executor, too
+    let mut ex = Executor.new()
+    ex.start(udp_receive(&a))
+    ex.start(udp_send(&b, a.local_addr().unwrap()))
+    ex.run()
+    println(ex.pending())
+}
+
+// output:
+// true
+// true
+// 16777216
+// 16777216
+// true
+// true
+// false
+// 0
+// false
+// 0
+// 4
+// true
+// connect: connection refused
+// connect: invalid network address (expected IP:PORT)
+// listen: address already in use
+// datagram
+// 8
+// 0

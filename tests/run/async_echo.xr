@@ -1,0 +1,100 @@
+// Async TCP: one thread serves several connections at once. A slow client
+// keeps its connection open, half-way through, until the others have been
+// served: a server that handled one connection at a time would never get
+// to them.
+
+import std.net.{AsyncTcpListener, AsyncTcpStream, SocketAddr}
+import std.sync.{Atomic, Mutex}
+import std.task
+import std.task.{Executor}
+import std.time
+import std.time.{Duration}
+
+/// Accept one connection and echo everything it sends.
+async fn handler(listener: &AsyncTcpListener, served: &Atomic<i32>) {
+    let (mut conn, from) = listener.accept().await.unwrap()
+    assert(from.ip().is_loopback(), "a loopback peer")
+    let mut buf = [0u8; 16]
+    loop {
+        let n = conn.read(&mut buf).await.unwrap()
+        if n == 0 {
+            break
+        }
+        conn.write_all(&buf[..n]).await.unwrap()
+    }
+    served.fetch_add(1)
+}
+
+async fn fast_client(addr: SocketAddr, id: i32, done: &Atomic<i32>, log: &Mutex<Vec<String>>) {
+    let mut s = AsyncTcpStream.connect(addr).await.unwrap()
+    let msg = format("hello from client {}", id)
+    s.write_all(msg.as_bytes()).await.unwrap()
+    s.shutdown_write().unwrap()
+    let back = s.read_to_string().await.unwrap()
+    log.with(|v| v.push(format("client {}: {}", id, back)))
+    done.fetch_add(1)
+}
+
+async fn slow_client(addr: SocketAddr, fast: i32, done: &Atomic<i32>, log: &Mutex<Vec<String>>) {
+    let mut s = AsyncTcpStream.connect(addr).await.unwrap()
+    let first = "first half, "
+    s.write_all(first.as_bytes()).await.unwrap()
+    // the server echoes the first half while this connection stays open
+    let mut got: Vec<u8> = Vec.new()
+    let mut buf = [0u8; 16]
+    while got.len() < first.len() {
+        let n = s.read(&mut buf).await.unwrap()
+        got.extend_from_slice(&buf[..n])
+    }
+    // wait, without holding up the thread, until the fast clients are done
+    while done.load() < fast {
+        time.sleep_async(Duration.from_millis(2)).await
+    }
+    s.write_all("second half".as_bytes()).await.unwrap()
+    s.shutdown_write().unwrap()
+    let rest = s.read_to_end().await.unwrap()
+    got.extend_from_slice(rest.as_slice())
+    let text = String.from_utf8(got).unwrap()
+    log.with(|v| v.push(format("slow client, after {} others: {}", done.load(), text)))
+}
+
+fn main() {
+    let listener = AsyncTcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+    let served: Atomic<i32> = Atomic.new(0)
+    let done: Atomic<i32> = Atomic.new(0)
+    let log: Mutex<Vec<String>> = Mutex.new(Vec.new())
+    {
+        // server and clients: tasks on this one thread
+        let mut ex = Executor.new()
+        for _ in 0..4 {
+            ex.start(handler(&listener, &served))
+        }
+        ex.start(slow_client(addr, 3, &done, &log))
+        for id in 1..=3 {
+            ex.start(fast_client(addr, id, &done, &log))
+        }
+        ex.run()
+    }
+    log.with(|v| {
+        v.sort()
+        for line in v.iter() {
+            println(line)
+        }
+    })
+    println("served {}", served.load())
+
+    // block_on, with the server and a client joined
+    let (_, ()) = task.block_on(task.join(handler(&listener, &served), fast_client(addr, 9, &done, &log)))
+    log.with(|v| println(&v[v.len() - 1]))
+    println("served {}", served.load())
+}
+
+// output:
+// client 1: hello from client 1
+// client 2: hello from client 2
+// client 3: hello from client 3
+// slow client, after 3 others: first half, second half
+// served 4
+// client 9: hello from client 9
+// served 5
