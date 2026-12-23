@@ -8,6 +8,8 @@
 * Changes the errors for a misplaced `spawn`, `async` or `.await`, which wrongly said those were not implemented.
 * Fixes printing the same `&str` twice with format arguments failing to borrow-check.
 * Fixes several examples in the language reference.
+* Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.
+* Restricts what a dependency's `xero.toml` may say: dependency names must be plain names, git URLs use only the https, http, ssh, git and file transports and may not look like options, and a git dependency's path dependencies must be inside its repository.
 
 ## 0.8.0
 
