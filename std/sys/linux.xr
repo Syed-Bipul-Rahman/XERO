@@ -1147,6 +1147,10 @@ pub unsafe fn sock_close(h: isize) {
 const F_GETFL: usize = 3
 const F_SETFL: usize = 4
 
+/// Whether `sock_poll` reports a non-blocking connect that failed (as an
+/// error); false where it may not, so `sock_error` must be checked now and then.
+pub const POLL_REPORTS_CONNECT_FAILURE: bool = true
+
 /// Make calls on `h` fail with `-EAGAIN` instead of waiting.
 pub unsafe fn sock_set_nonblocking(h: isize) -> i32 {
     let flags = syscall(target.SYS_FCNTL, h, F_GETFL, 0)

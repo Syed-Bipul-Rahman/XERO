@@ -214,6 +214,8 @@ pub unsafe fn sock_shutdown(h: isize, how: i32) -> i32 {
 
 pub unsafe fn sock_close(h: isize) {}
 
+pub const POLL_REPORTS_CONNECT_FAILURE: bool = true
+
 pub unsafe fn sock_set_nonblocking(h: isize) -> i32 {
     -38
 }
