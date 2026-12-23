@@ -133,15 +133,36 @@ impl Project {
         }
         let mut out: Vec<(String, PathBuf)> = Vec::new();
         let mut entries: Vec<LockedPackage> = Vec::new();
-        let mut work: Vec<(Project, Dependency)> = self
+        // each dependency with the checkout of the git package that names
+        // it, if any: a fetched package's path dependencies must stay inside
+        // its own checkout, so it cannot pull in code from this machine
+        let mut work: Vec<(Project, Dependency, Option<PathBuf>)> = self
             .manifest
             .deps
             .iter()
-            .map(|d| (self.clone(), d.clone()))
+            .map(|d| (self.clone(), d.clone(), None))
             .collect();
-        while let Some((owner, dep)) = work.pop() {
+        while let Some((owner, dep, within)) = work.pop() {
+            let mut sub_within = within.clone();
             let dir = match &dep.source {
-                Source::Path(p) => owner.dir.join(p),
+                Source::Path(p) => {
+                    let dir = owner.dir.join(p);
+                    if let Some(root) = &within {
+                        let inside = match (dir.canonicalize(), root.canonicalize()) {
+                            (Ok(d), Ok(r)) => d.starts_with(r),
+                            _ => false,
+                        };
+                        if !inside {
+                            return Err(format!(
+                                "dependency `{}` of `{}` is the path `{}`, outside the package; a git dependency's path dependencies must be inside its own repository",
+                                dep.name,
+                                owner.manifest.name,
+                                p.display()
+                            ));
+                        }
+                    }
+                    dir
+                }
                 Source::Git { url, rev } => {
                     if let Some(seen) = entries.iter().find(|e| e.name == dep.name) {
                         match &seen.source {
@@ -172,7 +193,7 @@ impl Project {
                             } if !fresh && u == url && r == rev => Some(commit.clone()),
                             _ => None,
                         });
-                    let (dir, commit) = match locked {
+                    let (dir, commit): (PathBuf, String) = match locked {
                         Some(c) => (self.fetch_commit(&dep.name, url, &c)?, c),
                         None if opts.locked => {
                             return Err(format!(
@@ -256,8 +277,11 @@ impl Project {
                 }
             }
             out.push((dep.name.clone(), dir.join("src")));
+            if matches!(dep.source, Source::Git { .. }) {
+                sub_within = Some(dir.clone());
+            }
             for d in &sub.manifest.deps {
-                work.push((sub.clone(), d.clone()));
+                work.push((sub.clone(), d.clone(), sub_within.clone()));
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -457,6 +481,12 @@ const GIT_MISSING: &str = "git is not installed (it is needed to fetch git depen
 fn git(dir: Option<&Path>, args: &[&str], target: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "advice.detachedHead=false"]);
+    // only the ordinary transports: no `fd::`, `ext::` or other remote
+    // helpers named by a manifest
+    cmd.args(["-c", "protocol.allow=never"]);
+    for p in ["https", "http", "ssh", "git", "file"] {
+        cmd.arg("-c").arg(format!("protocol.{p}.allow=always"));
+    }
     if let Some(d) = dir {
         // `--git-dir` too, so a directory that is not a repository never
         // falls back to the repository around the project
@@ -612,7 +642,7 @@ pub fn check_git_source(name: &str, url: &str, rev: Option<&str>) -> Result<(), 
             && !s.starts_with('-')
             && !s.chars().any(|c| c.is_control() || c == '"' || c == '\\')
     };
-    if !plain(url) || url.starts_with("ext::") {
+    if !plain(url) || url.contains("::") || url.contains(char::is_whitespace) {
         return Err(format!(
             "dependency `{name}` has an invalid git URL `{url}`"
         ));
@@ -774,6 +804,8 @@ mod tests {
         assert!(dep(r#"x = { git = "ext::sh -c touch% pwned" }"#).is_err());
         assert!(dep(r#"x = { git = "file:///r", rev = "--upload-pack=x" }"#).is_err());
         assert!(dep(r#"x = { git = "file:///r", rev = "a b" }"#).is_err());
+        assert!(dep(r#"x = { git = "fd::0" }"#).is_err());
+        assert!(dep(r#"x = { git = " --upload-pack=x" }"#).is_err());
         // ordinary ones are fine
         assert!(dep(r#"x = { git = "https://example.com/x.git", rev = "v1.2" }"#).is_ok());
         assert!(dep(r#"x_2 = { path = "../x" }"#).is_ok());

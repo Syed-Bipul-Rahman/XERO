@@ -1080,7 +1080,9 @@ also be a full commit hash.
 A cached checkout is checked to be at its locked commit; files edited inside
 `build/deps` are not detected (delete `build/deps` to fetch again). Building
 from a cache needs no git; fetching does. Dependency names must be plain
-names, and git URLs and revs may not start with `-`.
+names; git URLs use the https, http, ssh, git or file transports and may
+not start with `-`. A git dependency's own path dependencies must be inside
+its repository.
 
 Only the lock of the project being built is used; the `xero.lock` files of
 dependencies are ignored. A locked commit that no longer exists upstream is an
