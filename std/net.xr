@@ -23,6 +23,7 @@
 module std.net
 
 import std.io
+import std.collections.{HashMap}
 import std.io.{Error}
 import std.mem
 import std.sys
@@ -526,9 +527,12 @@ impl UdpSocket {
 // are futures, run by `task.block_on` or a `task.Executor`.
 //
 //   async fn echo(mut conn: AsyncTcpStream) -> Result<(), Error> {
-//       let mut buf = [0u8; 4096]
+//       let mut buf: Vec<u8> = Vec.new()
+//       for _ in 0..4096 {
+//           buf.push(0)
+//       }
 //       loop {
-//           let n = try conn.read(&mut buf).await
+//           let n = try conn.read(buf.as_mut_slice()).await
 //           if n == 0 {
 //               return Ok(())
 //           }
@@ -543,14 +547,33 @@ impl UdpSocket {
 // ready, after which the operation is tried again. A future that is dropped
 // while waiting takes its registration out first, so its waker is never
 // called afterwards.
+//
+// Wakers are called by the reactor thread with the reactor's lock held: a
+// waker must only note that its task can run (as the executors in
+// `std.task` do: set a flag, unpark a thread), never poll a future or block.
 
 const READABLE: isize = 1
 const WRITABLE: isize = 2
+/// What `sys.sock_poll` reports for an error or hang-up.
+const FAILED: isize = 4
+
+/// Kinds of registration: a read or write; an accept (only one waiting
+/// accept per listener is woken for each readiness); a connect (rechecked
+/// every `CONNECT_RECHECK_MS` where `poll` may miss failed connects).
+const IO: u8 = 0
+const ACCEPT: u8 = 1
+const CONNECT: u8 = 2
+
+/// How often a pending connect is rechecked where `sock_poll` does not
+/// report failed connects (`sys.POLL_REPORTS_CONNECT_FAILURE` false:
+/// Windows' WSAPoll before Windows 10 2004).
+const CONNECT_RECHECK_MS: i32 = 500
 
 /// A socket some task waits on.
 copy struct IoEntry {
     h: isize
     events: isize
+    kind: u8
     waker: Waker
     id: u64
 }
@@ -560,6 +583,11 @@ struct Reactor {
     lock: *u8
     entries: Vec<IoEntry>
     next_id: u64
+    /// Listeners whose readiness was handed to one waiting accept, which has
+    /// not polled again yet: (handle, that registration's id). Their other
+    /// accepts are not polled for meanwhile, so that one connection wakes
+    /// one task.
+    accepting: Vec<(isize, u64)>
     /// What the reactor polls besides the sockets, and how to make it readable
     /// (so that the reactor looks at the entries again).
     wake_r: isize
@@ -581,7 +609,7 @@ unsafe fn reactor() -> *Reactor {
             let r = mem.alloc<Reactor>(1)
             let mut pair = [-1isize; 2]
             let e = sys.wakeup_new(&mut pair as *isize)
-            ptr_write(r, Reactor { lock: sys.lock_new(), entries: Vec.new(), next_id: 1, wake_r: pair[0], wake_w: pair[1], signalled: false, error: e })
+            ptr_write(r, Reactor { lock: sys.lock_new(), entries: Vec.new(), next_id: 1, accepting: Vec.new(), wake_r: pair[0], wake_w: pair[1], signalled: false, error: e })
             REACTOR = r as usize
             if e == 0 {
                 sys.thread_start(reactor_thread, r as *u8)
@@ -604,60 +632,152 @@ unsafe fn reactor_signal(r: *Reactor) {
     }
 }
 
-/// Waits on every registered socket, and wakes (and unregisters) the task
-/// of each one that is ready. Registrations are one-shot: a task that finds
-/// its socket not ready after all registers again.
+/// Registration `id` has polled again (or is gone): if it was handed a
+/// listener's readiness, other accepts on that listener may be woken again.
+/// Called under the reactor's lock.
+unsafe fn accept_done(r: *Reactor, id: u64) {
+    let mut i: usize = 0
+    while i < (*r).accepting.len() {
+        if (*r).accepting[i].1 == id {
+            (*r).accepting.swap_remove(i)
+            reactor_signal(r)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Whether accepts on listener `h` wait for a woken one to poll again.
+unsafe fn accept_busy(r: *Reactor, h: isize) -> bool {
+    for a in (*r).accepting.iter() {
+        if a.0 == h {
+            return true
+        }
+    }
+    false
+}
+
+/// Waits on every registered socket, and wakes (and unregisters) the tasks
+/// waiting for what happened. Registrations are one-shot: a task that finds
+/// its socket not ready after all registers again. Each socket is polled
+/// once, for everything its tasks wait for.
 fn reactor_thread(p: *u8) -> *u8 {
     unsafe {
         let r = p as *Reactor
         // pairs of (handle, events) for sys.sock_poll; the wake-up handle first
         let mut items: Vec<isize> = Vec.new()
-        let mut ids: Vec<u64> = Vec.new()
+        // where each handle is in `items`
+        let mut slot: HashMap<isize, usize> = HashMap.new()
+        // per item: whether a waiting accept has been woken for it
+        let mut handed: Vec<bool> = Vec.new()
+        let mut backoff: u64 = 0
+        let mut reported = false
+        // when to let pending connects check how they are going (0: none)
+        let mut recheck: u64 = 0
         loop {
             items.clear()
-            ids.clear()
+            slot.clear()
             items.push((*r).wake_r)
             items.push(READABLE)
+            let mut timeout: i32 = -1
+            let mut connects = false
             sys.lock_acquire((*r).lock)
             for e in (*r).entries.iter() {
-                items.push(e.h)
-                items.push(e.events)
-                ids.push(e.id)
+                if e.kind == ACCEPT && accept_busy(r, e.h) {
+                    continue
+                }
+                if e.kind == CONNECT && !sys.POLL_REPORTS_CONNECT_FAILURE {
+                    connects = true
+                }
+                match slot.get(&e.h) {
+                    Some(k) => {
+                        let i = 2 * *k + 1
+                        items.set(i, items[i] | e.events)
+                    }
+                    None => {
+                        slot.insert(e.h, items.len() / 2)
+                        items.push(e.h)
+                        items.push(e.events)
+                    }
+                }
             }
             sys.lock_release((*r).lock)
-            let n = sys.sock_poll(items.as_mut_slice() as *isize, ids.len() + 1, -1)
+            if connects {
+                let now = sys.clock_monotonic()
+                if recheck == 0 {
+                    recheck = now + CONNECT_RECHECK_MS as u64 * 1000000
+                }
+                timeout = if recheck > now { ((recheck - now) / 1000000) as i32 + 1 } else { 0 }
+            } else {
+                recheck = 0
+            }
+            let count = items.len() / 2
+            let n = sys.sock_poll(items.as_mut_slice() as *isize, count, timeout)
             sys.lock_acquire((*r).lock)
             if n < 0 && n != -4 {
-                // cannot wait (out of memory, say): let every task try
-                // again rather than wait forever
+                // should not happen (each socket is polled once); let every
+                // task try again, and back off rather than spin
+                if !reported {
+                    reported = true
+                    eprintln("std.net: waiting for sockets failed: {}", error(0 - n))
+                }
                 for e in (*r).entries.iter() {
                     e.waker.wake()
                 }
                 (*r).entries.clear()
+                (*r).accepting.clear()
+            }
+            if n >= 0 {
+                backoff = 0
             }
             if items[1] != 0 {
                 sys.wakeup_drain((*r).wake_r)
                 (*r).signalled = false
             }
-            let mut k: usize = 0
-            while k < ids.len() {
-                if items[2 * k + 3] != 0 {
-                    let mut i: usize = 0
-                    while i < (*r).entries.len() {
-                        if (*r).entries[i].id == ids[k] {
-                            let e = (*r).entries.swap_remove(i)
-                            // still under the lock, so the future cannot go away meanwhile
-                            e.waker.wake()
-                            break
+            // time for pending connects to check how they are going
+            let due = recheck != 0 && sys.clock_monotonic() >= recheck
+            if due {
+                recheck = 0
+            }
+            handed.clear()
+            for _ in 0..count {
+                handed.push(false)
+            }
+            let mut i: usize = 0
+            while i < (*r).entries.len() {
+                let e = (*r).entries[i]
+                let mut wake = false
+                if due && e.kind == CONNECT {
+                    wake = true
+                } else if n > 0 {
+                    if slot.get(&e.h) is Some(k) {
+                        let got = items[2 * *k + 1]
+                        if (got & FAILED) != 0 || (got & e.events) != 0 {
+                            if e.kind == ACCEPT {
+                                // one connection, one accept
+                                if !handed[*k] && !accept_busy(r, e.h) {
+                                    handed.set(*k, true)
+                                    (*r).accepting.push((e.h, e.id))
+                                    wake = true
+                                }
+                            } else {
+                                wake = true
+                            }
                         }
-                        i += 1
                     }
                 }
-                k += 1
+                if wake {
+                    (*r).entries.swap_remove(i)
+                    // still under the lock, so the future cannot go away meanwhile
+                    e.waker.wake()
+                } else {
+                    i += 1
+                }
             }
             sys.lock_release((*r).lock)
             if n < 0 && n != -4 {
-                sys.sleep_ms(10)
+                backoff = if backoff == 0 { 10 } else if backoff >= 1000 { 1000 } else { backoff * 2 }
+                sys.sleep_ms(backoff)
             }
         }
     }
@@ -677,7 +797,7 @@ impl Registration {
 
     /// Have the task polling with `cx` woken when socket `h` is ready for
     /// `events` (or has an error). 0, or `-errno` if the reactor is missing.
-    unsafe fn wait(&mut self, h: isize, events: isize, cx: &mut Context) -> i32 {
+    unsafe fn wait(&mut self, h: isize, events: isize, kind: u8, cx: &mut Context) -> i32 {
         if !sys.THREADS {
             // nothing else could wake us: wait here
             let mut item = [h, events]
@@ -693,14 +813,16 @@ impl Registration {
         let mut found = false
         let mut changed = false
         if self.id != 0 {
+            accept_done(r, self.id)
             // polled again before the socket was ready: the waker may have changed
             for e in (*r).entries.iter_mut() {
                 if e.id == self.id {
                     found = true
                     e.waker = cx.waker()
-                    if e.h != h || e.events != events {
+                    if e.h != h || e.events != events || e.kind != kind {
                         e.h = h
                         e.events = events
+                        e.kind = kind
                         changed = true
                     }
                 }
@@ -712,7 +834,7 @@ impl Registration {
         if !found {
             self.id = (*r).next_id
             (*r).next_id += 1
-            (*r).entries.push(IoEntry { h: h, events: events, waker: cx.waker(), id: self.id })
+            (*r).entries.push(IoEntry { h: h, events: events, kind: kind, waker: cx.waker(), id: self.id })
             reactor_signal(r)
         }
         sys.lock_release((*r).lock)
@@ -727,6 +849,8 @@ impl Registration {
         unsafe {
             let r = reactor()
             sys.lock_acquire((*r).lock)
+            // a woken accept that is done or dropped passes the listener on
+            accept_done(r, self.id)
             let mut i: usize = 0
             while i < (*r).entries.len() {
                 if (*r).entries[i].id == self.id {
@@ -804,8 +928,8 @@ impl AsyncTcpListener {
 
 /// The future `AsyncTcpListener.accept` returns.
 pub struct Accept {
-    listener: &AsyncTcpListener
     reg: Registration
+    listener: &AsyncTcpListener
 }
 
 impl Future for Accept {
@@ -814,7 +938,7 @@ impl Future for Accept {
         let mut out = [0u32; 2]
         let h = sys.sock_accept_nonblocking(self.listener.sock.h, &mut out as *u32)
         if would_block(h) {
-            let e = self.reg.wait(self.listener.sock.h, READABLE, cx)
+            let e = self.reg.wait(self.listener.sock.h, READABLE, ACCEPT, cx)
             if e == 0 {
                 return Poll.Pending
             }
@@ -854,12 +978,17 @@ impl AsyncTcpStream {
     /// A future that sends some of `bytes`, waiting until it can send at
     /// least one: how many were sent.
     pub fn write(&mut self, bytes: &[u8]) -> Write {
-        Write { stream: self, bytes: bytes, done: 0, all: false, reg: Registration.new() }
+        Write { reg: Registration.new(), stream: self, bytes: bytes, done: 0, all: false }
     }
 
     /// A future that sends all of `bytes`.
-    pub fn write_all(&mut self, bytes: &[u8]) -> Write {
-        Write { stream: self, bytes: bytes, done: 0, all: true, reg: Registration.new() }
+    pub fn write_all(&mut self, bytes: &[u8]) -> WriteAll {
+        WriteAll { w: Write { reg: Registration.new(), stream: self, bytes: bytes, done: 0, all: true } }
+    }
+
+    /// A future that sends all of `text`.
+    pub fn write_str(&mut self, text: &str) -> WriteAll {
+        self.write_all(text.as_bytes())
     }
 
     /// Read until the peer closes its side; returns everything read.
@@ -912,10 +1041,12 @@ impl AsyncTcpStream {
 
 /// The future `AsyncTcpStream.connect` returns.
 pub struct Connect {
+    // `reg` first: fields are dropped in order, and the registration must be
+    // gone before the socket closes
+    reg: Registration
     addr: Result<SocketAddr, Error>
     /// The socket, once connecting has started.
     sock: Option<Socket>
-    reg: Registration
 }
 
 impl Future for Connect {
@@ -945,17 +1076,20 @@ impl Future for Connect {
             // done once the socket is writable (or has failed): ask without waiting
             let mut item = [h, WRITABLE]
             sys.sock_poll(&mut item as *isize, 1, 0)
-            if item[1] != 0 {
+            // (WSAPoll before Windows 10 2004 never reports a failed connect,
+            // so the reactor wakes a pending connect now and then to look
+            // at SO_ERROR too)
+            let r = if item[1] != 0 { sys.sock_error(h) } else { if sys.POLL_REPORTS_CONNECT_FAILURE { 0 } else { sys.sock_error(h) } }
+            if item[1] != 0 || r != 0 {
                 self.reg.cancel()
                 let s = mem.replace(&mut self.sock, None).unwrap()
-                let r = sys.sock_error(h)
                 if r != 0 {
                     return Poll.Ready(Err(os_error(r as isize)))
                 }
                 return Poll.Ready(Ok(AsyncTcpStream { sock: s }))
             }
         }
-        let e = self.reg.wait(h, WRITABLE, cx)
+        let e = self.reg.wait(h, WRITABLE, CONNECT, cx)
         if e == 0 {
             return Poll.Pending
         }
@@ -965,9 +1099,9 @@ impl Future for Connect {
 
 /// The future `AsyncTcpStream.read` returns.
 pub struct Read {
+    reg: Registration
     stream: &mut AsyncTcpStream
     buf: &mut [u8]
-    reg: Registration
 }
 
 impl Future for Read {
@@ -977,7 +1111,7 @@ impl Future for Read {
         let len = self.buf.len()
         let n = sys.sock_recv(h, &mut *self.buf as *u8, len)
         if would_block(n) {
-            let e = self.reg.wait(h, READABLE, cx)
+            let e = self.reg.wait(h, READABLE, IO, cx)
             if e == 0 {
                 return Poll.Pending
             }
@@ -991,15 +1125,30 @@ impl Future for Read {
     }
 }
 
-/// The future `AsyncTcpStream.write` and `write_all` return: how many
-/// bytes were sent.
+/// The future `AsyncTcpStream.write` returns: how many bytes were sent.
 pub struct Write {
+    reg: Registration
     stream: &mut AsyncTcpStream
     bytes: &[u8]
     done: usize
     /// Whether to send all of `bytes` (`write_all`), or some (`write`).
     all: bool
-    reg: Registration
+}
+
+/// The future `AsyncTcpStream.write_all` and `write_str` return.
+pub struct WriteAll {
+    w: Write
+}
+
+impl Future for WriteAll {
+    type Output = Result<(), Error>
+    unsafe fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+        match self.w.poll(cx) {
+            Poll.Ready(Ok(_)) => Poll.Ready(Ok(()))
+            Poll.Ready(Err(e)) => Poll.Ready(Err(e))
+            Poll.Pending => Poll.Pending
+        }
+    }
 }
 
 impl Future for Write {
@@ -1013,7 +1162,7 @@ impl Future for Write {
             }
             let n = sys.sock_send(h, (self.bytes as *u8) + self.done, self.bytes.len() - self.done)
             if would_block(n) {
-                let e = self.reg.wait(h, WRITABLE, cx)
+                let e = self.reg.wait(h, WRITABLE, IO, cx)
                 if e == 0 {
                     return Poll.Pending
                 }
@@ -1069,10 +1218,10 @@ impl AsyncUdpSocket {
 
 /// The future `AsyncUdpSocket.send_to` returns.
 pub struct SendTo {
+    reg: Registration
     sock: &AsyncUdpSocket
     bytes: &[u8]
     addr: Result<SocketAddr, Error>
-    reg: Registration
 }
 
 impl Future for SendTo {
@@ -1085,7 +1234,7 @@ impl Future for SendTo {
         let h = self.sock.sock.h
         let n = sys.sock_send_to(h, self.bytes as *u8, self.bytes.len(), a.ip.bits, a.port)
         if would_block(n) {
-            let e = self.reg.wait(h, WRITABLE, cx)
+            let e = self.reg.wait(h, WRITABLE, IO, cx)
             if e == 0 {
                 return Poll.Pending
             }
@@ -1101,9 +1250,9 @@ impl Future for SendTo {
 
 /// The future `AsyncUdpSocket.recv_from` returns.
 pub struct RecvFrom {
+    reg: Registration
     sock: &AsyncUdpSocket
     buf: &mut [u8]
-    reg: Registration
 }
 
 impl Future for RecvFrom {
@@ -1114,7 +1263,7 @@ impl Future for RecvFrom {
         let len = self.buf.len()
         let n = sys.sock_recv_from(h, &mut *self.buf as *u8, len, &mut out as *u32)
         if would_block(n) {
-            let e = self.reg.wait(h, READABLE, cx)
+            let e = self.reg.wait(h, READABLE, IO, cx)
             if e == 0 {
                 return Poll.Pending
             }

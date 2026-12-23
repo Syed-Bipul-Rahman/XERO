@@ -26,9 +26,9 @@ impl<F: Future> Future for Watched<F> {
 }
 
 async fn send_all(s: &mut AsyncTcpStream, data: &[u8], waited: &AtomicBool) -> usize {
-    let n = Watched { f: s.write_all(data), waited: waited }.await.unwrap()
+    Watched { f: s.write_all(data), waited: waited }.await.unwrap()
     s.shutdown_write().unwrap()
-    n
+    data.len()
 }
 
 async fn receive_all(s: &mut AsyncTcpStream, waited: &AtomicBool) -> Vec<u8> {
