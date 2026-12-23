@@ -15,6 +15,15 @@ use crate::lexer::{self, punct_str, Kw, Tok, Token};
 /// Format `src`; `Err` if it does not lex, or (never expected) if the
 /// result would not mean the same.
 pub fn format_source(src: &str) -> Result<String, String> {
+    // a formatted file ends with a line break; adding it first means the
+    // token check below compares like with like
+    let owned;
+    let src = if src.is_empty() || src.ends_with('\n') {
+        src
+    } else {
+        owned = format!("{src}\n");
+        &owned
+    };
     let toks = lexer::lex(0, src).map_err(|d| d.message)?;
     let mut out = layout(src, &toks);
     // a file with Windows line endings keeps them
@@ -417,4 +426,14 @@ impl Item<'_> {
 #[allow(dead_code)]
 fn tok_text(t: &Tok) -> &'static str {
     punct_str(t)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_file_without_a_final_newline_gets_one() {
+        let out = super::format_source("fn main() {\n    println(\"hi\")\n}").unwrap();
+        assert_eq!(out, "fn main() {\n    println(\"hi\")\n}\n");
+        assert_eq!(super::format_source("").unwrap(), "\n");
+    }
 }
