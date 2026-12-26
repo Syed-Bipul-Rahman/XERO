@@ -1,5 +1,8 @@
 ## Unreleased
 
+* Changes error messages: they point at the right place, add notes (where a value was moved or borrowed, the declared return type) and `help:` lines with the fix (`let mut x`, `&v`, `.clone()`, `Some(x)`, the missing match arms, the import to add), suggest similar names, and no longer show internal names. The language server shows the help too.
+* Adds lexical scopes to debug information (shadowed variables are told apart) and shows enums with their variant and fields in the debugger.
+
 * Fixes leaks when `try`, `return`, `throw`, `break` or `continue` leaves in the middle of a struct, array or tuple literal or a call's arguments: the values already built are dropped.
 * Fixes the compiler hanging on polymorphically recursive types (`struct L<T> { next: Option<Box<L<(T, T)>>> }`); they are now an error.
 * Adds assigning a struct field again after moving it out (`d.s = f(d.s)`), and moving a closure's captures out one at a time.
