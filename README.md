@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="docs/guide/README.md">Learn Xero</a> ·
   <a href="docs/LANGUAGE.md">Language reference</a> ·
   <a href="#examples">Examples</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
@@ -315,6 +316,7 @@ matches and more.
 
 ## Documentation
 
+- [Learn Xero](docs/guide/README.md): a tutorial, for programmers new to Xero
 - [Language reference](docs/LANGUAGE.md): the complete language and standard library
 - [Compiler architecture](docs/COMPILER.md): how `xeroc` works
 - [Roadmap](docs/ROADMAP.md) and [plan to 1.0](docs/V1_PLAN.md)

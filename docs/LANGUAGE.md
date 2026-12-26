@@ -3,7 +3,9 @@
 # The Xero Language Reference (v0.8)
 
 This document describes the language as implemented by `xeroc` 0.8. Features
-that are reserved but not implemented yet are marked **(reserved)**.
+that are reserved but not implemented yet are marked **(reserved)**. It is a
+reference, written to be complete rather than to be read in order; to learn
+the language step by step, start with the guide, [Learn Xero](guide/README.md).
 
 ## 1. Lexical structure
 
