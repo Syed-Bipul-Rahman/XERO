@@ -1637,7 +1637,30 @@ impl<'a> FnCx<'a> {
                 if rt == super::closure::UNKNOWN_RET {
                     return self.no_declared_ret("return", "i32", span);
                 }
+                // `return 5` in a function without a return type: an error,
+                // not a value discarded like a statement's
+                let unit_val = match v {
+                    Some(v) if rt.is_unit() => {
+                        let r = self.expr(v, Some(&rt))?;
+                        if !r.ty.is_unit() && !r.ty.is_never() {
+                            return self.err(
+                                v.span,
+                                format!(
+                                    "mismatched types: expected `()`, found `{}`",
+                                    self.ts(&r.ty)
+                                ),
+                            );
+                        }
+                        Some(self.coerce(r, &rt, v.span)?)
+                    }
+                    _ => None,
+                };
                 let val = match v {
+                    Some(_) if unit_val.is_some() && self.async_cx.is_some() => {
+                        let r = unit_val.unwrap();
+                        Some(Box::new(self.ready(r, span)))
+                    }
+                    Some(_) if unit_val.is_some() => Some(Box::new(unit_val.unwrap())),
                     Some(v) if self.async_cx.is_some() => {
                         let r = self.expr_as(v, &rt)?;
                         Some(Box::new(self.ready(r, span)))
