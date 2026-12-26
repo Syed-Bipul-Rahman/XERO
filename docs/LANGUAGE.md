@@ -1217,7 +1217,7 @@ dependencies of dependencies are included.
 functions in a separate process, with overflow checks on. A test passes when it
 returns, and fails when it panics, which `assert`, `assert_eq` and `assert_ne`
 do with a message showing the values. `xeroc test name` runs only the tests
-whose name, or file name, contains `name`.
+whose full name (`file.test_name`, as the report prints it) contains `name`.
 
 ```xero
 import greeting
@@ -1229,7 +1229,7 @@ fn test_hello() {
 
 ```console
 $ xeroc test
-test greeting::test_hello ... ok
+test greeting.test_hello ... ok
 
 1 passed, 0 failed
 ```
