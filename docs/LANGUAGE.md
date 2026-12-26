@@ -196,7 +196,9 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
 6. **Fields move one at a time.** Moving a field out of a local struct or tuple
    (`take(out.stdout)`) leaves its other fields usable; they are destroyed with
    it at the end of its scope. The moved field, and the value as a whole, can't
-   be used again (a struct with a `drop` block can't have fields moved out).
+   be used again until the field is assigned a new value
+   (`out.stdout = String.new()`); a struct with a `drop` block can't have
+   fields moved out.
 
 ```xero
 struct Resource { id: i32 }

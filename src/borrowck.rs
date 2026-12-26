@@ -393,6 +393,8 @@ impl<'a> Ck<'a> {
             // a field moved out: that field, or the whole value, is gone
             if let Some(fs) = self.st.moved_fields.get(&l) {
                 let hit = match path.first() {
+                    // assigning a whole field that was moved out puts it back
+                    Some(Proj::Field(_)) if kind == Access::Write && path.len() == 1 => None,
                     Some(Proj::Field(i)) => fs.iter().find(|(j, _)| j == i),
                     _ if kind == Access::Write && path.is_empty() => None,
                     _ => fs.first(),
@@ -787,6 +789,16 @@ impl<'a> Ck<'a> {
                             // memory behind a reference may outlive this function's locals
                             self.check_store_behind_ref(&lv, e.span);
                         } else if let Some(l) = Self::root_local(p) {
+                            if let Some((_, path)) = Self::place_path(p) {
+                                if let [Proj::Field(i)] = path[..] {
+                                    if let Some(fs) = self.st.moved_fields.get_mut(&l) {
+                                        fs.retain(|(j, _)| *j != i);
+                                        if fs.is_empty() {
+                                            self.st.moved_fields.remove(&l);
+                                        }
+                                    }
+                                }
+                            }
                             self.st.holders.entry(l).or_default().extend(lv);
                         }
                     }

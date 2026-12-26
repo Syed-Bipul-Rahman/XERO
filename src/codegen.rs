@@ -2215,6 +2215,26 @@ impl<'a> Codegen<'a> {
                         self.drop_local(*l);
                     }
                     self.local_ptr(*l)
+                } else if let Some((l, i)) = match p {
+                    Place::Field(b, i) => self.partial_local(b).map(|l| (l, *i)),
+                    _ => None,
+                } {
+                    // the field may have been moved out: drop the old value
+                    // only if it is still there, and mark it there again
+                    let ptr = self.thin(p);
+                    if self.needs_drop(&ty) {
+                        let flag = self.field_flag(l, i);
+                        let m = self.fresh();
+                        self.ins(&format!("{m} = load i1, ptr {flag}"));
+                        let dropf = self.new_label("dropold");
+                        let skip = self.new_label("reinit");
+                        self.term(&format!("br i1 {m}, label %{skip}, label %{dropf}"));
+                        self.start(&dropf);
+                        self.drop_at(&ptr, &ty);
+                        self.start(&skip);
+                        self.ins(&format!("store i1 false, ptr {flag}"));
+                    }
+                    ptr
                 } else {
                     let ptr = self.thin(p);
                     if self.needs_drop(&ty) {
