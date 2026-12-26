@@ -1,0 +1,8 @@
+fn pick<T, U>(x: T, u: U) -> T {
+    x
+}
+
+fn main() {
+    let f = pick
+}
+// error: `pick` is generic; to use it as a value, give its type arguments (`pick<i32, i32>`) or the function type it should have (`let f: fn(i32, i32) -> i32 = pick`)

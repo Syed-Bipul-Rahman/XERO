@@ -17,7 +17,7 @@ use super::expr::{x, FnCx, Scope, X};
 use super::{ClosureDef, FnId, FnKey, FnOwner};
 use crate::ast::{self, ExprKind as E, PatKind};
 use crate::diag::{Diagnostic, Result, Span};
-use crate::types::Ty;
+use crate::types::{match_template, Ty};
 use crate::xir::{self, ExprKind as K, LocalId, Place, UseKind};
 
 /// A captured variable, as seen from inside the closure body.
@@ -637,7 +637,13 @@ impl FnCx<'_> {
     }
 
     /// A named function used as a value: `apply(double, 3)`.
-    pub fn fn_value(&mut self, fid: FnId, targs: Vec<Ty>, span: Span) -> Result<X> {
+    pub fn fn_value(
+        &mut self,
+        fid: FnId,
+        mut targs: Vec<Ty>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Result<X> {
         let f = &self.ck.fns[fid as usize];
         let fname = f.decl.name.name.clone();
         if f.decl.is_unsafe || f.decl.body.is_none() {
@@ -653,12 +659,43 @@ impl FnCx<'_> {
             );
         }
         let n = f.decl.generics.params.len();
-        if n != targs.len() {
-            return self.err(span, format!("`{fname}` is generic; give its type arguments to use it as a value, e.g. `{fname}<i32>`"));
-        }
         let generics = f.decl.generics.params.clone();
         let module = f.module;
         let (params, ret, _, _) = self.signature(fid, None)?;
+        // `let f: fn(i64) -> i64 = double`: the type arguments come from the
+        // expected function type
+        if targs.is_empty() && n > 0 {
+            if let Some(Ty::FnPtr(eps, er)) = expected {
+                let mut slots = Vec::new();
+                if eps.len() == params.len()
+                    && params
+                        .iter()
+                        .zip(eps)
+                        .all(|(p, e)| match_template(p, e, &mut slots))
+                    && match_template(&ret, er, &mut slots)
+                    && slots.len() == n
+                    && slots.iter().all(Option::is_some)
+                {
+                    targs = slots.into_iter().flatten().collect();
+                }
+            }
+        }
+        if n != targs.len() {
+            // an example with `i32` for every type parameter
+            let ex = vec![Ty::Int(crate::types::IntTy::I32); n];
+            let ex_args = vec!["i32"; n].join(", ");
+            let ex_ty = Ty::FnPtr(
+                params.iter().map(|t| t.subst(&ex)).collect(),
+                Box::new(ret.subst(&ex)),
+            );
+            return self.err(
+                span,
+                format!(
+                    "`{fname}` is generic; to use it as a value, give its type arguments (`{fname}<{ex_args}>`) or the function type it should have (`let f: {} = {fname}`)",
+                    self.ts(&ex_ty)
+                ),
+            );
+        }
         self.ck.check_bounds(&generics, &targs, module, span)?;
         let ps: Vec<Ty> = params.iter().map(|t| t.subst(&targs)).collect();
         let r = ret.subst(&targs);

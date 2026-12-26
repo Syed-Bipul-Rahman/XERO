@@ -2481,7 +2481,15 @@ impl<'a> FnCx<'a> {
     fn path_value(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> Result<X> {
         let span = e.span;
         let Some(res) = self.path(e)? else {
-            if let E::Name(id, _) = &e.kind {
+            if let E::Name(id, targs) = &e.kind {
+                if !targs.is_empty() && self.lookup_local(&id.name).is_some() {
+                    // `a < b >` read as `a<b>` (only functions and types take
+                    // type arguments)
+                    return self.err(
+                        span,
+                        format!("`{}` is a variable, so it takes no type arguments (comparison operators cannot be chained; use `&&`)", id.name),
+                    );
+                }
                 return self.err(
                     span,
                     format!("cannot find value `{}` in this scope", id.name),
@@ -2530,7 +2538,7 @@ impl<'a> FnCx<'a> {
             {
                 Ok(x(K::Struct(Vec::new()), Ty::Adt(aid, args), span))
             }
-            PathRes::Def(Def::Fn(fid), targs, _) => self.fn_value(fid, targs, span),
+            PathRes::Def(Def::Fn(fid), targs, _) => self.fn_value(fid, targs, expected, span),
             PathRes::Module(_) => self.err(span, "a module is not a value"),
             _ => self.err(span, "expected a value, found a type"),
         }

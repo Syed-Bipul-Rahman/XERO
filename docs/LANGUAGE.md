@@ -350,6 +350,9 @@ twice(|x| x - 1, 3)                     // so are closures without captures
   `return` needs a return type: `|x: i32| -> i32 { ... }`.
 * `fn(A) -> R` values are plain function pointers, compatible with C callbacks.
   Only closures without captures convert to them.
+* A generic function used as a value takes its type arguments explicitly
+  (`let f = max<i64>`) or from the function type expected there
+  (`let f: fn(i64, i64) -> i64 = max`, or a `fn(...)` parameter).
 * A field holding a closure is called like a method: `self.on_click(x)`.
 
 ## 6. Traits and generics
