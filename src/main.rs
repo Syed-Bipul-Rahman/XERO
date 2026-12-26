@@ -11,6 +11,7 @@ USAGE:
     xeroc run <file.xr> [-- args...]    compile and run
     xeroc check <file.xr>               type- and borrow-check only
     xeroc targets                       list supported targets
+    xeroc lsp                           language server for editors (stdin/stdout)
 
 PROJECTS (a directory with a xero.toml):
     xeroc new <name> [--lib]            create a project
@@ -67,6 +68,9 @@ fn main() {
     }
     if cmd == "fmt" {
         exit(run_fmt(&args[1..]));
+    }
+    if cmd == "lsp" {
+        exit(xeroc::lsp::run());
     }
     if cmd == "new" {
         let lib = args.iter().any(|a| a == "--lib");
