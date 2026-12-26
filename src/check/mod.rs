@@ -12,6 +12,7 @@ mod expr;
 mod format;
 mod pat;
 pub mod record;
+mod suggest;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -1121,10 +1122,19 @@ impl Checker {
     fn resolve_path_def(&self, path: &[Ident], module: ModId) -> Result<Def> {
         let first = &path[0];
         let mut def = self.lookup(module, &first.name).ok_or_else(|| {
-            Diagnostic::new(
+            let d = Diagnostic::new(
                 first.span,
                 format!("cannot find `{}` in this scope", first.name),
-            )
+            );
+            let kind = if path.len() > 1 {
+                suggest::StdKind::Value
+            } else {
+                suggest::StdKind::Type
+            };
+            match self.unknown_name_help(&first.name, kind, &[], module) {
+                Some(h) => d.help(h),
+                None => d,
+            }
         })?;
         self.record_def(first.span, def);
         for seg in &path[1..] {

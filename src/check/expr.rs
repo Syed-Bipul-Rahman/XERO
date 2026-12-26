@@ -695,6 +695,87 @@ impl<'a> FnCx<'a> {
 
     // ------------------------------------------------------------- helpers
 
+    /// Struct `aid` has no field `name`: suggest a similar one, or list them.
+    pub fn no_field(&self, span: Span, aid: super::AdtId, name: &str) -> Diagnostic {
+        let a = &self.ck.adts[aid as usize];
+        let d = Diagnostic::new(span, format!("struct `{}` has no field `{name}`", a.name));
+        let fields = a.field_names();
+        if let Some(f) = super::suggest::similar(name, fields.iter().map(|f| f.as_str())) {
+            return d.help(format!("a field with a similar name exists: `{f}`"));
+        }
+        match fields.len() {
+            0 => d.help(format!("`{}` has no fields", a.name)),
+            1..=8 => d.help(format!(
+                "the fields of `{}` are {}",
+                a.name,
+                fields
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            _ => d,
+        }
+    }
+
+    /// No method `name` on `ty` (or on what it dereferences to, `tried`):
+    /// suggest a similar method or field.
+    fn no_method(&self, span: Span, ty: &Ty, tried: &[Ty], name: &str) -> Diagnostic {
+        let d = Diagnostic::new(
+            span,
+            format!("no method named `{name}` found for type `{}`", self.ts(ty)),
+        );
+        let mut names: Vec<String> = Vec::new();
+        for t in std::iter::once(ty.deref_all()).chain(tried.iter().map(|t| t.deref_all())) {
+            for m in self.ck.members_of(t) {
+                if m.on_value && (m.public || self.ck.modules[self.module as usize].is_std) {
+                    names.push(m.name);
+                }
+            }
+        }
+        // names other languages use
+        const ALIASES: &[(&str, &str)] = &[
+            ("length", "len"),
+            ("lenght", "len"),
+            ("size", "len"),
+            ("count", "len"),
+            ("append", "push"),
+            ("add", "push"),
+            ("push_back", "push"),
+            ("pop_back", "pop"),
+            ("toString", "to_string"),
+            ("substr", "slice"),
+            ("isEmpty", "is_empty"),
+            ("empty", "is_empty"),
+        ];
+        let has = |n: &str| names.iter().any(|m| m == n);
+        let alias = ALIASES
+            .iter()
+            .find(|(from, to)| *from == name && has(to))
+            .map(|(_, to)| *to);
+        match alias.or_else(|| super::suggest::similar(name, names.iter().map(|n| n.as_str()))) {
+            Some(m) => d.help(format!("a method with a similar name exists: `{m}`")),
+            None => d,
+        }
+    }
+
+    /// `name` is not in scope: suggest a similar local or item, or an import.
+    pub fn unknown_name(&self, span: Span, msg: String, name: &str) -> Diagnostic {
+        let locals: Vec<&str> = self
+            .scopes
+            .iter()
+            .flat_map(|s| s.names.iter().map(|(n, _)| n.as_str()))
+            .collect();
+        let d = Diagnostic::new(span, msg);
+        match self
+            .ck
+            .unknown_name_help(name, super::suggest::StdKind::Value, &locals, self.module)
+        {
+            Some(h) => d.help(h),
+            None => d,
+        }
+    }
+
     pub fn err<T>(&self, span: Span, msg: impl Into<String>) -> Result<T> {
         Err(Diagnostic::new(span, msg))
     }
@@ -2038,11 +2119,7 @@ impl<'a> FnCx<'a> {
                                     ),
                                 );
                             }
-                            let an = self.ck.adts[*aid as usize].name.clone();
-                            return self.err(
-                                name.span,
-                                format!("struct `{an}` has no field `{}`", name.name),
-                            );
+                            return Err(self.no_field(name.span, *aid, &name.name));
                         };
                         let a = &self.ck.adts[*aid as usize];
                         if let super::AdtKind::Struct(fs) = &a.kind {
@@ -2557,10 +2634,11 @@ impl<'a> FnCx<'a> {
         let span = e.span;
         let Some(res) = self.path(e)? else {
             if let E::Name(id, _) = &e.kind {
-                return self.err(
+                return Err(self.unknown_name(
                     span,
                     format!("cannot find value `{}` in this scope", id.name),
-                );
+                    &id.name,
+                ));
             }
             return self.err(span, "expected a value");
         };
@@ -2783,10 +2861,7 @@ impl<'a> FnCx<'a> {
         let mut ordered: Vec<Option<&ast::Expr>> = vec![None; decls.len()];
         for (name, v) in fields {
             let Some(i) = decls.iter().position(|d| d.name.name == name.name) else {
-                return self.err(
-                    name.span,
-                    format!("struct `{}` has no field `{}`", a.name, name.name),
-                );
+                return Err(self.no_field(name.span, aid, &name.name));
             };
             self.ck.record_ref(name.span, decls[i].name.span);
             if ordered[i].is_some() {
@@ -2971,10 +3046,11 @@ impl<'a> FnCx<'a> {
                 if self.lookup_local(&id.name).is_some() || self.is_capture(&id.name) {
                     return self.call_value(callee, args, span);
                 }
-                return self.err(
+                return Err(self.unknown_name(
                     callee.span,
                     format!("cannot find function `{}` in this scope", id.name),
-                );
+                    &id.name,
+                ));
             }
             return self.call_value(callee, args, span);
         };
@@ -3770,6 +3846,7 @@ impl<'a> FnCx<'a> {
                 return self.dyn_call(r, tid, name, args, span);
             }
         }
+        let orig_recv_ty = recv_ty.clone();
         // methods of a `Deref` target: `string.trim()` (str), `boxed.area()`
         for _ in 0..8 {
             if self.method_on_refs(&recv_ty, &name.name) {
@@ -3874,14 +3951,18 @@ impl<'a> FnCx<'a> {
             if let Some(d) = self.ck.unmet_method_bound(&bare, &name.name, name.span) {
                 return Err(d);
             }
-            return self.err(
-                name.span,
-                format!(
-                    "no method named `{}` found for type `{}`",
-                    name.name,
-                    self.ts(&recv_ty)
-                ),
-            );
+            let mut chain = Vec::new();
+            let mut t = orig_recv_ty.deref_all().clone();
+            while chain.len() < 8 {
+                match self.deref_target(&t, span) {
+                    Some(n) => {
+                        t = n.deref_all().clone();
+                        chain.push(n);
+                    }
+                    None => break,
+                }
+            }
+            return Err(self.no_method(name.span, orig_recv_ty.deref_all(), &chain, &name.name));
         };
         let decl = &self.ck.fns[fid as usize].decl;
         let Some((kind, _, _)) = decl.self_param else {

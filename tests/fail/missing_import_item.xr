@@ -1,0 +1,5 @@
+fn main() {
+    let m: Mutex<i32> = Mutex.new(1)
+}
+// error: cannot find `Mutex` in this scope
+// help: `Mutex` is in `std.sync`: add `import std.sync.{Mutex}`

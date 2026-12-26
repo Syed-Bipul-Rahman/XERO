@@ -213,7 +213,7 @@ impl Checker {
     }
 
     /// Fields, methods and variants of `t` (no references).
-    fn members_of(&self, t: &Ty) -> Vec<Member> {
+    pub(crate) fn members_of(&self, t: &Ty) -> Vec<Member> {
         let mut out: Vec<Member> = Vec::new();
         if let Ty::Adt(id, args) = t {
             let a = &self.adts[*id as usize];
