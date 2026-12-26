@@ -1,7 +1,8 @@
 //! Runs every program in `tests/run` and compares stdout (and the exit
 //! code) against the `// output:` block at the end of the file, and checks
 //! that every program in `tests/fail` is rejected with the diagnostics listed
-//! in its `// error:` lines.
+//! in its `// error:` lines (and the notes and help in its `// note:` and
+//! `// help:` lines).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -193,6 +194,18 @@ fn rejected_programs() {
             "{} has no `// error:` lines",
             f.display()
         );
+        // `// note:` and `// help:` lines must match the start of a rendered
+        // `note:` / `help:` line
+        let extra: Vec<String> = src
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                ["// note:", "// help:"].iter().find_map(|p| {
+                    l.strip_prefix(p)
+                        .map(|rest| format!("{}: {}", &p[3..p.len() - 1], rest.trim()))
+                })
+            })
+            .collect();
         let out = Command::new(xeroc()).arg("check").arg(&f).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
@@ -206,6 +219,14 @@ fn rejected_programs() {
             if !stderr.contains(w) {
                 failures.push(format!(
                     "{}: expected error containing `{w}`, got:\n{stderr}",
+                    f.display()
+                ));
+            }
+        }
+        for w in &extra {
+            if !stderr.lines().any(|l| l.starts_with(w.as_str())) {
+                failures.push(format!(
+                    "{}: expected a line starting with `{w}`, got:\n{stderr}",
                     f.display()
                 ));
             }
