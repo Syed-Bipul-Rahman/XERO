@@ -481,11 +481,22 @@ pub fn load(
     root: &Path,
     opts: &Options,
 ) -> Result<(Vec<ParsedModule>, usize, bool), FrontendError> {
+    load_with(fe, root, opts, &|p: &Path| std::fs::read_to_string(p))
+}
+
+/// `load`, reading source files with `read` (the language server reads
+/// the unsaved text of files open in the editor).
+pub fn load_with(
+    fe: &mut Frontend,
+    root: &Path,
+    opts: &Options,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<(Vec<ParsedModule>, usize, bool), FrontendError> {
     let target = &opts.target;
     // std.sys depends on whether libc is used, which depends on the
     // program's own C declarations: load it after everything else.
     let libc_choice: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
-    let mut text = std::fs::read_to_string(root)
+    let mut text = read(root)
         .map_err(|e| FrontendError::Io(format!("cannot read `{}`: {e}", root.display())))?;
     if let Some(extra) = &opts.root_suffix {
         text.push('\n');
@@ -540,7 +551,7 @@ pub fn load(
             ));
         } else {
             let p = find_module(name, &root_dir, opts);
-            let text = std::fs::read_to_string(&p).map_err(|_| {
+            let text = read(&p).map_err(|_| {
                 Diagnostic::new(
                     span,
                     format!("module `{name}` not found (looked for `{}`)", p.display()),

@@ -11,6 +11,7 @@ mod exhaust;
 mod expr;
 mod format;
 mod pat;
+pub mod record;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -354,6 +355,8 @@ pub struct Checker {
     pub summaries: HashMap<String, BTreeSet<(usize, bool)>>,
     /// Functions that write through raw pointers (see `borrowck::storing_fns`).
     pub storing: HashSet<String>,
+    /// Names, types and members for editors (`xeroc lsp`); `None` normally.
+    pub recorder: Option<std::rc::Rc<std::cell::RefCell<record::Recorder>>>,
 }
 
 /// One closure expression, after checking.
@@ -420,6 +423,7 @@ impl Checker {
             closure_ids: HashMap::new(),
             summaries: HashMap::new(),
             storing: HashSet::new(),
+            recorder: None,
         }
     }
 
@@ -462,6 +466,7 @@ impl Checker {
             self.collect_impl(mid, decl);
         }
         self.validate_impls();
+        self.record_scopes();
         if !self.diags.is_empty() {
             return Err(self.diags);
         }
@@ -766,6 +771,9 @@ impl Checker {
             self.error(Diagnostic::new(span, format!("module `{full}` not found")));
             return;
         };
+        if let Some(last) = imp.path.last() {
+            self.record_def(last.span, Def::Module(target));
+        }
         match &imp.names {
             None => {
                 let bind = imp
@@ -799,6 +807,7 @@ impl Checker {
                         ));
                         continue;
                     };
+                    self.record_def(n.span, b.def);
                     if b.vis != Vis::Pub || b.imported {
                         self.error(Diagnostic::new(
                             n.span,
@@ -1113,9 +1122,13 @@ impl Checker {
                 format!("cannot find `{}` in this scope", first.name),
             )
         })?;
+        self.record_def(first.span, def);
         for seg in &path[1..] {
             match def {
-                Def::Module(m) => def = self.lookup_in(module, m, &seg.name, seg.span)?,
+                Def::Module(m) => {
+                    def = self.lookup_in(module, m, &seg.name, seg.span)?;
+                    self.record_def(seg.span, def);
+                }
                 _ => {
                     return Err(Diagnostic::new(
                         seg.span,

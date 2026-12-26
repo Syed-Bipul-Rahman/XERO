@@ -690,6 +690,9 @@ impl<'a> FnCx<'a> {
         span: Span,
         synthetic: bool,
     ) -> LocalId {
+        if !synthetic {
+            self.ck.record_local(name, span, &ty);
+        }
         self.locals.push(xir::Local {
             name: name.to_string(),
             ty,
@@ -1055,6 +1058,7 @@ impl<'a> FnCx<'a> {
             );
         };
         let (mt, m) = methods[slot].clone();
+        self.ck.record_ref(name.span, m.name.span);
         let want_mut = m.self_param.map(|s| s.0) == Some(SelfKind::RefMut);
         let Ty::Ref(_, is_mut) = recv.ty.clone() else {
             unreachable!()
@@ -1327,6 +1331,14 @@ impl<'a> FnCx<'a> {
     // --------------------------------------------------------- expressions
 
     pub fn expr(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> Result<X> {
+        let r = self.expr_inner(e, expected);
+        if let (true, Ok(v)) = (self.ck.recording(), &r) {
+            self.ck.record_type(e.span, &v.ty);
+        }
+        r
+    }
+
+    fn expr_inner(&mut self, e: &ast::Expr, expected: Option<&Ty>) -> Result<X> {
         let span = e.span;
         match &e.kind {
             E::Int(v, suffix) => self.int_lit(*v as i128, suffix.as_deref(), expected, span),
@@ -1872,10 +1884,21 @@ impl<'a> FnCx<'a> {
 
     /// Lower `e` as a place expression, if it is one.
     pub fn place(&mut self, e: &ast::Expr) -> Result<Option<(Place, Ty)>> {
+        let r = self.place_inner(e);
+        if let (true, Ok(Some((_, t)))) = (self.ck.recording(), &r) {
+            self.ck.record_type(e.span, t);
+        }
+        r
+    }
+
+    fn place_inner(&mut self, e: &ast::Expr) -> Result<Option<(Place, Ty)>> {
         let span = e.span;
         match &e.kind {
             E::Name(id, args) if args.is_empty() => {
                 if let Some(l) = self.lookup_local(&id.name) {
+                    if !id.name.contains('#') {
+                        self.ck.record_ref(id.span, self.locals[l as usize].span);
+                    }
                     return Ok(Some((Place::Local(l), self.locals[l as usize].ty.clone())));
                 }
                 if let Some(c) = self.capture_place(&id.name, span) {
@@ -1887,7 +1910,10 @@ impl<'a> FnCx<'a> {
                 Ok(None)
             }
             E::SelfValue => match self.lookup_local("self") {
-                Some(l) => Ok(Some((Place::Local(l), self.locals[l as usize].ty.clone()))),
+                Some(l) => {
+                    self.ck.record_ref(span, self.locals[l as usize].span);
+                    Ok(Some((Place::Local(l), self.locals[l as usize].ty.clone())))
+                }
                 None => match self.capture_place("self", span) {
                     Some(c) => Ok(Some(c)),
                     None => self.err(span, "`self` is only available in methods"),
@@ -1931,6 +1957,7 @@ impl<'a> FnCx<'a> {
                         };
                         let a = &self.ck.adts[*aid as usize];
                         if let super::AdtKind::Struct(fs) = &a.kind {
+                            self.ck.record_ref(name.span, fs[idx].name.span);
                             if fs[idx].vis != Vis::Pub && a.module != self.module {
                                 return self.err(
                                     name.span,
@@ -2401,6 +2428,7 @@ impl<'a> FnCx<'a> {
     }
 
     fn def_to_path(&mut self, def: Def, targs: &[ast::TypeExpr], span: Span) -> Result<PathRes> {
+        self.ck.record_def(span, def);
         let targs: Vec<Ty> = targs
             .iter()
             .map(|t| self.ck.resolve_type(t, self.module, &self.env))
@@ -2537,6 +2565,7 @@ impl<'a> FnCx<'a> {
             _ => return None,
         };
         let idx = self.ck.adts[aid as usize].variant_index(&name.name)?;
+        self.ck.record_def(name.span, Def::Variant(aid, idx));
         Some((aid, idx, args))
     }
 
@@ -2670,6 +2699,7 @@ impl<'a> FnCx<'a> {
                     format!("struct `{}` has no field `{}`", a.name, name.name),
                 );
             };
+            self.ck.record_ref(name.span, decls[i].name.span);
             if ordered[i].is_some() {
                 return self.err(
                     name.span,
@@ -3064,6 +3094,12 @@ impl<'a> FnCx<'a> {
         span: Span,
         name_span: Span,
     ) -> Result<X> {
+        // (calls the compiler makes up, e.g. `v.iter()` for `for x in v`,
+        // have no name of their own: `name_span` is the whole span)
+        if name_span != span {
+            self.ck
+                .record_ref(name_span, self.ck.fns[fid as usize].decl.name.span);
+        }
         let f = &self.ck.fns[fid as usize];
         let fname = f.decl.name.name.clone();
         let is_unsafe = f.decl.is_unsafe;
