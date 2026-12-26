@@ -301,7 +301,7 @@ fn debug_info() {
     // apart; an enum with data shows its variant and the variant's fields
     std::fs::write(
         &src,
-        "enum Shape {\n    Circle(f64)\n    Rect(i32, i32)\n}\n\nfn show(n: i32) {\n    println(n)\n}\n\nfn main() {\n    let s = Shape.Rect(3, 4)\n    let o: Option<i64> = Some(5)\n    let x = 1\n    show(x)\n    {\n        let x = 2\n        show(x)\n    }\n    show(x)\n    let x = 3\n    show(x)\n}\n",
+        "enum Shape {\n    Circle(f64)\n    Rect(i32, i32)\n}\n\nfn show(n: i32) {\n    println(n)\n}\n\nfn main() {\n    let s = Shape.Rect(3, 4)\n    let o: Option<i64> = Some(5)\n    let none: Option<&Shape> = None\n    let x = 1\n    show(x)\n    {\n        let x = 2\n        show(x)\n    }\n    show(x)\n    let x = 3\n    show(x)\n}\n",
     )
     .unwrap();
     let b = Command::new(xeroc())
@@ -320,7 +320,7 @@ fn debug_info() {
                 args.extend(["-ex", "continue"]);
             }
         }
-        args.extend(["-ex", "print s", "-ex", "print o"]);
+        args.extend(["-ex", "print s", "-ex", "print o", "-ex", "print none"]);
         let g = Command::new("gdb").args(&args).arg(&exe).output().unwrap();
         let out = String::from_utf8_lossy(&g.stdout);
         let values: Vec<&str> = out
@@ -336,7 +336,8 @@ fn debug_info() {
                 "1",
                 "3",
                 "{tag = Rect, Rect = {__0 = 3, __1 = 4}}",
-                "{tag = Some, Some = {__0 = 5}}"
+                "{tag = Some, Some = {__0 = 5}}",
+                "{pointer = 0x0, None = {<No data fields>}}"
             ],
             "{out}"
         );

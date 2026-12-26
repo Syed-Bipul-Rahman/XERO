@@ -1280,6 +1280,10 @@ impl<'a> Codegen<'a> {
         let n = d.reserve();
         self.dbg_types.insert(t.clone(), n);
         let body = match t {
+            Ty::FnPtr(..) => {
+                // a code address
+                format!("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\", baseType: null, size: {pbits})")
+            }
             Ty::Ref(inner, _) | Ty::Ptr(inner) if !inner.is_unsized() => {
                 let base = self.dbg_type(inner);
                 format!("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\", baseType: !{base}, size: {pbits})")
@@ -1428,9 +1432,14 @@ impl<'a> Codegen<'a> {
         } else {
             dt
         };
+        // with a pointer as discriminator, show it as the pointer it is
+        let (dname, dt) = match &niche {
+            Some((_, _, pt)) => ("pointer", self.dbg_type(&pt.clone())),
+            None => ("tag", dt),
+        };
         let d = self.dbg.as_mut().unwrap();
         let discr = d.node(format!(
-            "!DIDerivedType(tag: DW_TAG_member, name: \"tag\", scope: !{n}, baseType: !{dt}, size: {disc_bits}, offset: 0, flags: DIFlagArtificial)"
+            "!DIDerivedType(tag: DW_TAG_member, name: \"{dname}\", scope: !{n}, baseType: !{dt}, size: {disc_bits}, offset: 0, flags: DIFlagArtificial)"
         ));
         let vp = d.reserve();
         let mut members = Vec::new();
