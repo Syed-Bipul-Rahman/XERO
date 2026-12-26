@@ -1193,7 +1193,9 @@ Inside a project, `xeroc build`, `xeroc run`, `xeroc check` and `xeroc test`
 take no file name. `build` writes `build/<name>` (a library builds
 `build/<name>.o`). Given a file of the project (`xeroc check
 tests/parse.xr`), they compile it with the project's modules and
-dependencies; diagnostics show paths relative to the project. A dependency is imported by its name, which loads its
+dependencies; diagnostics show paths relative to the project. Like `xeroc
+build`, this resolves the project's dependencies first, which can fetch git
+dependencies and write `xero.lock` (use `--locked` to refuse changes). A dependency is imported by its name, which loads its
 `src/lib.xr`, or as `geometry.shapes` for its `src/shapes.xr`. Git
 dependencies are fetched into `build/deps` at the given tag, branch or commit,
 and pinned to an exact commit in `xero.lock` (see Lock files below);
