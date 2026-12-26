@@ -18,4 +18,5 @@ fn main() {
     let f = keeps()
     let t = spawn move { task.block_on(f) }
 }
-// error: this closure cannot run on another thread: it takes `f` (a future), and the future keeps `h` (type `Handle`) across an `.await`, and `Handle` has the field `p`, a raw pointer `*u8`; if `Handle` is in fact safe to move between threads, say so with `unsafe impl Send for Handle {}`
+// error: this closure cannot run on another thread: it takes `f` (a future), and the future keeps `h` (type `Handle`) across an `.await`, and `Handle` has the field `p`, a raw pointer `*u8`
+// help: if `Handle` is in fact safe to move between threads, say so with `unsafe impl Send for Handle {}`

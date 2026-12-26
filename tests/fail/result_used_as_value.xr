@@ -1,0 +1,7 @@
+fn parse() -> Result<i32, String> { Ok(1) }
+
+fn main() {
+    let x: i32 = parse()
+}
+// error: mismatched types: expected `i32`, found `Result<i32, String>`
+// help: it may be an error: pass the error on to the caller with `try`, or handle it with `match` or `.unwrap()`: `try parse()`

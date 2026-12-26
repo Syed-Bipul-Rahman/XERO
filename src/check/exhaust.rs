@@ -185,6 +185,7 @@ pub fn check(ck: &Checker, ty: &Ty, arms: &[Arm], span: Span) -> Result<()> {
         return Ok(());
     }
     let mut missing = Vec::new();
+    let mut arms_to_add: Vec<String> = Vec::new();
     if let Some(all) = all_ctors(ck, ty) {
         for c in &all {
             let arity = sub_tys(ck, ty, c).len();
@@ -195,7 +196,7 @@ pub fn check(ck: &Checker, ty: &Ty, arms: &[Arm], span: Span) -> Result<()> {
                 Ctor::Int(..) => continue,
             };
             if useful(ck, rows.clone(), vec![q], std::slice::from_ref(ty)) {
-                missing.push(match (c, base_ty(ty)) {
+                let (shown, arm) = match (c, base_ty(ty)) {
                     (Ctor::Variant(i), Ty::Adt(id, _)) => {
                         let a = &ck.adts[*id as usize];
                         let n = if a.is_enum() {
@@ -203,29 +204,60 @@ pub fn check(ck: &Checker, ty: &Ty, arms: &[Arm], span: Span) -> Result<()> {
                         } else {
                             a.name.clone()
                         };
-                        if !a.is_enum() {
-                            format!("`{n} {{ .. }}`")
-                        } else if arity > 0 {
-                            format!("`{n}(..)`")
+                        // the prelude's variants are in scope by themselves
+                        let q = if a.is_enum() && !matches!(a.name.as_str(), "Option" | "Result") {
+                            format!("{}.{n}", a.name)
                         } else {
-                            format!("`{n}`")
+                            n.clone()
+                        };
+                        if !a.is_enum() {
+                            (format!("`{n} {{ .. }}`"), format!("{n} {{ .. }}"))
+                        } else if arity > 0 {
+                            let blanks = vec!["_"; arity].join(", ");
+                            (format!("`{n}(..)`"), format!("{q}({blanks})"))
+                        } else {
+                            (format!("`{n}`"), q)
                         }
                     }
-                    (Ctor::Bool(b), _) => format!("`{b}`"),
-                    _ => "`_`".to_string(),
-                });
+                    (Ctor::Bool(b), _) => (format!("`{b}`"), b.to_string()),
+                    _ => ("`_`".to_string(), "_".to_string()),
+                };
+                missing.push(shown);
+                arms_to_add.push(arm);
             }
         }
     }
-    let msg = if missing.is_empty()
+    if missing.is_empty()
         || missing.len() == all_ctors(ck, ty).map(|a| a.len()).unwrap_or(0) && missing.len() > 4
     {
-        "non-exhaustive patterns: add a `_ => ...` arm to handle the remaining values".to_string()
-    } else {
+        return Err(Diagnostic::new(
+            span,
+            format!(
+                "non-exhaustive patterns: not every value of type `{}` is covered",
+                ck.ty_str(ty)
+            ),
+        )
+        .help("add a `_ => ...` arm to handle the remaining values"));
+    }
+    let d = Diagnostic::new(
+        span,
         format!(
             "non-exhaustive patterns: {} not covered",
             missing.join(", ")
-        )
-    };
-    Err(Diagnostic::new(span, msg))
+        ),
+    );
+    Err(if arms_to_add.len() <= 4 {
+        let arms: Vec<String> = arms_to_add
+            .iter()
+            .map(|a| format!("`{a} => ...`"))
+            .collect();
+        let one = if arms.len() == 1 { "an arm" } else { "arms" };
+        d.help(format!(
+            "add {one} for {}: {}, or a `_ => ...` arm for everything else",
+            if arms.len() == 1 { "it" } else { "them" },
+            arms.join(", ")
+        ))
+    } else {
+        d.help("add arms for them, or a `_ => ...` arm for everything else")
+    })
 }

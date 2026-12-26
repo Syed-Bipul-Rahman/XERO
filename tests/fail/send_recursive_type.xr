@@ -8,4 +8,5 @@ fn main() {
     let t = spawn move { let x = n
         1 }
 }
-// error: this closure cannot run on another thread: it takes `n` (type `Box<Node>`), and `Box<Node>` holds `Node`, and `Node` has the field `p`, a raw pointer `*i64`; if `Node` is in fact safe to move between threads, say so with `unsafe impl Send for Node {}`
+// error: this closure cannot run on another thread: it takes `n` (type `Box<Node>`), and `Box<Node>` holds `Node`, and `Node` has the field `p`, a raw pointer `*i64`
+// help: if `Node` is in fact safe to move between threads, say so with `unsafe impl Send for Node {}`

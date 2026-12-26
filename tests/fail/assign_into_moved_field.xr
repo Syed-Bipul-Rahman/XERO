@@ -16,3 +16,4 @@ fn main() {
     d.n.s = String.from("x")
 }
 // error: cannot assign to a part of `n` of `d`, which was moved out
+// help: moving a nested field moves the whole field

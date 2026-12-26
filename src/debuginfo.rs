@@ -27,6 +27,8 @@ pub struct DebugInfo<'a> {
     pub sp: Option<u32>,
     /// The span instructions are being generated for.
     pub span: Span,
+    /// The lexical block instructions are in (`None`: the subprogram).
+    pub scope: Option<u32>,
 }
 
 impl<'a> DebugInfo<'a> {
@@ -47,6 +49,7 @@ impl<'a> DebugInfo<'a> {
             codeview,
             sp: None,
             span: Span::default(),
+            scope: None,
         };
         let f = d.file(root_file);
         d.cu = d.id();
@@ -58,6 +61,11 @@ impl<'a> DebugInfo<'a> {
         );
         d.sub_ty = d.node("!DISubroutineType(types: !{null})".into());
         d
+    }
+
+    /// CodeView (Windows) rather than DWARF.
+    pub fn codeview(&self) -> bool {
+        self.codeview
     }
 
     fn id(&mut self) -> u32 {
@@ -133,12 +141,25 @@ impl<'a> DebugInfo<'a> {
         );
         self.sp = Some(sp);
         self.span = span;
+        self.scope = None;
         sp
+    }
+
+    /// A lexical block (`{ ... }`, or what follows a `let` that shadows a
+    /// name) inside `parent`, starting at `span`: variables declared in it
+    /// are told apart from those of the same name outside.
+    pub fn lexical_block(&mut self, parent: u32, span: Span) -> u32 {
+        let f = self.file(span.file);
+        let (line, col) = self.line_col(span);
+        self.node(format!(
+            "distinct !DILexicalBlock(scope: !{parent}, file: !{f}, line: {line}, column: {col})"
+        ))
     }
 
     /// The location node for the current span, if in a function with debug info.
     pub fn loc(&mut self) -> Option<u32> {
-        let sp = self.sp?;
+        let sp = self.scope.or(self.sp)?;
+        self.sp?;
         let (line, col) = self.line_col(self.span);
         if let Some(&n) = self.locs.get(&(line, col, sp)) {
             return Some(n);
@@ -150,9 +171,17 @@ impl<'a> DebugInfo<'a> {
         Some(n)
     }
 
-    /// A local variable (`arg` is 1-based for parameters).
-    pub fn variable(&mut self, name: &str, span: Span, arg: Option<usize>, ty: u32) -> Option<u32> {
-        let sp = self.sp?;
+    /// A local variable (`arg` is 1-based for parameters) in `scope` (a
+    /// lexical block, or the subprogram).
+    pub fn variable(
+        &mut self,
+        name: &str,
+        span: Span,
+        arg: Option<usize>,
+        ty: u32,
+        scope: Option<u32>,
+    ) -> Option<u32> {
+        let sp = scope.or(self.sp)?;
         let f = self.file(span.file);
         let (line, _) = self.line_col(span);
         let arg = arg.map(|a| format!(", arg: {a}")).unwrap_or_default();

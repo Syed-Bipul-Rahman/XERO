@@ -3,4 +3,5 @@ fn bad(n: i32) -> impl Fn(i32) -> i32 {
     |x| x + k
 }
 fn main() { println(bad(1)(2)) }
-// error: `k` does not live long enough: the borrow escapes the block that owns it
+// error: the returned closure borrows `k`, which is destroyed when the function returns
+// help: make it a `move` closure

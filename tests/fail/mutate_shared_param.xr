@@ -1,0 +1,8 @@
+fn add_one(v: &Vec<i32>) {
+    v.push(1)
+}
+
+fn main() {}
+// error: cannot mutate through a `&` reference
+// note: `v` is a `&` reference, which only allows reading
+// help: take a mutable reference instead: `v: &mut Vec<i32>`

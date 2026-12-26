@@ -1,0 +1,5 @@
+fn main() {
+    let z: u32 = -1
+}
+// error: integer literal -1 is out of range for `u32`
+// help: `u32` cannot be negative; use a signed type such as `i32`

@@ -622,11 +622,7 @@ impl FnCx<'_> {
                 if args.len() != def.params.len() {
                     return self.err(
                         span,
-                        format!(
-                            "this closure takes {} argument(s), but {} were given",
-                            def.params.len(),
-                            args.len()
-                        ),
+                        Self::arg_count_msg("this closure", def.params.len(), args.len()),
                     );
                 }
                 let mut xs = Vec::new();
@@ -652,11 +648,7 @@ impl FnCx<'_> {
                 if args.len() != ps.len() {
                     return self.err(
                         span,
-                        format!(
-                            "this function takes {} argument(s), but {} were given",
-                            ps.len(),
-                            args.len()
-                        ),
+                        Self::arg_count_msg("this function", ps.len(), args.len()),
                     );
                 }
                 let f = x(K::Use(p, UseKind::Copy), t, span);

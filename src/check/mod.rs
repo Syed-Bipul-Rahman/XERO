@@ -13,6 +13,7 @@ mod format;
 mod pat;
 pub mod record;
 mod spill;
+mod suggest;
 mod suspend;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -326,6 +327,9 @@ pub struct Checker {
     pub prelude: Option<ModId>,
     pub target: Target,
     pub diags: Vec<Diagnostic>,
+    /// The text of each source file (by `Span::file`), for quoting code in
+    /// suggestions; may be empty.
+    pub sources: Vec<String>,
 
     instances: HashMap<FnKey, String>,
     /// Run-time checks report failures with `panic` (not on bare metal or
@@ -412,6 +416,7 @@ impl Checker {
             consts: Vec::new(),
             statics: Vec::new(),
             prelude: None,
+            sources: Vec::new(),
             target,
             diags: Vec::new(),
             instances: HashMap::new(),
@@ -1224,6 +1229,39 @@ impl Checker {
         Ok((tid, out))
     }
 
+    /// Help for a missing `impl Trait for T`: what to write, with the
+    /// trait's required methods, when `T` is the user's own type.
+    pub fn impl_help(&self, d: Diagnostic, t: &Ty, tid: TraitId) -> Diagnostic {
+        let tr = &self.traits[tid as usize];
+        let tys = self.ty_str(t);
+        if tr.name == "Copy" {
+            return d.help(format!(
+                "`{tys}` is moved, not copied; declare it `copy struct` or `copy enum` if all its fields are copy types"
+            ));
+        }
+        let own = match t {
+            Ty::Adt(id, _) => !self.modules[self.adts[*id as usize].module as usize].is_std,
+            _ => false,
+        };
+        if !own {
+            return d;
+        }
+        let required: Vec<String> = tr
+            .decl
+            .methods
+            .iter()
+            .filter(|m| m.body.is_none())
+            .filter_map(|m| self.snippet(Span::new(m.span.file, m.span.lo, m.span.hi)))
+            .map(|sig| format!("{} {{ ... }}", sig.trim()))
+            .collect();
+        let body = if required.is_empty() {
+            "{ ... }".to_string()
+        } else {
+            format!("{{ {} }}", required.join(" "))
+        };
+        d.help(format!("implement it: `impl {} for {tys} {body}`", tr.name))
+    }
+
     /// `Trait<A, B>` for messages.
     pub fn trait_str(&self, tid: TraitId, args: &[Ty]) -> String {
         let name = self.traits[tid as usize].name.clone();
@@ -1238,10 +1276,19 @@ impl Checker {
     fn resolve_path_def(&self, path: &[Ident], module: ModId) -> Result<Def> {
         let first = &path[0];
         let mut def = self.lookup(module, &first.name).ok_or_else(|| {
-            Diagnostic::new(
+            let d = Diagnostic::new(
                 first.span,
                 format!("cannot find `{}` in this scope", first.name),
-            )
+            );
+            let kind = if path.len() > 1 {
+                suggest::StdKind::Value
+            } else {
+                suggest::StdKind::Type
+            };
+            match self.unknown_name_help(&first.name, kind, &[], module) {
+                Some(h) => d.help(h),
+                None => d,
+            }
         })?;
         self.record_def(first.span, def);
         for seg in &path[1..] {
@@ -1591,27 +1638,40 @@ impl Checker {
 
     // ----------------------------------------------------------------- types
 
+    /// The source text of `span`, if it is known and on one line.
+    pub fn snippet(&self, span: Span) -> Option<&str> {
+        let t = self.sources.get(span.file as usize)?;
+        let s = t.get(span.lo as usize..span.hi as usize)?;
+        (!s.is_empty() && !s.contains('\n')).then_some(s)
+    }
+
+    /// A type as the user writes it. Compiler-made types are shown by what
+    /// they are: a future as `impl Future<Output = T>`, a closure by its
+    /// signature (`|i32| -> i32`), a type not inferred yet as `_`.
     pub fn ty_str(&self, t: &Ty) -> String {
         let adt_name = |id: AdtId| self.adts[id as usize].name.clone();
-        let param_name = |i: u32| format!("T{i}");
-        let trait_name = |i: u32| self.traits[i as usize].name.clone();
-        let frame_name = |i: u32| {
-            let k = &self.frames[i as usize].key;
-            if k.fid == u32::MAX {
-                format!("async#{i}")
+        let param_name = |i: u32| {
+            if i >= u32::MAX - 1 {
+                "_".to_string()
             } else {
-                format!("async fn {}#{i}", self.fns[k.fid as usize].decl.name.name)
+                format!("T{i}")
             }
         };
-        // a closure by its signature: `|i32, &str| -> bool`
-        let closure_name = |i: u32| {
-            let c = &self.closures[i as usize];
-            let ps: Vec<String> = c.params.iter().map(|p| self.ty_str(p)).collect();
-            if c.ret.is_unit() {
-                format!("|{}|", ps.join(", "))
-            } else {
-                format!("|{}| -> {}", ps.join(", "), self.ty_str(&c.ret))
+        let trait_name = |i: u32| self.traits[i as usize].name.clone();
+        let frame_name = |i: u32| match self.frames.get(i as usize) {
+            Some(fr) => format!("impl Future<Output = {}>", self.ty_str(&fr.output)),
+            None => "impl Future".to_string(),
+        };
+        let closure_name = |i: u32| match self.closures.get(i as usize) {
+            Some(c) => {
+                let ps: Vec<String> = c.params.iter().map(|p| self.ty_str(p)).collect();
+                if c.ret.is_unit() {
+                    format!("|{}|", ps.join(", "))
+                } else {
+                    format!("|{}| -> {}", ps.join(", "), self.ty_str(&c.ret))
+                }
             }
+            None => "closure".to_string(),
         };
         TyFmt {
             ty: t,
@@ -2323,31 +2383,39 @@ impl Checker {
                         let want = self.fn_bound_str(b, module, &env)?;
                         let have = match self.callable_sig(a) {
                             Some((ps, r, m)) => format!(
-                                "{}({}) -> {}",
+                                "`{}({}){}`",
                                 kind_name(m),
                                 ps.iter()
                                     .map(|t| self.ty_str(t))
                                     .collect::<Vec<_>>()
                                     .join(", "),
-                                self.ty_str(&r)
+                                if r.is_unit() {
+                                    String::new()
+                                } else {
+                                    format!(" -> {}", self.ty_str(&r))
+                                }
                             ),
                             None => format!("`{}`, which is not callable", self.ty_str(a)),
                         };
                         let have_kind = self.callable_sig(a).map(|s| s.2).unwrap_or(0);
-                        let hint = if have_kind > *bound_kind && have_kind == 2 {
-                            "; the closure moves a captured value out, so it can only be called once and the bound must be `FnOnce`"
-                        } else if have_kind > *bound_kind {
-                            "; the closure mutates captured state, so the bound must be `FnMut`"
-                        } else {
-                            ""
-                        };
-                        return Err(Diagnostic::new(
+                        let d = Diagnostic::new(
                             span,
                             format!(
-                                "expected a callable `{}: {want}`, found {have}{hint}",
+                                "expected a callable `{}: {want}`, found {have}",
                                 g.name.name
                             ),
-                        ));
+                        )
+                        .note(
+                            b.span,
+                            format!("required by this bound on `{}`", g.name.name),
+                        );
+                        return Err(if have_kind > *bound_kind && have_kind == 2 {
+                            d.help("the closure moves a captured value out, which makes it `FnOnce`: it can be called only once; require `FnOnce` in the bound, or clone the value inside the closure")
+                        } else if have_kind > *bound_kind {
+                            d.help("the closure changes a variable it captures, which makes it `FnMut`; require `FnMut` in the bound (and call it through a `mut` binding)")
+                        } else {
+                            d
+                        });
                     }
                     continue;
                 }
@@ -2381,9 +2449,20 @@ impl Checker {
                         } else {
                             format!(" (`{tname}` is required by `{}: {tname}`)", g.name.name)
                         };
-                        return Err(Diagnostic::new(span, format!("{what}: {why}{tail}")));
+                        // the way out, `unsafe impl`, is help
+                        let (why, help) = match why.find("; if `") {
+                            Some(i) => (why[..i].to_string(), Some(why[i + 2..].to_string())),
+                            None => (why, None),
+                        };
+                        let d = Diagnostic::new(span, format!("{what}: {why}{tail}"));
+                        return Err(match help {
+                            Some(h) => d.help(h),
+                            None => d,
+                        });
                     }
-                    return Err(Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name)));
+                    let d = Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name))
+                        .note(b.span, format!("required by this bound on `{}`", g.name.name));
+                    return Err(self.impl_help(d, a, tid));
                 }
                 if let Some((name, want, have)) =
                     self.assoc_mismatch(b, tid, &targs, module, &env, a, span)?
@@ -2673,11 +2752,12 @@ impl Checker {
             }
             None => "()".into(),
         };
-        Ok(format!(
-            "{}({}) -> {r}",
-            kind_name(*bound_kind),
-            ps.join(", ")
-        ))
+        let r = if r == "()" {
+            String::new()
+        } else {
+            format!(" -> {r}")
+        };
+        Ok(format!("{}({}){r}", kind_name(*bound_kind), ps.join(", ")))
     }
 
     // ------------------------------------------------------------- instances
@@ -3951,9 +4031,9 @@ fn collect_expr_tys(e: &xir::Expr, out: &mut Vec<Ty>) {
 }
 
 /// Visit direct sub-expressions of an XIR expression.
-pub fn xir_children(e: &xir::Expr, f: &mut dyn FnMut(&xir::Expr)) {
+pub fn xir_children<'e>(e: &'e xir::Expr, f: &mut dyn FnMut(&'e xir::Expr)) {
     use xir::ExprKind as K;
-    fn place(p: &xir::Place, f: &mut dyn FnMut(&xir::Expr)) {
+    fn place<'e>(p: &'e xir::Place, f: &mut dyn FnMut(&'e xir::Expr)) {
         match p {
             xir::Place::Field(b, _) => place(b, f),
             xir::Place::Index(b, i) => {

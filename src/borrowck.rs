@@ -118,10 +118,18 @@ struct Ck<'a> {
     /// locals currently in scope
     live_scope: Vec<Vec<LocalId>>,
     errors: Vec<Diagnostic>,
-    seen: HashSet<(u32, u32, String)>,
+    seen: HashSet<(u32, u32)>,
     /// Locals whose destructor can read what they borrow (a thread handle
     /// joins its thread there): their loans last until they are destroyed.
     drop_readers: HashSet<LocalId>,
+    /// Where each local is used (position, span), from the first pass: a
+    /// conflict names the later use that keeps a borrow alive.
+    uses: HashMap<LocalId, Vec<(u32, Span)>>,
+    /// The span of the expression being checked.
+    cur_span: Span,
+    /// The next block is the function's body: what its value borrows is
+    /// checked as the function's result.
+    body_block: bool,
 }
 
 pub fn check(ck: &Checker, f: &Func) -> Result<(), Vec<Diagnostic>> {
@@ -131,6 +139,8 @@ pub fn check(ck: &Checker, f: &Func) -> Result<(), Vec<Diagnostic>> {
     let mut last_use = c.last_use;
     let decl_pos = c.decl_pos;
     let ranges = c.loop_ranges;
+    let uses = c.uses;
+    let ranges_ck = ranges.clone();
     for _ in 0..4 {
         for &(s, e) in &ranges {
             for (l, u) in last_use.iter_mut() {
@@ -145,6 +155,8 @@ pub fn check(ck: &Checker, f: &Func) -> Result<(), Vec<Diagnostic>> {
     let mut c = Ck::new(ck, f, Mode::Check);
     c.last_use = last_use;
     c.decl_pos = decl_pos;
+    c.uses = uses;
+    c.loop_ranges = ranges_ck;
     c.run();
     if c.errors.is_empty() {
         Ok(())
@@ -178,6 +190,9 @@ impl<'a> Ck<'a> {
                 .filter(|(_, l)| ck.drop_uses_borrows(&l.ty))
                 .map(|(i, _)| i as LocalId)
                 .collect(),
+            uses: HashMap::new(),
+            cur_span: Span::default(),
+            body_block: false,
         }
     }
 
@@ -187,35 +202,44 @@ impl<'a> Ck<'a> {
         for &p in &f.params {
             self.decl_pos.insert(p, 0);
         }
+        self.body_block = matches!(f.body.kind, K::Block(_));
         let v = self.expr(&f.body);
         if !self.st.diverged {
-            self.check_escape(&v, f.body.span, true);
+            // point at the expression that makes the result
+            let mut at = &f.body;
+            while let K::Block(b) = &at.kind {
+                match &b.tail {
+                    Some(t) => at = t,
+                    None => break,
+                }
+            }
+            self.check_escape(&v, at.span, true);
         }
         self.live_scope.pop();
     }
 
     fn error(&mut self, span: Span, msg: String) {
-        if self.mode != Mode::Check {
-            return;
-        }
-        if self.seen.insert((span.lo, span.hi, msg.clone())) {
-            self.errors.push(Diagnostic::new(span, msg));
-        }
+        self.report(Diagnostic::new(span, msg));
     }
 
     fn error_note(&mut self, span: Span, msg: String, note_span: Span, note: &str) {
+        self.report(Diagnostic::new(span, msg).note(note_span, note));
+    }
+
+    /// Report `d`, once: a second problem found at the same place (reading
+    /// and then writing `x` in `x += 1`) would only repeat the first.
+    fn report(&mut self, d: Diagnostic) {
         if self.mode != Mode::Check {
             return;
         }
-        if self.seen.insert((span.lo, span.hi, msg.clone())) {
-            self.errors
-                .push(Diagnostic::new(span, msg).note(note_span, note));
+        if self.seen.insert((d.span.lo, d.span.hi)) {
+            self.errors.push(d);
         }
     }
 
     fn name(&self, l: LocalId) -> String {
         let loc = &self.f.locals[l as usize];
-        if loc.synthetic {
+        if loc.synthetic || loc.name.contains('#') {
             "temporary value".into()
         } else {
             format!("`{}`", loc.name)
@@ -232,6 +256,45 @@ impl<'a> Ck<'a> {
             let p = self.pos;
             let e = self.last_use.entry(l).or_insert(0);
             *e = (*e).max(p);
+            self.uses.entry(l).or_default().push((p, self.cur_span));
+        }
+    }
+
+    /// Where loan `id` is next used, after the current position, through a
+    /// variable that holds it: what keeps the borrow alive.
+    /// The flag is set when that use is in the next iteration of a loop.
+    fn later_use(&self, id: usize) -> Option<(Span, LocalId, bool)> {
+        let in_scope: HashSet<LocalId> = self.live_scope.iter().flatten().copied().collect();
+        // the innermost loop around here, if any
+        let lp = self
+            .loop_ranges
+            .iter()
+            .filter(|&&(s, e)| s <= self.pos && self.pos <= e)
+            .min_by_key(|&&(s, e)| e - s)
+            .copied();
+        let mut best: Option<(u32, Span, LocalId)> = None;
+        let mut again: Option<(u32, Span, LocalId)> = None;
+        for (h, loans) in &self.st.holders {
+            if !loans.contains(&id) || !in_scope.contains(h) {
+                continue;
+            }
+            let Some(us) = self.uses.get(h) else { continue };
+            if let Some(&(p, sp)) = us.iter().find(|(p, _)| *p > self.pos) {
+                if best.is_none_or(|(bp, ..)| p < bp) {
+                    best = Some((p, sp, *h));
+                }
+            } else if let Some((s, _)) = lp {
+                if let Some(&(p, sp)) = us.iter().find(|(p, _)| *p >= s && *p < self.pos) {
+                    if again.is_none_or(|(bp, ..)| p < bp) {
+                        again = Some((p, sp, *h));
+                    }
+                }
+            }
+        }
+        match (best, again) {
+            (Some((_, sp, h)), _) => Some((sp, h, false)),
+            (None, Some((_, sp, h))) => Some((sp, h, true)),
+            _ => None,
         }
     }
 
@@ -311,34 +374,86 @@ impl<'a> Ck<'a> {
         }
     }
 
-    fn is_mutable(&self, p: &Place) -> Result<(), String> {
+    fn is_mutable(&self, p: &Place, span: Span) -> Result<(), Diagnostic> {
         match p {
             Place::Local(l) => {
                 let loc = &self.f.locals[*l as usize];
                 if loc.mutable || loc.synthetic {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "cannot mutate immutable variable `{}`; declare it with `let mut {}`",
-                        loc.name, loc.name
-                    ))
+                    return Ok(());
                 }
+                let n = &loc.name;
+                let is_param = self.f.params.contains(l);
+                if let Ty::Closure(c) = &loc.ty {
+                    if self
+                        .ck
+                        .closures
+                        .get(*c as usize)
+                        .is_some_and(|c| c.kind == 1)
+                    {
+                        return Err(Diagnostic::new(
+                            span,
+                            format!("cannot call `{n}`: the closure changes variables it captures, so `{n}` must be mutable"),
+                        )
+                        .note(loc.span, format!("`{n}` is declared here without `mut`"))
+                        .help(if is_param {
+                            format!("make the parameter mutable: `mut {n}`")
+                        } else {
+                            format!("make it mutable: `let mut {n}`")
+                        }));
+                    }
+                }
+                let d = Diagnostic::new(span, format!("cannot mutate immutable variable `{n}`"))
+                    .note(loc.span, format!("`{n}` is declared here without `mut`"));
+                Err(if is_param {
+                    d.help(format!(
+                        "make the parameter mutable: `mut {n}: {}`",
+                        self.ck.ty_str(&loc.ty)
+                    ))
+                } else {
+                    d.help(format!("make it mutable: `let mut {n}`"))
+                })
             }
             Place::Static(name, m) => {
                 if *m {
                     Ok(())
                 } else {
-                    Err(format!(
-                        "cannot mutate immutable static `{}`",
-                        name.rsplit('.').next().unwrap_or(name)
-                    ))
+                    let n = name.rsplit('.').next().unwrap_or(name);
+                    Err(Diagnostic::new(span, format!("cannot mutate immutable static `{n}`"))
+                        .help(format!("declare it `static mut {n}` (every access then needs `unsafe`), or put the value in a `Mutex` or an `Atomic`")))
                 }
             }
-            Place::Field(b, _) | Place::Index(b, _) | Place::Slice(b, ..) => self.is_mutable(b),
+            Place::Field(b, _) | Place::Index(b, _) | Place::Slice(b, ..) => {
+                self.is_mutable(b, span)
+            }
             Place::Deref(e) => match &e.ty {
                 Ty::Ref(_, true) | Ty::Ptr(_) => Ok(()),
-                Ty::Ref(_, false) => {
-                    Err("cannot mutate through a `&` reference; use `&mut`".into())
+                Ty::Ref(inner, false) => {
+                    let d = Diagnostic::new(span, "cannot mutate through a `&` reference");
+                    // the reference is a variable: say where it comes from
+                    let K::Use(Place::Local(r), _) = &e.kind else {
+                        return Err(d.help("borrow it with `&mut` where the reference is made"));
+                    };
+                    let loc = &self.f.locals[*r as usize];
+                    if loc.synthetic {
+                        return Err(d.help("borrow it with `&mut` where the reference is made"));
+                    }
+                    let n = &loc.name;
+                    let d = d.note(
+                        loc.span,
+                        format!("`{n}` is a `&` reference, which only allows reading"),
+                    );
+                    Err(if n == "self" && self.f.params.contains(r) {
+                        d.help("take `&mut self` instead of `&self` in this method")
+                    } else if self.f.params.contains(r) {
+                        d.help(format!(
+                            "take a mutable reference instead: `{n}: &mut {}`",
+                            self.ck.ty_str(inner)
+                        ))
+                    } else {
+                        d.help(format!(
+                            "make `{n}` a mutable reference: borrow with `&mut`"
+                        ))
+                    })
                 }
                 _ => Ok(()),
             },
@@ -387,7 +502,16 @@ impl<'a> Ck<'a> {
                 } else {
                     format!("use of moved value {}", self.name(l))
                 };
-                self.error_note(span, msg, mspan, "value moved here");
+                let d = Diagnostic::new(span, msg).note(
+                    mspan,
+                    if mspan.lo >= span.lo {
+                        "value moved here, in an earlier iteration of the loop"
+                    } else {
+                        "value moved here"
+                    },
+                );
+                let d = self.move_help(l, mspan, d);
+                self.report(d);
                 return;
             }
             // a field moved out: that field, or the whole value, is gone
@@ -404,7 +528,7 @@ impl<'a> Ck<'a> {
                     let msg = if kind == Access::Write && path.len() > 1 {
                         // moving `d.a.b` moves all of `d.a`
                         format!(
-                            "cannot assign to a part of `{field}` of {}, which was moved out (moving a nested field moves the whole field; only a whole field can be assigned again)",
+                            "cannot assign to a part of `{field}` of {}, which was moved out",
                             self.name(l)
                         )
                     } else if kind == Access::Write {
@@ -420,15 +544,20 @@ impl<'a> Ck<'a> {
                     } else {
                         format!("use of moved field `{field}` of {}", self.name(l))
                     };
-                    self.error_note(span, msg, mspan, "field moved here");
+                    let d = Diagnostic::new(span, msg).note(mspan, "field moved here");
+                    self.report(if kind == Access::Write && path.len() > 1 {
+                        d.help(format!("moving a nested field moves the whole field; assign all of `{field}` again instead"))
+                    } else {
+                        d
+                    });
                     return;
                 }
             }
         }
         // mutability
         if matches!(kind, Access::Write | Access::Mutable) {
-            if let Err(m) = self.is_mutable(p) {
-                self.error(span, m);
+            if let Err(d) = self.is_mutable(p, span) {
+                self.report(d);
                 return;
             }
         }
@@ -467,14 +596,64 @@ impl<'a> Ck<'a> {
                     "borrowed"
                 };
                 let msg = format!("cannot {what} {} because it is {how}", self.name(l));
-                let note = if loan.mutable {
-                    "mutable borrow created here (and used later)"
+                let d = Diagnostic::new(span, msg);
+                let kind_of = if loan.mutable {
+                    "mutable borrow"
                 } else {
-                    "borrow created here (and used later)"
+                    "borrow"
                 };
-                self.error_note(span, msg, lspan, note);
+                let d = match self.later_use(id) {
+                    Some((_, h, true)) if self.f.locals[h as usize].name == "for#iter" => {
+                        d.note(lspan, format!("{kind_of} of {} created here, for the `for` loop, which uses it until the loop ends", self.name(l)))
+                            .help(format!("{} cannot change while a `for` loop iterates over it; collect the changes and make them after the loop, or loop over indices", self.name(l)))
+                    }
+                    Some((use_span, h, again)) if use_span != span => {
+                        let hl = &self.f.locals[h as usize];
+                        let by = if hl.synthetic || hl.name.contains('#') {
+                            String::new()
+                        } else {
+                            format!(", through {}", self.name(h))
+                        };
+                        let when = if again {
+                            "again in the next iteration of the loop"
+                        } else {
+                            "later"
+                        };
+                        let d = d.note(lspan, format!("{kind_of} of {} created here", self.name(l)));
+                        if use_span == lspan {
+                            d
+                        } else {
+                            d.note(use_span, format!("the {kind_of} is used {when} here{by}"))
+                        }
+                    }
+                    _ => d.note(lspan, format!("{kind_of} created here (and used later)")),
+                };
+                self.report(d);
                 return;
             }
+        }
+    }
+
+    /// After a use of moved local `l`: how to keep it usable.
+    fn move_help(&self, l: LocalId, mspan: Span, d: Diagnostic) -> Diagnostic {
+        let loc = &self.f.locals[l as usize];
+        if loc.synthetic {
+            return d;
+        }
+        let ty = self.ck.ty_str(&loc.ty);
+        let moved_code = self.ck.snippet(mspan);
+        let d = d.note(
+            loc.span,
+            format!(
+                "`{}` has type `{ty}`, which is moved rather than copied",
+                loc.name
+            ),
+        );
+        match moved_code {
+            Some(c) if c == loc.name => d.help(format!(
+                "to keep using `{c}`, borrow it where it is moved (`&{c}`), if that accepts a reference, or move a copy: `{c}.clone()`"
+            )),
+            _ => d,
         }
     }
 
@@ -609,6 +788,7 @@ impl<'a> Ck<'a> {
             // two-phase borrows: `&mut place` arguments are reserved until the call
             if let K::Borrow(p, true) = &e.kind {
                 self.tick();
+                self.cur_span = e.span;
                 let pl = self.place_exprs(p);
                 self.access(p, Access::Shared, e.span);
                 let mut mine = Loans::new();
@@ -661,6 +841,7 @@ impl<'a> Ck<'a> {
 
     fn expr(&mut self, e: &Expr) -> Loans {
         self.tick();
+        self.cur_span = e.span;
         match &e.kind {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Unit => Loans::new(),
             K::Use(p, kind) => {
@@ -1115,6 +1296,7 @@ impl<'a> Ck<'a> {
     }
 
     fn block(&mut self, b: &xir::Block, span: Span) -> Loans {
+        let is_body = std::mem::take(&mut self.body_block);
         self.live_scope.push(Vec::new());
         // synthetic locals owned by this block are in scope for its duration
         for &l in &b.scope {
@@ -1153,9 +1335,10 @@ impl<'a> Ck<'a> {
         // locals of this block die here
         let dying: Vec<LocalId> = b.scope.clone();
         if !self.st.diverged {
+            let none = Loans::new();
             self.check_dying(
                 &dying,
-                &tail,
+                if is_body { &none } else { &tail },
                 b.tail.as_ref().map(|t| t.span).unwrap_or(span),
             );
         }
@@ -1274,11 +1457,50 @@ impl<'a> Ck<'a> {
                 } else {
                     "leaks a reference to"
                 };
-                let msg = format!(
-                    "function {what} {}, which is destroyed when the function returns",
-                    self.name(l)
-                );
-                self.error_note(span, msg, lspan, "borrowed here");
+                let returns_closure = is_return && matches!(self.f.ret, Ty::Closure(_));
+                let msg = if returns_closure {
+                    format!(
+                        "the returned closure borrows {}, which is destroyed when the function returns",
+                        self.name(l)
+                    )
+                } else {
+                    format!(
+                        "function {what} {}, which is destroyed when the function returns",
+                        self.name(l)
+                    )
+                };
+                let d = Diagnostic::new(span, msg);
+                let loc = &self.f.locals[l as usize];
+                let d = if lspan.lo >= span.lo && lspan.hi <= span.hi && !loc.synthetic {
+                    let what = if self.f.params.contains(&l) {
+                        "a parameter of this function, passed by value"
+                    } else {
+                        "a local variable of this function"
+                    };
+                    d.note(loc.span, format!("`{}` is {what}", loc.name))
+                } else {
+                    d.note(lspan, "borrowed here")
+                };
+                let d = match &self.f.ret {
+                    _ if returns_closure => d.help("make it a `move` closure, which takes what it uses with it: `move |...| ...`"),
+                    Ty::Ref(t, _) if is_return && matches!(**t, Ty::Slice(_)) => {
+                        let Ty::Slice(e) = &**t else { unreachable!() };
+                        d.help(format!(
+                            "return an owned `Vec<{}>` instead of a slice",
+                            self.ck.ty_str(e)
+                        ))
+                    }
+                    Ty::Ref(t, _) if **t == Ty::Str => {
+                        d.help("return an owned `String` instead of a `&str`")
+                    }
+                    Ty::Ref(t, _) if is_return => d.help(format!(
+                        "return the value itself (`{}`) instead of a reference to it",
+                        self.ck.ty_str(t)
+                    )),
+                    _ if is_return => d.help("return an owned value instead of a reference"),
+                    _ => d,
+                };
+                self.report(d);
             }
         }
     }

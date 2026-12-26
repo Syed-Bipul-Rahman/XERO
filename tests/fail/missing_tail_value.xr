@@ -1,0 +1,7 @@
+fn double(x: i32) -> i32 {
+    let y = x * 2
+}
+
+fn main() {}
+// error: mismatched types: expected `i32`, found `()`
+// help: the block has no value at its end; end it with an expression of type `i32`

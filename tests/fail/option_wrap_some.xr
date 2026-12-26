@@ -1,0 +1,8 @@
+fn first(v: &Vec<i32>) -> Option<i32> {
+    let x = v[0]
+    x
+}
+
+fn main() {}
+// error: mismatched types: expected `Option<i32>`, found `i32`
+// help: wrap it in `Some`: `Some(x)`

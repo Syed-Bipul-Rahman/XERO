@@ -1,0 +1,8 @@
+fn main() {
+    let n = 3
+    if n {
+        println("yes")
+    }
+}
+// error: mismatched types: expected `bool`, found `i32`
+// help: there are no implicit conversions to `bool`; compare instead: `n != 0`

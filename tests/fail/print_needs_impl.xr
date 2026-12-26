@@ -1,0 +1,11 @@
+struct Point {
+    x: i32
+}
+
+fn main() {
+    let p = Point { x: 1 }
+    println(p)
+}
+// error: the trait `Print` is not implemented for `Point` (required by `T: Print`)
+// note: required by this bound on `T`
+// help: implement it: `impl Print for Point { fn write_to(&self, fd: i32) { ... } }`

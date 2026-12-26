@@ -1,0 +1,11 @@
+struct User {
+    name: String
+    age: u32
+}
+
+fn main() {
+    let u = User { name: String.from("a"), age: 3 }
+    println(u.nmae)
+}
+// error: struct `User` has no field `nmae`
+// help: a field with a similar name exists: `name`

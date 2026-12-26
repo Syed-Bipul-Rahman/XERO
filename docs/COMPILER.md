@@ -216,7 +216,8 @@ dropping it, through `std.mem.free_moved_box`).
 * `tests/run/*.xr` are compiled and run, and their stdout is compared with the
   `// output:` block at the end of each file;
 * `tests/fail/*.xr` must be rejected with the messages listed in their
-  `// error:` lines;
+  `// error:` lines; `// note:` and `// help:` lines must each match the
+  start of a rendered `note:` or `help:` line;
 * `add_is_zero_cost` checks that `add` compiles to exactly `lea eax, [rdi + rsi]; ret`;
 * `linux_programs_need_no_libc` checks that "hello, world" on Linux is a small
   static executable.

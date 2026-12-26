@@ -16,4 +16,5 @@ fn main() {
     let t = spawn { s.bump() }
     s.bump()
 }
-// error: this closure cannot run on another thread: it borrows `s` (type `Shared`) and uses it there while this thread can too, so it must be `Sync`; `Shared` has the field `p`, a raw pointer `*i64`; if `Shared` is in fact safe to share between threads, say so with `unsafe impl Sync for Shared {}`
+// error: this closure cannot run on another thread: it borrows `s` (type `Shared`) and uses it there while this thread can too, so it must be `Sync`; `Shared` has the field `p`, a raw pointer `*i64`
+// help: if `Shared` is in fact safe to share between threads, say so with `unsafe impl Sync for Shared {}`

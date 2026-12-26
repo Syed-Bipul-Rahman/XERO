@@ -1,0 +1,6 @@
+fn main() {
+    let mut s = String.from("a")
+    let r: &mut String = &s
+}
+// error: mismatched types: expected `&mut String`, found `&String`
+// help: a mutable reference is needed; borrow with `&mut` (the borrowed variable must be `let mut`): `&mut s`

@@ -13,4 +13,5 @@ fn main() {
         Ok(a)
     }
 }
-// error: to use `try` in a closure, give it a return type
+// error: `try` in a closure needs its return type
+// help: give the closure a return type

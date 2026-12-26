@@ -1,0 +1,5 @@
+fn main() {
+    let v = Vec.new()
+}
+// error: cannot infer the type `T` of `Vec` in this call to `new`
+// help: say which type it is

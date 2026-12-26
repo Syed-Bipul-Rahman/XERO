@@ -1,0 +1,8 @@
+fn get(x: &i32) -> i32 {
+    x
+}
+
+fn main() {}
+// error: mismatched types: expected `i32`, found `&i32`
+// note: expected because of the function's return type
+// help: copy the value out of the reference: `*x`

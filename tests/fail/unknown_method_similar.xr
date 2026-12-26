@@ -1,0 +1,6 @@
+fn main() {
+    let mut s = String.from("a")
+    s.push_st("b")
+}
+// error: no method named `push_st` found for type `String`
+// help: a method with a similar name exists: `push_str`

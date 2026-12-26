@@ -1,0 +1,10 @@
+fn main() {
+    let mut x = 5
+    let r = &mut x
+    let y = &x
+    *r = 6
+    println(*y)
+}
+// error: cannot borrow `x` because it is mutably borrowed
+// note: mutable borrow of `x` created here
+// note: the mutable borrow is used later here, through `r`

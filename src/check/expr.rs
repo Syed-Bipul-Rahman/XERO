@@ -8,7 +8,9 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::types::{match_template, AdtId, DynBase, DynTy, FloatTy, IntTy, Ty};
 use crate::xir::{self, BindMode, ExprKind as K, LocalId, Pat, Place, UseKind};
 
-const FUTURE_DROPPED: &str = "this future is dropped without running: futures do nothing until polled; `.await` it, or run it with `task.block_on`";
+const FUTURE_DROPPED: &str = "this future is dropped without running";
+const FUTURE_DROPPED_HELP: &str =
+    "futures do nothing until polled; `.await` it, or run it with `task.block_on`";
 
 pub type X = xir::Expr;
 
@@ -315,7 +317,10 @@ fn check_fn_inner(
         (body, t)
     } else {
         let body = cx.block(body_ast, Some(&ret_ty));
-        let body = body.and_then(|b| cx.coerce(b, &ret_ty, body_ast.span));
+        let body = body.and_then(|b| {
+            cx.coerce(b, &ret_ty, body_ast.span)
+                .map_err(|d| return_type_note(d, &decl))
+        });
         *pending_out = cx.pending.take();
         (body?, ret_ty)
     };
@@ -334,6 +339,21 @@ fn check_fn_inner(
         },
         closures,
     ))
+}
+
+/// A function's result has the wrong type: point at the declared return
+/// type too (or say there is none).
+fn return_type_note(d: Diagnostic, decl: &ast::FnDecl) -> Diagnostic {
+    if !d.message.starts_with("mismatched types") || !d.notes.is_empty() {
+        return d;
+    }
+    match &decl.ret {
+        Some(r) => d.note(r.span, "expected because of the function's return type"),
+        None => d.note(
+            decl.name.span,
+            "this function has no return type, so its body must not produce a value",
+        ),
+    }
 }
 
 /// The body of an `async fn` instance: checked like any function, then its
@@ -381,7 +401,10 @@ fn check_async_body(
     if !was_busy {
         cx.ck.frame_busy.remove(&frame);
     }
-    let body = body.and_then(|b| cx.coerce(b, &ret_ty, body_ast.span));
+    let body = body.and_then(|b| {
+        cx.coerce(b, &ret_ty, body_ast.span)
+            .map_err(|d| return_type_note(d, decl))
+    });
     *pending_out = cx.pending.take();
     let body = body?;
     let bs = body.span;
@@ -459,10 +482,15 @@ impl<'a> FnCx<'a> {
     /// `{ let f = fut; loop { match poll(&mut f, cx) { Ready(v) => break v, Pending => suspend } } }`
     fn await_expr(&mut self, inner: &ast::Expr, span: Span) -> Result<X> {
         let Some(actx) = self.async_cx.clone() else {
-            return self.err(
+            let d = Diagnostic::new(
                 span,
                 "`.await` is only allowed inside an `async fn` or an `async { }` block",
             );
+            return Err(if self.captures.is_some() {
+                d.help("a closure cannot wait; return an `async { ... }` block from it instead")
+            } else {
+                d.help("make this function an `async fn`, or run the future to completion with `task.block_on(...)` (from `std.task`)")
+            });
         };
         let fut = self.expr(inner, None)?;
         let fty = fut.ty.clone();
@@ -564,6 +592,143 @@ impl<'a> FnCx<'a> {
     }
 
     // ------------------------------------------------------------- helpers
+
+    /// Struct `aid` has no field `name`: suggest a similar one, or list them.
+    pub fn no_field(&self, span: Span, aid: super::AdtId, name: &str) -> Diagnostic {
+        let a = &self.ck.adts[aid as usize];
+        let d = Diagnostic::new(span, format!("struct `{}` has no field `{name}`", a.name));
+        let fields = a.field_names();
+        if let Some(f) = super::suggest::similar(name, fields.iter().map(|f| f.as_str())) {
+            return d.help(format!("a field with a similar name exists: `{f}`"));
+        }
+        match fields.len() {
+            0 => d.help(format!("`{}` has no fields", a.name)),
+            1..=8 => d.help(format!(
+                "the fields of `{}` are {}",
+                a.name,
+                fields
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            _ => d,
+        }
+    }
+
+    /// No method `name` on `ty` (or on what it dereferences to, `tried`):
+    /// suggest a similar method or field.
+    fn no_method(&self, span: Span, ty: &Ty, tried: &[Ty], name: &str) -> Diagnostic {
+        let d = Diagnostic::new(
+            span,
+            format!("no method named `{name}` found for type `{}`", self.ts(ty)),
+        );
+        let mut names: Vec<String> = Vec::new();
+        for t in std::iter::once(ty.deref_all()).chain(tried.iter().map(|t| t.deref_all())) {
+            for m in self.ck.members_of(t) {
+                if m.on_value && (m.public || self.ck.modules[self.module as usize].is_std) {
+                    names.push(m.name);
+                }
+            }
+        }
+        // names other languages use
+        const ALIASES: &[(&str, &str)] = &[
+            ("length", "len"),
+            ("lenght", "len"),
+            ("size", "len"),
+            ("count", "len"),
+            ("append", "push"),
+            ("add", "push"),
+            ("push_back", "push"),
+            ("pop_back", "pop"),
+            ("toString", "to_string"),
+            ("substr", "slice"),
+            ("isEmpty", "is_empty"),
+            ("empty", "is_empty"),
+        ];
+        let has = |n: &str| names.iter().any(|m| m == n);
+        let alias = ALIASES
+            .iter()
+            .find(|(from, to)| *from == name && has(to))
+            .map(|(_, to)| *to);
+        match alias.or_else(|| super::suggest::similar(name, names.iter().map(|n| n.as_str()))) {
+            Some(m) => d.help(format!("a method with a similar name exists: `{m}`")),
+            None => d,
+        }
+    }
+
+    /// `name` is not in scope: suggest a similar local or item, or an import.
+    pub fn unknown_name(&self, span: Span, msg: String, name: &str) -> Diagnostic {
+        let locals: Vec<&str> = self
+            .scopes
+            .iter()
+            .flat_map(|s| s.names.iter().map(|(n, _)| n.as_str()))
+            .collect();
+        let d = Diagnostic::new(span, msg);
+        match self
+            .ck
+            .unknown_name_help(name, super::suggest::StdKind::Value, &locals, self.module)
+        {
+            Some(h) => d.help(h),
+            None => d,
+        }
+    }
+
+    /// "cannot infer generic argument #N": name the parameter and say how to
+    /// give it.
+    fn explain_infer(&self, d: Diagnostic, fid: FnId, n_impl: usize) -> Diagnostic {
+        let Some(i) = d
+            .message
+            .strip_prefix("cannot infer generic argument #")
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .map(|n| n - 1)
+        else {
+            return d;
+        };
+        let f = &self.ck.fns[fid as usize];
+        let fname = &f.decl.name.name;
+        if i < n_impl {
+            let super::FnOwner::Impl(iid) = f.owner else {
+                return d;
+            };
+            let im = &self.ck.impls[iid as usize];
+            let Some(g) = im.generics.get(i) else {
+                return d;
+            };
+            let tname = match &im.self_ty {
+                Ty::Adt(id, _) => self.ck.adts[*id as usize].name.clone(),
+                t => self.ts(t),
+            };
+            Diagnostic::new(
+                d.span,
+                format!("cannot infer the type `{}` of `{tname}` in this call to `{fname}`", g.name.name),
+            )
+            .help(format!(
+                "say which type it is, in the call (`{tname}<i32>.{fname}(...)`) or on the variable it goes to (`let x: {tname}<i32> = ...`)"
+            ))
+        } else {
+            let Some(g) = f.decl.generics.params.get(i - n_impl) else {
+                return d;
+            };
+            Diagnostic::new(
+                d.span,
+                format!("cannot infer the type `{}` in this call to `{fname}`", g.name.name),
+            )
+            .help(format!(
+                "say which type it is, in the call (`{fname}<i32>(...)`) or on the variable it goes to"
+            ))
+        }
+    }
+
+    /// `function `f` takes 2 arguments, but 1 was given`
+    pub fn arg_count_msg(what: &str, want: usize, got: usize) -> String {
+        format!(
+            "{what} takes {want} argument{}, but {got} {} given",
+            if want == 1 { "" } else { "s" },
+            if got == 1 { "was" } else { "were" }
+        )
+    }
 
     pub fn err<T>(&self, span: Span, msg: impl Into<String>) -> Result<T> {
         Err(Diagnostic::new(span, msg))
@@ -910,7 +1075,7 @@ impl<'a> FnCx<'a> {
                     None => break,
                 }
             }
-            return self.err(at.span, FUTURE_DROPPED);
+            return Err(Diagnostic::new(at.span, FUTURE_DROPPED).help(FUTURE_DROPPED_HELP));
         }
         if expected.is_unit() {
             // value in statement context: evaluate and discard
@@ -925,14 +1090,117 @@ impl<'a> FnCx<'a> {
         if let (Ty::Closure(_), Ty::FnPtr(..)) = (&v.ty, expected) {
             return self.err(span, format!("this closure captures variables, so it cannot be used as the plain function pointer `{}`; take a generic `F: Fn(...)` instead", self.ts(expected)));
         }
-        self.err(
+        Err(self.mismatch(expected, &v, span))
+    }
+
+    /// `mismatched types: expected .., found ..`, at the expression that has
+    /// the wrong type (a block's last expression), with a suggested fix.
+    fn mismatch(&self, expected: &Ty, v: &X, span: Span) -> Diagnostic {
+        let mut at = v;
+        while let K::Block(b) = &at.kind {
+            match &b.tail {
+                Some(t) => at = t,
+                None => break,
+            }
+        }
+        let span = if std::ptr::eq(at, v) { span } else { at.span };
+        let found = &at.ty;
+        let d = Diagnostic::new(
             span,
             format!(
                 "mismatched types: expected `{}`, found `{}`",
                 self.ts(expected),
-                self.ts(&v.ty)
+                self.ts(found)
             ),
-        )
+        );
+        let code = self.ck.snippet(span);
+        let quote = |f: &dyn Fn(&str) -> String, general: &str| match code {
+            Some(c) => format!("{general}: `{}`", f(c)),
+            None => general.to_string(),
+        };
+        let paren = |c: &str| {
+            if c.chars()
+                .all(|ch| ch.is_alphanumeric() || "_.()".contains(ch))
+            {
+                c.to_string()
+            } else {
+                format!("({c})")
+            }
+        };
+        let is_string =
+            |t: &Ty| matches!(t, Ty::Adt(id, _) if self.ck.adts[*id as usize].name == "String");
+        let adt_named = |t: &Ty, n: &str| match t {
+            Ty::Adt(id, args) if self.ck.adts[*id as usize].name == n => Some(args.clone()),
+            _ => None,
+        };
+        let help = match (found, expected) {
+            (f, _) if f.is_unit() && matches!(&at.kind, K::Block(b) if b.tail.is_none()) => {
+                Some(format!(
+                    "the block has no value at its end; end it with an expression of type `{}`",
+                    self.ts(expected)
+                ))
+            }
+            (f, want) if adt_named(f, "Option").is_some_and(|a| a.first() == Some(want)) => {
+                Some(
+                    "it may be `None`: handle that with `match`, or use `.unwrap_or(default)`, or `.unwrap()` (which panics on `None`)"
+                        .to_string(),
+                )
+            }
+            (f, want) if adt_named(f, "Result").is_some_and(|a| a.first() == Some(want)) => {
+                Some(quote(
+                    &|c| format!("try {c}"),
+                    "it may be an error: pass the error on to the caller with `try`, or handle it with `match` or `.unwrap()`",
+                ))
+            }
+            (Ty::Ref(a, false), Ty::Ref(b, true)) if a == b => Some(quote(
+                &|c| match c.strip_prefix('&') {
+                    Some(rest) => format!("&mut {}", rest.trim_start()),
+                    None => format!("&mut *{c}"),
+                },
+                "a mutable reference is needed; borrow with `&mut` (the borrowed variable must be `let mut`)",
+            )),
+            (have, want) if adt_named(want, "Option").is_some_and(|a| a.first() == Some(have)) => {
+                Some(quote(&|c| format!("Some({c})"), "wrap it in `Some`"))
+            }
+            (have, want) if adt_named(want, "Result").is_some_and(|a| a.first() == Some(have)) => {
+                Some(quote(&|c| format!("Ok({c})"), "wrap it in `Ok`"))
+            }
+            (Ty::Frame(id), want) if self.ck.frames[*id as usize].output == *want => Some(quote(
+                &|c| format!("{}.await", paren(c)),
+                "this is a future, which does nothing until it is awaited; add `.await` to get its result",
+            )),
+            (Ty::Ref(s, false), want) if **s == Ty::Str && is_string(want) => Some(quote(
+                &|c| format!("String.from({c})"),
+                "make an owned `String` from it",
+            )),
+            (have, Ty::Ref(want, m)) if **want == *have || (**want == Ty::Str && is_string(have)) => {
+                let amp = if *m { "&mut " } else { "&" };
+                Some(quote(&|c| format!("{amp}{c}"), "borrow it instead"))
+            }
+            (Ty::Ref(have, _), want) if **have == *want && self.ck.is_copy(want) => {
+                Some(quote(&|c| format!("*{c}"), "copy the value out of the reference"))
+            }
+            (Ty::Ref(have, _), want) if **have == *want => Some(quote(
+                &|c| format!("{}.clone()", paren(c)),
+                "clone the value it refers to, if its type implements `Clone`",
+            )),
+            (Ty::Int(_) | Ty::Float(_), Ty::Int(_) | Ty::Float(_)) => {
+                let t = self.ts(expected);
+                Some(quote(
+                    &|c| format!("{} as {t}", paren(c)),
+                    "convert it with `as`",
+                ))
+            }
+            (Ty::Int(_), Ty::Bool) => Some(quote(
+                &|c| format!("{c} != 0"),
+                "there are no implicit conversions to `bool`; compare instead",
+            )),
+            _ => None,
+        };
+        match help {
+            Some(h) => d.help(h),
+            None => d,
+        }
     }
 
     /// The vtable that makes an `S` a `d` (checking that it can be one):
@@ -945,13 +1213,21 @@ impl<'a> FnCx<'a> {
                     Ty::Closure(_) => "this closure".to_string(),
                     _ => format!("`{}`", self.ts(s)),
                 };
-                return self.err(
+                let (why, help) = match why.find("; if `") {
+                    Some(i) => (why[..i].to_string(), Some(why[i + 2..].to_string())),
+                    None => (why, None),
+                };
+                let d = Diagnostic::new(
                     span,
                     format!(
                         "{what} is not `{tr}`, so it cannot become `{}`: {why}",
                         self.ts(target)
                     ),
                 );
+                return Err(match help {
+                    Some(h) => d.help(h),
+                    None => d,
+                });
             }
         }
         match &d.base {
@@ -1080,12 +1356,7 @@ impl<'a> FnCx<'a> {
         if ps.len() != args.len() {
             return self.err(
                 span,
-                format!(
-                    "method `{}` takes {} argument(s), but {} were given",
-                    name.name,
-                    ps.len(),
-                    args.len()
-                ),
+                Self::arg_count_msg(&format!("method `{}`", name.name), ps.len(), args.len()),
             );
         }
         // the receiver, evaluated once
@@ -1311,7 +1582,9 @@ impl<'a> FnCx<'a> {
                         self.expr(e, None)?
                     };
                     if matches!(v.ty, Ty::Frame(_)) {
-                        return self.err(v.span, FUTURE_DROPPED);
+                        return Err(
+                            Diagnostic::new(v.span, FUTURE_DROPPED).help(FUTURE_DROPPED_HELP)
+                        );
                     }
                     let v = if stmt_ctx && !v.ty.is_unit() && !v.ty.is_never() {
                         self.coerce(v, &Ty::unit(), e.span)?
@@ -1752,13 +2025,22 @@ impl<'a> FnCx<'a> {
                     Some(v) if rt.is_unit() => {
                         let r = self.expr(v, Some(&rt))?;
                         if !r.ty.is_unit() && !r.ty.is_never() {
-                            return self.err(
+                            let d = Diagnostic::new(
                                 v.span,
                                 format!(
                                     "mismatched types: expected `()`, found `{}`",
                                     self.ts(&r.ty)
                                 ),
                             );
+                            let in_fn = self.async_cx.is_none() && self.captures.is_none();
+                            return Err(if in_fn {
+                                d.help(format!(
+                                    "this function has no return type; to return the value, declare one: `-> {}`",
+                                    self.ts(&r.ty)
+                                ))
+                            } else {
+                                d
+                            });
                         }
                         Some(self.coerce(r, &rt, v.span)?)
                     }
@@ -1889,13 +2171,43 @@ impl<'a> FnCx<'a> {
         let Ty::Int(it) = ty else { unreachable!() };
         let (lo, hi) = it.range(self.ck.target.ptr_bits);
         if v < lo || v > hi {
-            return self.err(
+            let d = Diagnostic::new(
                 span,
                 format!(
                     "integer literal {v} is out of range for `{}` ({lo}..={hi})",
                     it.name()
                 ),
             );
+            // the smallest type that holds it, of the same signedness if it can
+            let pb = self.ck.target.ptr_bits;
+            let order = [
+                IntTy::I8,
+                IntTy::I16,
+                IntTy::I32,
+                IntTy::I64,
+                IntTy::U8,
+                IntTy::U16,
+                IntTy::U32,
+                IntTy::U64,
+            ];
+            let fits = |t: &IntTy| {
+                let (l, h) = t.range(pb);
+                l <= v && v <= h
+            };
+            let wider = order
+                .iter()
+                .filter(|t| t.signed() == (it.signed() || v < 0) && t.bits(pb) >= it.bits(pb))
+                .find(|t| fits(t))
+                .or_else(|| order.iter().find(|t| fits(t)));
+            return Err(match wider {
+                Some(w) if v < 0 && !it.signed() => d.help(format!(
+                    "`{}` cannot be negative; use a signed type such as `{}`",
+                    it.name(),
+                    w.name()
+                )),
+                Some(w) => d.help(format!("use a wider type such as `{}`", w.name())),
+                None => d,
+            });
         }
         Ok(x(K::Int(v), ty, span))
     }
@@ -1969,11 +2281,7 @@ impl<'a> FnCx<'a> {
                                     ),
                                 );
                             }
-                            let an = self.ck.adts[*aid as usize].name.clone();
-                            return self.err(
-                                name.span,
-                                format!("struct `{an}` has no field `{}`", name.name),
-                            );
+                            return Err(self.no_field(name.span, *aid, &name.name));
                         };
                         let a = &self.ck.adts[*aid as usize];
                         if let super::AdtKind::Struct(fs) = &a.kind {
@@ -2491,15 +2799,17 @@ impl<'a> FnCx<'a> {
                 if !targs.is_empty() && self.lookup_local(&id.name).is_some() {
                     // `a < b >` read as `a<b>` (only functions and types take
                     // type arguments)
-                    return self.err(
+                    return Err(Diagnostic::new(
                         span,
-                        format!("`{}` is a variable, so it takes no type arguments (comparison operators cannot be chained; use `&&`)", id.name),
-                    );
+                        format!("`{}` is a variable, so it takes no type arguments", id.name),
+                    )
+                    .help("comparison operators cannot be chained: write `a < b && b > c`"));
                 }
-                return self.err(
+                return Err(self.unknown_name(
                     span,
                     format!("cannot find value `{}` in this scope", id.name),
-                );
+                    &id.name,
+                ));
             }
             return self.err(span, "expected a value");
         };
@@ -2722,10 +3032,7 @@ impl<'a> FnCx<'a> {
         let mut ordered: Vec<Option<&ast::Expr>> = vec![None; decls.len()];
         for (name, v) in fields {
             let Some(i) = decls.iter().position(|d| d.name.name == name.name) else {
-                return self.err(
-                    name.span,
-                    format!("struct `{}` has no field `{}`", a.name, name.name),
-                );
+                return Err(self.no_field(name.span, aid, &name.name));
             };
             self.ck.record_ref(name.span, decls[i].name.span);
             if ordered[i].is_some() {
@@ -2746,7 +3053,8 @@ impl<'a> FnCx<'a> {
             return self.err(
                 span,
                 format!(
-                    "missing field(s) {} in initializer of `{}`",
+                    "missing field{} {} in initializer of `{}`",
+                    if missing.len() == 1 { "" } else { "s" },
                     missing.join(", "),
                     a.name
                 ),
@@ -2940,10 +3248,11 @@ impl<'a> FnCx<'a> {
                 if self.lookup_local(&id.name).is_some() || self.is_capture(&id.name) {
                     return self.call_value(callee, args, span);
                 }
-                return self.err(
+                return Err(self.unknown_name(
                     callee.span,
                     format!("cannot find function `{}` in this scope", id.name),
-                );
+                    &id.name,
+                ));
             }
             return self.call_value(callee, args, span);
         };
@@ -3174,14 +3483,24 @@ impl<'a> FnCx<'a> {
         let (params, ret, n_impl, n_fn) = self.signature(fid, trait_self.clone())?;
         let n_args = pre.len() + args.len();
         if (!variadic && n_args != params.len()) || (variadic && n_args < params.len()) {
-            return self.err(
-                span,
-                format!(
-                    "function `{fname}` takes {} argument(s), but {} were given",
-                    params.len(),
-                    n_args
-                ),
-            );
+            let decl = &self.ck.fns[fid as usize].decl;
+            let is_method = decl.self_param.is_some() && !pre.is_empty();
+            let (what, want, got) = if is_method {
+                (
+                    format!("method `{fname}`"),
+                    params.len() - pre.len(),
+                    args.len(),
+                )
+            } else {
+                (format!("function `{fname}`"), params.len(), n_args)
+            };
+            let msg = if variadic {
+                Self::arg_count_msg(&what, want, got).replacen(" argument", " or more argument", 1)
+            } else {
+                Self::arg_count_msg(&what, want, got)
+            };
+            return Err(Diagnostic::new(span, msg)
+                .note(decl.name.span, format!("`{fname}` is defined here")));
         }
         if !targs.is_empty() && targs.len() != n_fn {
             return self.err(
@@ -3207,16 +3526,18 @@ impl<'a> FnCx<'a> {
             (args, &[][..])
         };
         self.arg_hints = self.fn_bound_hints(fid, &params, n_impl, trait_self.clone());
-        let (mut xs, slots) = self.infer_args(
-            n_impl + n_fn,
-            slots,
-            &params,
-            &ret,
-            pre,
-            fixed_args,
-            expected,
-            span,
-        )?;
+        let (mut xs, slots) = self
+            .infer_args(
+                n_impl + n_fn,
+                slots,
+                &params,
+                &ret,
+                pre,
+                fixed_args,
+                expected,
+                span,
+            )
+            .map_err(|d| self.explain_infer(d, fid, n_impl))?;
         for a in extra {
             let v = self.expr(a, None)?;
             let v = match &v.ty {
@@ -3744,6 +4065,7 @@ impl<'a> FnCx<'a> {
                 return self.dyn_call(r, tid, name, args, span);
             }
         }
+        let orig_recv_ty = recv_ty.clone();
         // methods of a `Deref` target: `string.trim()` (str), `boxed.area()`
         for _ in 0..8 {
             if self.method_on_refs(&recv_ty, &name.name) {
@@ -3848,14 +4170,18 @@ impl<'a> FnCx<'a> {
             if let Some(d) = self.ck.unmet_method_bound(&bare, &name.name, name.span) {
                 return Err(d);
             }
-            return self.err(
-                name.span,
-                format!(
-                    "no method named `{}` found for type `{}`",
-                    name.name,
-                    self.ts(&recv_ty)
-                ),
-            );
+            let mut chain = Vec::new();
+            let mut t = orig_recv_ty.deref_all().clone();
+            while chain.len() < 8 {
+                match self.deref_target(&t, span) {
+                    Some(n) => {
+                        t = n.deref_all().clone();
+                        chain.push(n);
+                    }
+                    None => break,
+                }
+            }
+            return Err(self.no_method(name.span, orig_recv_ty.deref_all(), &chain, &name.name));
         };
         let decl = &self.ck.fns[fid as usize].decl;
         let Some((kind, _, _)) = decl.self_param else {
@@ -3970,13 +4296,7 @@ impl<'a> FnCx<'a> {
         let usize_t = Ty::Int(IntTy::Usize);
         let want = |cx: &Self, n: usize| -> Result<()> {
             if args.len() != n {
-                return cx.err(
-                    span,
-                    format!(
-                        "this intrinsic takes {n} argument(s), but {} were given",
-                        args.len()
-                    ),
-                );
+                return cx.err(span, Self::arg_count_msg("this intrinsic", n, args.len()));
             }
             Ok(())
         };
@@ -4620,7 +4940,11 @@ impl<'a> FnCx<'a> {
             if let Some(ta) = &targs {
                 if ta[0] != *self_ty {
                     let rn = self.ts(&ta[0]);
-                    return self.err(span, format!("operator `{symbol}` is not defined for `{tn}` {symbol} `{rn}`; implement `{trait_name}<{rn}>` for `{tn}`"));
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("operator `{symbol}` is not defined for `{tn}` {symbol} `{rn}`"),
+                    )
+                    .help(format!("implement `{trait_name}<{rn}>` for `{tn}`")));
                 }
             }
             let sig = match trait_name {
@@ -4629,7 +4953,7 @@ impl<'a> FnCx<'a> {
                 "Neg" => format!("fn neg(self) -> {tn}"),
                 _ => format!("fn {method}(self, other: {tn}) -> {tn}"),
             };
-            return self.err(span, format!("operator `{symbol}` is not defined for `{tn}`; implement `{trait_name}` for it:  impl {trait_name} for {tn} {{ {sig} {{ ... }} }}"));
+            return Err(Diagnostic::new(span, format!("operator `{symbol}` is not defined for `{tn}`")).help(format!("implement `{trait_name}` for it: `impl {trait_name} for {tn} {{ {sig} {{ ... }} }}`")));
         };
         if let Some(&fid) = self.ck.impls[iid as usize].methods.get(method) {
             return self.invoke(
@@ -5697,7 +6021,7 @@ impl<'a> FnCx<'a> {
                 a.body.ty = ty.clone();
             }
         }
-        super::exhaust::check(self.ck, &sty, &out, span)?;
+        super::exhaust::check(self.ck, &sty, &out, scrut.span)?;
         self.check_match_moves(&p, &out, span)?;
         Ok(self.with_pre(pre, x(K::Match(p, out), ty, span)))
     }
@@ -5770,12 +6094,17 @@ impl<'a> FnCx<'a> {
         if self.async_cx.is_some() {
             return Err(self.async_block_needs_type(span, what));
         }
-        let msg = if closure {
-            format!("to use `{what}` in a closure, give it a return type: `|x: i32| -> {example} {{ ... }}`")
+        Err(if closure {
+            Diagnostic::new(span, format!("`{what}` in a closure needs its return type")).help(
+                format!("give the closure a return type: `|x: i32| -> {example} {{ ... }}`"),
+            )
         } else {
-            format!("`{what}` is not allowed in a function returning `impl Trait`; make the value the block's final expression")
-        };
-        self.err(span, msg)
+            Diagnostic::new(
+                span,
+                format!("`{what}` is not allowed in a function returning `impl Trait`"),
+            )
+            .help("make the value the block's final expression")
+        })
     }
 
     /// `return`, `try` or `throw` in an `async` block without a declared
@@ -5783,8 +6112,9 @@ impl<'a> FnCx<'a> {
     fn async_block_needs_type(&self, span: Span, what: &str) -> Diagnostic {
         Diagnostic::new(
             span,
-            format!("to use `{what}` in an `async` block, give the block a result type: `async -> Result<i32, Error> {{ ... }}`"),
+            format!("`{what}` in an `async` block needs the block's result type"),
         )
+        .help("give the block a result type: `async -> Result<i32, Error> { ... }`")
     }
 
     /// `try e`: unwrap `Ok`/`Some` or return the `Err`/`None` early.
