@@ -519,7 +519,7 @@ impl<'a> Ck<'a> {
 
     /// Matches the code generator's rule for keeping the other fields.
     fn partial_ok(&self, l: LocalId) -> bool {
-        self.f.async_frame.is_none() && self.ck.partial_move_ok(&self.f.locals[l as usize].ty)
+        self.ck.partial_move_ok(&self.f.locals[l as usize].ty)
     }
 
     fn field_name(&self, l: LocalId, i: u32) -> String {

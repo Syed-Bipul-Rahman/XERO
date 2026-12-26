@@ -1,3 +1,11 @@
+## Unreleased
+
+* Adds `dyn Trait + Send` and `+ Sync`, and closures as trait objects (`Box<dyn Fn(i32) -> i32>`, `Box<dyn FnOnce() + Send>`): a job queue of boxed closures can now feed worker threads.
+* Changes how a future is judged `Send`/`Sync`: by everything it keeps across an `.await`, not only by its arguments.
+* Adds `async -> T { ... }` blocks, in which `try`, `throw` and `return` work.
+* Adds moving struct fields one at a time inside `async fn`s.
+* Adds associated constants as array lengths: `[u8; Self.SIZE]`, `[T; Buf.N]`.
+
 ## 0.10.0
 
 * Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.

@@ -821,7 +821,12 @@ impl Parser {
             }
             Tok::Ident(name) if name == "dyn" && matches!(self.peek_at(1), Tok::Ident(_)) => {
                 self.bump();
-                TypeKind::Dyn(Box::new(self.ty()?))
+                // `dyn Shape + Send`: the `+` binds as in `impl A + B`
+                let mut bounds = vec![self.ty()?];
+                while self.eat(&Tok::Plus) {
+                    bounds.push(self.ty()?);
+                }
+                TypeKind::Dyn(bounds)
             }
             Tok::Ident(name)
                 if (name == "Fn" || name == "FnMut" || name == "FnOnce")
@@ -1654,14 +1659,20 @@ impl Parser {
                 ExprKind::Spawn(is_move, self.block()?)
             }
             Tok::Kw(Kw::Async) => {
-                // `async { ... }`, `async move { ... }`: a future
+                // `async { ... }`, `async move { ... }`: a future;
+                // `async -> T { ... }` declares its result type
                 self.bump();
                 let is_move = self.eat_kw(Kw::Move);
+                let ret = if self.eat(&Tok::Arrow) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 let b = self.block()?;
                 let bspan = b.span;
                 ExprKind::Closure(Box::new(ClosureExpr {
                     params: Vec::new(),
-                    ret: None,
+                    ret,
                     body: Expr {
                         kind: ExprKind::Block(b),
                         span: bspan,

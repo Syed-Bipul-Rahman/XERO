@@ -17,7 +17,7 @@ use super::expr::{x, FnCx, Scope, X};
 use super::{ClosureDef, FnId, FnKey, FnOwner};
 use crate::ast::{self, ExprKind as E, PatKind};
 use crate::diag::{Diagnostic, Result, Span};
-use crate::types::{match_template, Ty};
+use crate::types::{match_template, DynBase, Ty};
 use crate::xir::{self, ExprKind as K, LocalId, Place, UseKind};
 
 /// A captured variable, as seen from inside the closure body.
@@ -381,7 +381,7 @@ impl FnCx<'_> {
         let n_params = params.len();
         let overflow_checks =
             self.ck.overflow_checks && !self.ck.modules[self.module as usize].is_std;
-        self.pending_funcs.push(xir::Func {
+        let func = xir::Func {
             name: fn_name,
             params,
             ret,
@@ -391,7 +391,11 @@ impl FnCx<'_> {
             span,
             async_frame,
             overflow_checks,
-        });
+        };
+        if let Some((frame, _)) = async_frame {
+            self.ck.set_frame_held(frame, &func);
+        }
+        self.pending_funcs.push(func);
 
         // the closure value: its captured references or values
         let mut vals = Vec::new();
@@ -555,7 +559,7 @@ impl FnCx<'_> {
             );
             inner.async_cx = Some(super::expr::AsyncCx {
                 cx,
-                poll_ty: Ty::Adt(poll_id, vec![Ty::unit()]),
+                poll_ty: Ty::Adt(poll_id, vec![ret.clone().unwrap_or(Ty::unit())]),
                 next_state: 1,
             });
             self.async_block_cx = Some(cx);
@@ -579,6 +583,39 @@ impl FnCx<'_> {
     /// Call a value: a closure or a function pointer.
     pub fn call_place(&mut self, p: Place, t: Ty, args: &[ast::Expr], span: Span) -> Result<X> {
         let (p, t) = self.autoderef(p, t, span);
+        // `Box<dyn Fn(A) -> R>`
+        if let Ty::Adt(aid, targs) = &t {
+            if let (Some(Ty::Dyn(d)), "Box") =
+                (targs.first(), self.ck.adts[*aid as usize].name.as_str())
+            {
+                if let DynBase::Fn(kind, ps, r) = &d.base {
+                    let (kind, ps, r) = (*kind, ps.clone(), r.clone());
+                    let dyn_ty = Ty::Dyn(d.clone());
+                    if kind == 2 {
+                        let b = self.use_place(p, t.clone(), span);
+                        return self.call_boxed_once(b, dyn_ty, &ps, r, args, span);
+                    }
+                    // the box's contents: `*box.ptr`
+                    let ptr_ty = Ty::Ptr(Box::new(dyn_ty.clone()));
+                    let f = x(
+                        K::Use(Place::Field(Box::new(p), 0), UseKind::Copy),
+                        ptr_ty,
+                        span,
+                    );
+                    let inner = Place::Deref(Box::new(f));
+                    return self.call_dyn_fn(inner, dyn_ty, kind, &ps, r, args, span);
+                }
+            }
+        }
+        if let Ty::Dyn(d) = &t {
+            if let DynBase::Fn(kind, ps, r) = &d.base {
+                let (kind, ps, r) = (*kind, ps.clone(), r.clone());
+                if kind == 2 {
+                    return self.err(span, format!("a `{}` can only be called by value, which consumes it: keep it in a `Box`", self.ts(&t)));
+                }
+                return self.call_dyn_fn(p, t.clone(), kind, &ps, r, args, span);
+            }
+        }
         match t.clone() {
             Ty::Closure(cid) => {
                 let def = self.ck.closures[cid as usize].clone();
@@ -634,6 +671,166 @@ impl FnCx<'_> {
                 format!("`{}` is not a function or closure", self.ts(&other)),
             ),
         }
+    }
+
+    /// The arguments of a call through a `dyn Fn` type, checked.
+    fn dyn_fn_args(&mut self, ps: &[Ty], args: &[ast::Expr], span: Span) -> Result<Vec<X>> {
+        if args.len() != ps.len() {
+            return self.err(
+                span,
+                format!(
+                    "this closure takes {} argument(s), but {} were given",
+                    ps.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut xs = Vec::new();
+        for (a, pt) in args.iter().zip(ps) {
+            xs.push(self.expr_as(a, pt)?);
+        }
+        Ok(xs)
+    }
+
+    /// The call shim of a `dyn Fn` fat pointer `fat` (a reference or a raw
+    /// pointer), and its data pointer.
+    fn dyn_fn_parts(&mut self, fat: X, ps: &[Ty], r: &Ty, span: Span) -> (X, X) {
+        let data_ty = Ty::Ptr(Box::new(Ty::unit()));
+        let data = x(
+            K::Intrinsic(xir::Intrinsic::DataPtr, vec![fat.clone()]),
+            data_ty.clone(),
+            span,
+        );
+        let mut fps = vec![data_ty];
+        fps.extend(ps.iter().cloned());
+        let f = x(
+            K::Intrinsic(xir::Intrinsic::DynMethod(0), vec![fat]),
+            Ty::FnPtr(fps, Box::new(r.clone())),
+            span,
+        );
+        (f, data)
+    }
+
+    /// Calling a `dyn Fn` / `dyn FnMut` in place `p`, through its vtable.
+    #[allow(clippy::too_many_arguments)]
+    fn call_dyn_fn(
+        &mut self,
+        p: Place,
+        dyn_ty: Ty,
+        kind: u8,
+        ps: &[Ty],
+        r: Ty,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<X> {
+        let m = kind == 1;
+        let p = if m {
+            let p = self.mut_place(p)?;
+            self.note_mut(&p);
+            p
+        } else {
+            p
+        };
+        let rty = Ty::reference(dyn_ty, m);
+        let recv = x(K::Borrow(p, m), rty.clone(), span);
+        let tmp = self.synthetic("dyn", rty.clone(), span);
+        let use_r = x(K::Use(Place::Local(tmp), UseKind::Copy), rty.clone(), span);
+        let use_r = if m {
+            // reborrow, so the `&mut dyn` local is not moved
+            let Ty::Ref(inner, _) = rty.clone() else {
+                unreachable!()
+            };
+            x(
+                K::Borrow(Place::Deref(Box::new(use_r)), true),
+                Ty::reference(*inner, true),
+                span,
+            )
+        } else {
+            use_r
+        };
+        let (f, data) = self.dyn_fn_parts(use_r, ps, &r, span);
+        let mut xs = vec![data];
+        xs.extend(self.dyn_fn_args(ps, args, span)?);
+        let call = x(K::CallPtr(Box::new(f), xs), r.clone(), span);
+        Ok(x(
+            K::Block(xir::Block {
+                stmts: vec![xir::Stmt::Let(tmp, recv)],
+                tail: Some(Box::new(call)),
+                scope: vec![tmp],
+            }),
+            r,
+            span,
+        ))
+    }
+
+    /// Calling a `Box<dyn FnOnce(A) -> R>` (`b`) consumes it: the shim moves
+    /// the closure out of the box, and the box is then freed without
+    /// dropping its contents.
+    fn call_boxed_once(
+        &mut self,
+        b: X,
+        dyn_ty: Ty,
+        ps: &[Ty],
+        r: Ty,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<X> {
+        let bty = b.ty.clone();
+        let Some(free) = self.ck.find_module("std.mem").and_then(|m| {
+            match self.ck.modules[m as usize]
+                .scope
+                .get("free_moved_box")
+                .map(|b| b.def)
+            {
+                Some(super::Def::Fn(f)) => Some(f),
+                _ => None,
+            }
+        }) else {
+            return self.err(span, "calling a `Box<dyn FnOnce()>` needs `std.mem`");
+        };
+        let free = self.ck.instance(FnKey {
+            fid: free,
+            targs: vec![dyn_ty.clone()],
+            self_ty: None,
+        });
+        let bl = self.new_local("box#call", bty.clone(), false, span, true);
+        let ptr_ty = Ty::Ptr(Box::new(dyn_ty));
+        let fat = x(
+            K::Use(Place::Field(Box::new(Place::Local(bl)), 0), UseKind::Copy),
+            ptr_ty,
+            span,
+        );
+        let (f, data) = self.dyn_fn_parts(fat, ps, &r, span);
+        let mut xs = vec![data];
+        xs.extend(self.dyn_fn_args(ps, args, span)?);
+        let rl = self.new_local("ret#call", r.clone(), false, span, true);
+        let call = x(K::CallPtr(Box::new(f), xs), r.clone(), span);
+        let freed = x(
+            K::Call(
+                free,
+                vec![x(K::Use(Place::Local(bl), UseKind::Move), bty, span)],
+            ),
+            Ty::unit(),
+            span,
+        );
+        let ret = if self.ck.is_copy(&r) {
+            UseKind::Copy
+        } else {
+            UseKind::Move
+        };
+        Ok(x(
+            K::Block(xir::Block {
+                stmts: vec![
+                    xir::Stmt::Let(bl, b),
+                    xir::Stmt::Let(rl, call),
+                    xir::Stmt::Expr(freed),
+                ],
+                tail: Some(Box::new(x(K::Use(Place::Local(rl), ret), r.clone(), span))),
+                scope: vec![bl, rl],
+            }),
+            r,
+            span,
+        ))
     }
 
     /// `f(args)` where `f` is not a named function.

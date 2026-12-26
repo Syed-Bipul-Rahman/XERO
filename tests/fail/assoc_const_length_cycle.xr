@@ -1,0 +1,11 @@
+struct A {}
+
+impl A {
+    const N: usize = A.M
+    const M: usize = A.N
+}
+
+fn main() {
+    let a = [0; A.N]
+}
+// error: constant `A.N` depends on itself

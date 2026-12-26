@@ -1,0 +1,27 @@
+import std.task
+
+struct S {
+    a: String
+    b: String
+}
+
+fn take(s: String) {}
+
+async fn twice(o: S) {
+    take(o.a)
+    task.yield_now().await
+    take(o.a)
+}
+
+async fn whole(o: S) {
+    take(o.b)
+    task.yield_now().await
+    let x = o
+}
+
+fn main() {
+    task.block_on(twice(S { a: String.from("a"), b: String.from("b") }))
+    task.block_on(whole(S { a: String.from("a"), b: String.from("b") }))
+}
+// error: use of moved field `a` of `o`
+// error: use of partly moved value `o`: `b` was moved out

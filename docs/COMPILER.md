@@ -183,14 +183,31 @@ locals are fields of the frame, and the entry dispatches on the saved state to
 the code after each suspension. Since registers do not survive a suspension,
 operands evaluated before one are first stored in locals (`check/spill.rs`).
 Drop glue for a frame drops the locals whose flags are set, which handles a
-future dropped before it finishes.
+future dropped before it finishes. Fields moved out of a local one at a time
+(`take(o.a)`) have their "moved out" flags in the frame too, after the drop
+flags, so the glue skips them.
+
+Whether a future is `Send` or `Sync` depends on what it keeps across its
+`.await`s: once its body is checked, `check/suspend.rs` walks it (a forward
+"may hold a value" analysis: moves, `drop`, scope ends and loops to a fixed
+point) and records the locals that may be alive at a `Suspend`, plus the
+arguments, as the frame's `held` types. An `async fn` whose future is
+judged before its body has been checked is checked on the spot, as for
+`-> impl Trait`.
 
 ## Trait objects
 
 `&dyn Trait` is a fat pointer: the data pointer and a vtable address. A vtable
 (one per concrete type and trait) holds the type's drop glue and its methods,
 in the order of the trait's (and supertraits') declarations. Method calls load
-the function pointer from the vtable; `Box<dyn Trait>` drops through it.
+the function pointer from the vtable; `Box<dyn Trait>` drops through it. The
+type `Ty::Dyn` records the trait (or, for `dyn Fn(A) -> R`, the closure
+signature and kind) and the `+ Send` / `+ Sync` it promises, which is all
+the auto-trait check looks at. A closure's vtable as a `dyn Fn*` holds one
+generated *call shim* `(data: *Closure, args...) -> R` that passes the
+environment as the closure's function expects it (`&`, `&mut`, or moved
+out of `data` for `dyn FnOnce`, whose caller then frees the box without
+dropping it, through `std.mem.free_moved_box`).
 
 ## Testing
 

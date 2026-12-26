@@ -190,8 +190,9 @@ pub enum TypeKind {
     /// `impl Fn(i32) -> i32`, `impl Iterator`: a return type known only by
     /// its bounds.
     Impl(Vec<TypeExpr>),
-    /// `dyn Trait`: a trait object.
-    Dyn(Box<TypeExpr>),
+    /// `dyn Trait`, `dyn Trait + Send + Sync`: a trait object (the trait,
+    /// then the auto traits added to it).
+    Dyn(Vec<TypeExpr>),
     /// `Item = i32` among a trait bound's arguments: `Iterator<Item = i32>`.
     AssocEq(Ident, Box<TypeExpr>),
     Never,

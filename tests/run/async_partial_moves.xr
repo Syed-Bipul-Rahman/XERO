@@ -1,0 +1,91 @@
+// Moving fields out of a struct one at a time inside `async fn`s: the other
+// fields stay usable, across `.await`s, and are destroyed with the future.
+
+import std.task
+
+struct Out {
+    status: i32
+    stdout: String
+    stderr: String
+}
+
+struct Loud {
+    name: String
+}
+
+impl Loud {
+    drop { println("drop {}", self.name) }
+}
+
+struct Two {
+    a: Loud
+    b: Loud
+}
+
+fn take(s: String) { println(s) }
+
+async fn step() {
+    task.yield_now().await
+}
+
+async fn parts(o: Out) -> i32 {
+    take(o.stdout)
+    step().await
+    take(o.stderr)
+    o.status
+}
+
+async fn half(t: Two) {
+    let a = t.a
+    step().await
+    println("got {}", a.name)
+    println("still have {}", t.b.name)
+}
+
+async fn tuple_parts() -> usize {
+    let t = (String.from("t0"), String.from("t1"), 5usize)
+    take(t.1)
+    step().await
+    t.0.len() + t.2
+}
+
+fn loud(a: &str, b: &str) -> Two {
+    Two { a: Loud { name: String.from(a) }, b: Loud { name: String.from(b) } }
+}
+
+fn main() {
+    let o = Out { status: 3, stdout: String.from("out"), stderr: String.from("err") }
+    println(task.block_on(parts(o)))
+    task.block_on(half(loud("a1", "b1")))
+    println(task.block_on(tuple_parts()))
+    // never polled: the whole argument is dropped
+    {
+        let f = half(loud("a2", "b2"))
+    }
+    // polled once, then dropped while suspended: `a` (moved out) and the
+    // field left in `t` are both dropped, once
+    {
+        let mut f = half(loud("a3", "b3"))
+        let mut cx = Context.new(Waker.noop())
+        let first = unsafe { f.poll(&mut cx) }
+        println(first.is_ready())
+    }
+    println("end")
+}
+
+// output:
+// out
+// err
+// 3
+// got a1
+// still have b1
+// drop a1
+// drop b1
+// t1
+// 7
+// drop a2
+// drop b2
+// false
+// drop a3
+// drop b3
+// end
