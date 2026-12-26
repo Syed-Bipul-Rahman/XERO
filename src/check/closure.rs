@@ -493,6 +493,7 @@ impl FnCx<'_> {
             ck: &mut *self.ck,
             module: self.module,
             env: self.env.clone(),
+            generic: self.generic,
             locals: Vec::new(),
             scopes: vec![Scope::default()],
             ret_ty: ret.clone().unwrap_or(UNKNOWN_RET),

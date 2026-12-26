@@ -180,7 +180,8 @@ with null meaning `None`.
 Xero's safety model checks everything at compile time and adds nothing at run time.
 
 1. **Every value has one owner.** Assigning or passing a move-type value moves
-   it, and the source can no longer be used. `move x` spells the move out.
+   it, and the source can no longer be used. `move x` spells the move out; it
+   is an error on a copy type, which would be copied (outside generic code).
 2. **Values are destroyed deterministically.** When the owner goes out of scope,
    the value's `drop` block runs, and then its fields are dropped. Locals are
    dropped in reverse declaration order.
