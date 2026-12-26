@@ -40,6 +40,22 @@ async fn unlocks_first(m: &sync.Mutex<i32>) -> i32 {
     v
 }
 
+// a guard taken in each round of a loop is gone when `break` or
+// `continue` leaves the round
+async fn loop_rounds(m: &sync.Mutex<i32>) -> i32 {
+    let mut i = 0
+    let mut t = 0
+    loop {
+        let g = m.lock()
+        t += *g.get()
+        i += 1
+        if i > 2 { break }
+        continue
+    }
+    task.yield_now().await
+    t
+}
+
 fn main() {
     let f = drops_first()
     let t = spawn move { task.block_on(f) }
@@ -59,6 +75,8 @@ fn main() {
     let m = sync.Mutex.new(41)
     let u = unlocks_first(&m)
     println(spawn move { task.block_on(u) }.join())
+    let l = loop_rounds(&m)
+    println(spawn move { task.block_on(l) }.join())
 }
 
 // output:
@@ -66,3 +84,4 @@ fn main() {
 // 3
 // 11
 // 42
+// 123
