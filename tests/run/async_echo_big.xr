@@ -1,0 +1,52 @@
+// An async echo server holding a 4 KB buffer across its reads and writes
+// (the future is moved into the Executor), serving a client that sends
+// more than the buffer holds.
+
+import std.net.{AsyncTcpListener, AsyncTcpStream, SocketAddr}
+import std.io.{Error}
+import std.task.{Executor}
+
+async fn handler(l: &AsyncTcpListener) -> Result<usize, Error> {
+    let (mut conn, _) = try l.accept().await
+    let mut buf = [0u8; 4096]
+    let mut total: usize = 0
+    loop {
+        let n = try conn.read(&mut buf).await
+        if n == 0 {
+            println(total)
+            return Ok(total)
+        }
+        total += n
+        try conn.write_all(&buf[..n]).await
+    }
+}
+
+async fn client(addr: SocketAddr) {
+    let mut s = AsyncTcpStream.connect(addr).await.unwrap()
+    let mut msg: Vec<u8> = Vec.new()
+    for i in 0..10000 {
+        msg.push((i % 251) as u8)
+    }
+    s.write_all(msg.as_slice()).await.unwrap()
+    s.shutdown_write().unwrap()
+    let back = s.read_to_end().await.unwrap()
+    let mut same = back.len() == msg.len()
+    for i in 0..back.len() {
+        if back[i] != msg[i] {
+            same = false
+        }
+    }
+    println(same)
+}
+
+fn main() {
+    let l = AsyncTcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = l.local_addr().unwrap()
+    let mut ex = Executor.new()
+    ex.start(handler(&l))
+    ex.start(client(addr))
+    ex.run()
+}
+// output:
+// 10000
+// true

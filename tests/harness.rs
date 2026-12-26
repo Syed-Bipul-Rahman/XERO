@@ -689,6 +689,40 @@ fn overflow_checks() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Large values are handled through memory, never as huge LLVM aggregates
+/// (which LLVM's instruction selection takes minutes or crashes on): an
+/// async fn holding an 8 KB buffer across awaits, whose future is moved
+/// through `Executor.start` and `block_on`, and a 64 KB local array, build
+/// at -O2 within seconds.
+#[test]
+fn large_values_compile_fast() {
+    let tmp = std::env::temp_dir().join(format!("xero-big-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let src = tmp.join("big.xr");
+    std::fs::write(&src, "import std.net.{AsyncTcpListener, AsyncTcpStream, SocketAddr}\nimport std.io.{Error}\nimport std.task\nimport std.task.{Executor}\n\nasync fn handler(l: &AsyncTcpListener) -> Result<(), Error> {\n    let (mut conn, _) = try l.accept().await\n    let mut buf = [0u8; 8192]\n    loop {\n        let n = try conn.read(&mut buf).await\n        if n == 0 {\n            return Ok(())\n        }\n        try conn.write_all(&buf[..n]).await\n    }\n}\n\nasync fn client(addr: SocketAddr) {\n    let mut s = AsyncTcpStream.connect(addr).await.unwrap()\n    s.write_all(\"ping\".as_bytes()).await.unwrap()\n    s.shutdown_write().unwrap()\n    println(s.read_to_string().await.unwrap())\n}\n\nasync fn hold(k: u8) -> u32 {\n    let mut b = [k; 8192]\n    task.yield_now().await\n    b[8191] = 1\n    b[0] as u32 + b[8191] as u32\n}\n\nfn local(k: usize) -> i32 {\n    let mut b = [0u8; 65536]\n    b[k] = 1\n    b[3] as i32\n}\n\nfn main() {\n    let l = AsyncTcpListener.bind(\"127.0.0.1:0\").unwrap()\n    let addr = l.local_addr().unwrap()\n    let mut ex = Executor.new()\n    ex.start(handler(&l))\n    ex.start(client(addr))\n    ex.run()\n    println(task.block_on(hold(4)))\n    println(local(3))\n}\n").unwrap();
+    let exe = tmp
+        .join("big")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let start = std::time::Instant::now();
+    let build = Command::new(xeroc())
+        .arg("build")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let took = start.elapsed();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(took.as_secs() < 20, "building took {took:?}");
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "ping\n5\n1\n");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// `fn add(a: i32, b: i32) -> i32 { a + b }` must compile to straight-line
 /// code with no calls, allocation or runtime support.
 #[test]
