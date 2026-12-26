@@ -864,6 +864,36 @@ impl<'a> Codegen<'a> {
         self.term("unreachable");
     }
 
+    /// Is byte offset `idx` of the UTF-8 text at `data` (of `len` bytes,
+    /// `idx <= len`) the start of a character or the end? (An i1.)
+    fn char_boundary(&mut self, data: &str, idx: &str, len: &str) -> String {
+        let us = self.usize_ty();
+        let at_end = self.fresh();
+        self.ins(&format!("{at_end} = icmp eq {us} {idx}, {len}"));
+        let slot = self.alloca("i1");
+        self.ins(&format!("store i1 true, ptr {slot}"));
+        let read = self.new_label("cb_read");
+        let done = self.new_label("cb_done");
+        self.term(&format!("br i1 {at_end}, label %{done}, label %{read}"));
+        self.start(&read);
+        let p = self.fresh();
+        self.ins(&format!(
+            "{p} = getelementptr inbounds i8, ptr {data}, {us} {idx}"
+        ));
+        let byte = self.fresh();
+        self.ins(&format!("{byte} = load i8, ptr {p}"));
+        let top = self.fresh();
+        self.ins(&format!("{top} = and i8 {byte}, -64"));
+        let starts = self.fresh();
+        self.ins(&format!("{starts} = icmp ne i8 {top}, -128"));
+        self.ins(&format!("store i1 {starts}, ptr {slot}"));
+        self.br(&done);
+        self.start(&done);
+        let r = self.fresh();
+        self.ins(&format!("{r} = load i1, ptr {slot}"));
+        r
+    }
+
     /// Branch to a trap if `cond` (i1) is false.
     /// Branch to a panic with `msg` if `cond` (i1) is false.
     fn check_msg(&mut self, cond: &str, msg: &str) {
@@ -2077,6 +2107,17 @@ impl<'a> Codegen<'a> {
                 let ok = self.fresh();
                 self.ins(&format!("{ok} = and i1 {a}, {c}"));
                 self.check_msg(&ok, "slice range out of bounds");
+                if bt == Ty::Str {
+                    // a `&str` stays UTF-8: both ends on character boundaries
+                    let a = self.char_boundary(&data, &lo, &len);
+                    let b = self.char_boundary(&data, &hi, &len);
+                    let ok = self.fresh();
+                    self.ins(&format!("{ok} = and i1 {a}, {b}"));
+                    self.check_msg(
+                        &ok,
+                        "string slice range is not on a character boundary (inside a multi-byte UTF-8 character)",
+                    );
+                }
                 let ptr = self.fresh();
                 self.ins(&format!(
                     "{ptr} = getelementptr inbounds {elem}, ptr {data}, {us} {lo}"

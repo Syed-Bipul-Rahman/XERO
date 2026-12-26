@@ -1,0 +1,25 @@
+// Generic arguments in expressions: `name<T>` before `(`, `.`, `{`, `,`,
+// a closing bracket, `;` or the end of the line; comparisons otherwise.
+
+fn double<T: Add<Output = T> + Copy>(x: T) -> T { x + x }
+
+fn conv<A, B>(x: A, y: B) -> A { x }
+
+fn two(a: i32, b: i32) -> i32 { a + b }
+
+fn main() {
+    let f = double<i64>
+    println(f(21))
+    let fs = [double<i32>, double<i32>]
+    println(fs[1](4))
+    println(two(conv<i32, u8>(1, 2), conv<i32, bool>(4, 1 < 2)))
+    let a = 1
+    let b = 2
+    println("{} {}", (a < b), (b > (a)))
+}
+
+// output:
+// 42
+// 8
+// 5
+// true true

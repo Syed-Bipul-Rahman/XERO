@@ -10,7 +10,6 @@ pub enum Kw {
     Import,
     Export,
     Pub,
-    Private,
     Let,
     Mut,
     Const,
@@ -32,8 +31,6 @@ pub enum Kw {
     Type,
     Where,
     Extends,
-    Own,
-    Borrow,
     Move,
     Copy,
     Drop,
@@ -51,6 +48,12 @@ pub enum Kw {
     Is,
     SelfValue,
     SelfType,
+    Dyn,
+    // reserved for later: not used by the grammar
+    Extern,
+    Yield,
+    Macro,
+    Union,
 }
 
 pub const KEYWORDS: &[(&str, Kw)] = &[
@@ -58,7 +61,6 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("import", Kw::Import),
     ("export", Kw::Export),
     ("pub", Kw::Pub),
-    ("private", Kw::Private),
     ("let", Kw::Let),
     ("mut", Kw::Mut),
     ("const", Kw::Const),
@@ -80,8 +82,6 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("type", Kw::Type),
     ("where", Kw::Where),
     ("extends", Kw::Extends),
-    ("own", Kw::Own),
-    ("borrow", Kw::Borrow),
     ("move", Kw::Move),
     ("copy", Kw::Copy),
     ("drop", Kw::Drop),
@@ -99,7 +99,17 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("is", Kw::Is),
     ("self", Kw::SelfValue),
     ("Self", Kw::SelfType),
+    ("dyn", Kw::Dyn),
+    ("extern", Kw::Extern),
+    ("yield", Kw::Yield),
+    ("macro", Kw::Macro),
+    ("union", Kw::Union),
 ];
+
+/// Keywords reserved for later features: an error wherever they appear.
+pub fn is_reserved(kw: Kw) -> bool {
+    matches!(kw, Kw::Extern | Kw::Yield | Kw::Macro | Kw::Union)
+}
 
 pub fn kw_name(kw: Kw) -> &'static str {
     KEYWORDS
@@ -359,8 +369,21 @@ pub fn lex(file: u32, src: &str) -> Result<Vec<Token>> {
                         b'\\' => {
                             let (v, n) =
                                 lex_escape(b, i).map_err(|m| Diagnostic::new(sp(i, i + 2), m))?;
+                            // `&str` is always UTF-8: a lone byte above 0x7F is not
+                            if v >= 0x80 {
+                                return Err(Diagnostic::new(
+                                    sp(i, i + n),
+                                    format!("`\\x{v:02x}` is not allowed in a string literal: a `&str` is always valid UTF-8"),
+                                )
+                                .help("write the character itself, or `\\x00`-`\\x7f`; for other bytes use a byte array (`[u8]`)"));
+                            }
                             bytes.push(v);
                             i += n;
+                        }
+                        // a line break in a literal is `\n`, whatever the file uses
+                        b'\r' => {
+                            bytes.push(b'\n');
+                            i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
                         }
                         ch => {
                             bytes.push(ch);
@@ -445,9 +468,36 @@ pub fn lex(file: u32, src: &str) -> Result<Vec<Token>> {
                                 b';' => Tok::Semi,
                                 b':' => Tok::Colon,
                                 b'.' => Tok::Dot,
-                                b'?' => Tok::Question,
-                                b'@' => Tok::At,
-                                b'#' => Tok::Hash,
+                                // reserved punctuation: attributes may come
+                                // as `#[...]`; `@` and `?` stay unused
+                                b'#' => {
+                                    let msg = if b.get(i + 1) == Some(&b'[') {
+                                        "attributes (`#[...]`) are not supported yet"
+                                    } else {
+                                        "unexpected character `#`"
+                                    };
+                                    return Err(Diagnostic::new(sp(i, i + 1), msg));
+                                }
+                                b'@' => {
+                                    return Err(Diagnostic::new(
+                                        sp(i, i + 1),
+                                        "`@` is reserved and has no meaning in Xero",
+                                    ))
+                                }
+                                b'?' => {
+                                    return Err(Diagnostic::new(
+                                        sp(i, i + 1),
+                                        "Xero has no `?` operator",
+                                    )
+                                    .help("to pass an error on, write `try` before the expression: `try f()`"))
+                                }
+                                b'~' => {
+                                    return Err(Diagnostic::new(
+                                        sp(i, i + 1),
+                                        "`~` is not an operator in Xero",
+                                    )
+                                    .help("use `!` for bitwise and logical not: `!x`"))
+                                }
                                 b'+' => Tok::Plus,
                                 b'-' => Tok::Minus,
                                 b'*' => Tok::Star,
@@ -457,7 +507,6 @@ pub fn lex(file: u32, src: &str) -> Result<Vec<Token>> {
                                 b'|' => Tok::Pipe,
                                 b'^' => Tok::Caret,
                                 b'!' => Tok::Bang,
-                                b'~' => Tok::Tilde,
                                 b'=' => Tok::Eq,
                                 b'<' => Tok::Lt,
                                 b'>' => Tok::Gt,
@@ -574,4 +623,41 @@ fn lex_number(src: &str, start: usize) -> std::result::Result<(Tok, usize), Stri
     let v =
         u128::from_str_radix(&text, radix).map_err(|_| "invalid integer literal".to_string())?;
     Ok((Tok::Int(v, suffix), i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string_of(src: &str) -> Vec<u8> {
+        let toks = lex(0, src).unwrap();
+        toks.into_iter()
+            .find_map(|t| match t.tok {
+                Tok::Str(b) => Some(b),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn line_breaks_in_strings_are_newlines() {
+        assert_eq!(string_of("\"a\r\nb\""), b"a\nb");
+        assert_eq!(string_of("\"a\rb\""), b"a\nb");
+        assert_eq!(string_of("\"a\nb\\r\""), b"a\nb\r");
+    }
+
+    #[test]
+    fn strings_stay_utf8() {
+        assert!(lex(0, "\"\\x7f\"").is_ok());
+        assert!(lex(0, "\"\\x80\"").is_err());
+        assert!(lex(0, "'\\xff'").is_ok());
+        assert_eq!(string_of("\"é\""), "é".as_bytes());
+    }
+
+    #[test]
+    fn reserved_punctuation() {
+        for src in ["#[inline]", "a?", "@x", "~x"] {
+            assert!(lex(0, src).is_err(), "{src}");
+        }
+    }
 }

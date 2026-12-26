@@ -1,0 +1,6 @@
+fn main() {
+    let mut x = 1
+    let r = borrow mut x
+}
+// error: `borrow mut x` was removed
+// error: write `&mut x`

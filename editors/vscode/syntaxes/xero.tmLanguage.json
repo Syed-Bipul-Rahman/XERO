@@ -85,7 +85,7 @@
         },
         {
           "name": "keyword.other.xero",
-          "match": "\\b(module|import|export|pub|private|let|mut|const|static|fn|struct|enum|trait|impl|type|where|extends|own|borrow|move|copy|drop|unsafe|async|as|dyn)\\b"
+          "match": "\\b(module|import|export|pub|let|mut|const|static|fn|struct|enum|trait|impl|type|where|extends|move|copy|drop|unsafe|async|as|dyn|extern|yield|macro|union)\\b"
         },
         { "name": "constant.language.boolean.xero", "match": "\\b(true|false)\\b" },
         { "name": "variable.language.self.xero", "match": "\\bself\\b" },

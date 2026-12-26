@@ -1,0 +1,4 @@
+fn main() {
+    let s = "\xff\xfe"
+}
+// error: `\xff` is not allowed in a string literal: a `&str` is always valid UTF-8

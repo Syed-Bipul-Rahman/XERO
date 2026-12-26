@@ -1,0 +1,6 @@
+fn main() {
+    let c = true
+    let x = if c { 1 }
+}
+// error: `if` may be missing an `else` clause: the `if` block has type `i32`, but without `else` the value is `()`
+// error: add `else { ... }` with a value for the other case

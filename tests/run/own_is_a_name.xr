@@ -1,0 +1,15 @@
+// `own` and `borrow` are ordinary names (they used to be keywords).
+
+struct Cell {
+    own: i32
+}
+
+fn borrow(c: &Cell) -> i32 { c.own }
+
+fn main() {
+    let own = Cell { own: 5 }
+    println(borrow(&own))
+}
+
+// output:
+// 5

@@ -110,6 +110,44 @@ enum Recv {
     Value(X),
 }
 
+/// An expression statement that does nothing with its value: an operator's
+/// result, a literal, a reference or a closure. The error explains that a
+/// line starting with an operator is a new statement.
+fn no_effect(e: &ast::Expr) -> Option<Diagnostic> {
+    let (what, op) = match &e.kind {
+        E::Int(..) | E::Float(..) | E::Char(_) | E::Str(_) | E::Bool(_) => {
+            ("this literal".to_string(), None)
+        }
+        E::Unary(op, _) => {
+            let s = match op {
+                UnOp::Neg => "-",
+                UnOp::Not => "!",
+            };
+            (format!("the result of this `{s}`"), Some(s))
+        }
+        E::Ref(..) => ("this reference".to_string(), Some("&")),
+        E::Deref(_) => ("the value of this `*`".to_string(), Some("*")),
+        E::Binary(op, ..) if !matches!(op, BinOp::And | BinOp::Or) => {
+            (format!("the result of this `{}`", op.symbol()), None)
+        }
+        E::Closure(c) if !c.is_async => (
+            "this closure".to_string(),
+            Some(if c.params.is_empty() { "||" } else { "|" }),
+        ),
+        _ => return None,
+    };
+    let d = Diagnostic::new(
+        e.span,
+        format!("{what} is never used, so this statement does nothing"),
+    );
+    Some(match op {
+        Some(op) => d.help(format!(
+            "a line that starts with `{op}` is a new statement; to continue the previous line, end that line with the operator instead"
+        )),
+        None => d.help("use the value, or remove the statement"),
+    })
+}
+
 /// Can a `have` trait object be used as a `want` one: the same trait,
 /// promising at least as much (`dyn T + Send` is a `dyn T`)?
 fn dyn_weakens(have: &DynTy, want: &DynTy) -> bool {
@@ -1562,6 +1600,14 @@ impl<'a> FnCx<'a> {
                     }
                 }
                 ast::Stmt::Expr(e, semi) => {
+                    // a value nobody uses: often a line meant to continue the
+                    // previous one (`let c = a` / `- 2`)
+                    let discarded = !(last && !semi) || matches!(expected, Some(t) if t.is_unit());
+                    if discarded {
+                        if let Some(d) = no_effect(e) {
+                            return Err(d);
+                        }
+                    }
                     if last && !semi {
                         let v = self.expr(e, expected)?;
                         return Ok((stmts, Some(v)));
@@ -3007,6 +3053,26 @@ impl<'a> FnCx<'a> {
         Ok(x(K::Struct(xs), Ty::Adt(aid, slots), span))
     }
 
+    /// `User(a, b)`: structs are built with their field names.
+    fn positional_struct(&self, aid: AdtId, span: Span) -> Diagnostic {
+        let a = &self.ck.adts[aid as usize];
+        let names = a.field_names();
+        let lit = if names.is_empty() {
+            format!("{} {{}}", a.name)
+        } else {
+            let fs: Vec<String> = names.iter().map(|n| format!("{n}: ...")).collect();
+            format!("{} {{ {} }}", a.name, fs.join(", "))
+        };
+        Diagnostic::new(
+            span,
+            format!(
+                "a struct is not built like a function call: `{}` has named fields",
+                a.name
+            ),
+        )
+        .help(format!("write `{lit}`"))
+    }
+
     fn struct_lit(
         &mut self,
         path: &ast::Expr,
@@ -3266,11 +3332,10 @@ impl<'a> FnCx<'a> {
             PathRes::Def(Def::Intrinsic(i), targs, _) => {
                 self.intrinsic(i, targs, args, expected, span)
             }
-            PathRes::Type(Ty::Adt(aid, targs)) if !self.ck.adts[aid as usize].is_enum() => {
-                self.struct_ctor(aid, targs, args, expected, span)
-            }
-            PathRes::GenericAdt(aid) if !self.ck.adts[aid as usize].is_enum() => {
-                self.struct_ctor(aid, Vec::new(), args, expected, span)
+            PathRes::Type(Ty::Adt(aid, _)) | PathRes::GenericAdt(aid)
+                if !self.ck.adts[aid as usize].is_enum() =>
+            {
+                Err(self.positional_struct(aid, span))
             }
             PathRes::Member(ty, gen, name, targs) => {
                 if let Some((aid, idx, eargs)) = self.member_variant(&ty, gen, &name) {
@@ -5290,7 +5355,24 @@ impl<'a> FnCx<'a> {
         let c = self.expr_as(cond, &Ty::Bool)?;
         match els {
             None => {
-                let t = self.block(then, Some(&Ty::unit()))?;
+                // used as a value (`let x = if c { 1 }`), it needs an `else`
+                let as_value = !matches!(expected, Some(t) if t.is_unit());
+                let t = if as_value {
+                    let t = self.block(then, None)?;
+                    if !t.ty.is_unit() && !t.ty.is_never() {
+                        return Err(Diagnostic::new(
+                            span,
+                            format!(
+                                "`if` may be missing an `else` clause: the `if` block has type `{}`, but without `else` the value is `()`",
+                                self.ts(&t.ty)
+                            ),
+                        )
+                        .help("add `else { ... }` with a value for the other case"));
+                    }
+                    t
+                } else {
+                    self.block(then, Some(&Ty::unit()))?
+                };
                 let t = self.coerce(t, &Ty::unit(), then.span)?;
                 Ok(x(K::If(Box::new(c), Box::new(t), None), Ty::unit(), span))
             }
@@ -5345,7 +5427,9 @@ impl<'a> FnCx<'a> {
         span: Span,
     ) -> Result<X> {
         let (pre, p, sty) = self.scrutinee(scrut)?;
-        let ty_target = if els.is_none() {
+        // without `else`, as a value (`let x = if o is Some(v) { v }`): an error
+        let as_value = els.is_none() && !matches!(expected, Some(t) if t.is_unit());
+        let ty_target = if els.is_none() && !as_value {
             Some(Ty::unit())
         } else {
             expected.cloned()
@@ -5366,6 +5450,21 @@ impl<'a> FnCx<'a> {
         let body = self.block(then, ty_target.as_ref());
         let scope = self.pop_scope();
         let body = body?;
+        if as_value && !body.ty.is_unit() && !body.ty.is_never() {
+            return Err(Diagnostic::new(
+                span,
+                format!(
+                    "`if` may be missing an `else` clause: the `if` block has type `{}`, but without `else` the value is `()`",
+                    self.ts(&body.ty)
+                ),
+            )
+            .help("add `else { ... }` with a value for the other case"));
+        }
+        let ty_target = if els.is_none() {
+            Some(Ty::unit())
+        } else {
+            ty_target
+        };
         let ty = match (&ty_target, els) {
             (Some(t), _) => t.clone(),
             (None, _) if body.ty.is_never() => Ty::Never,

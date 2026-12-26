@@ -1,0 +1,7 @@
+fn main() {
+    let x = 1
+    x == 2
+    println(x)
+}
+// error: the result of this `==` is never used, so this statement does nothing
+// error: use the value, or remove the statement
