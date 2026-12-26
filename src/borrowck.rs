@@ -528,7 +528,7 @@ impl<'a> Ck<'a> {
                     let msg = if kind == Access::Write && path.len() > 1 {
                         // moving `d.a.b` moves all of `d.a`
                         format!(
-                            "cannot assign to a part of `{field}` of {}, which was moved out (moving a nested field moves the whole field; only a whole field can be assigned again)",
+                            "cannot assign to a part of `{field}` of {}, which was moved out",
                             self.name(l)
                         )
                     } else if kind == Access::Write {
@@ -544,7 +544,12 @@ impl<'a> Ck<'a> {
                     } else {
                         format!("use of moved field `{field}` of {}", self.name(l))
                     };
-                    self.error_note(span, msg, mspan, "field moved here");
+                    let d = Diagnostic::new(span, msg).note(mspan, "field moved here");
+                    self.report(if kind == Access::Write && path.len() > 1 {
+                        d.help(format!("moving a nested field moves the whole field; assign all of `{field}` again instead"))
+                    } else {
+                        d
+                    });
                     return;
                 }
             }

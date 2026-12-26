@@ -8,7 +8,9 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::types::{match_template, AdtId, DynBase, DynTy, FloatTy, IntTy, Ty};
 use crate::xir::{self, BindMode, ExprKind as K, LocalId, Pat, Place, UseKind};
 
-const FUTURE_DROPPED: &str = "this future is dropped without running: futures do nothing until polled; `.await` it, or run it with `task.block_on`";
+const FUTURE_DROPPED: &str = "this future is dropped without running";
+const FUTURE_DROPPED_HELP: &str =
+    "futures do nothing until polled; `.await` it, or run it with `task.block_on`";
 
 pub type X = xir::Expr;
 
@@ -1073,7 +1075,7 @@ impl<'a> FnCx<'a> {
                     None => break,
                 }
             }
-            return self.err(at.span, FUTURE_DROPPED);
+            return Err(Diagnostic::new(at.span, FUTURE_DROPPED).help(FUTURE_DROPPED_HELP));
         }
         if expected.is_unit() {
             // value in statement context: evaluate and discard
@@ -1157,6 +1159,12 @@ impl<'a> FnCx<'a> {
                 },
                 "a mutable reference is needed; borrow with `&mut` (the borrowed variable must be `let mut`)",
             )),
+            (have, want) if adt_named(want, "Option").is_some_and(|a| a.first() == Some(have)) => {
+                Some(quote(&|c| format!("Some({c})"), "wrap it in `Some`"))
+            }
+            (have, want) if adt_named(want, "Result").is_some_and(|a| a.first() == Some(have)) => {
+                Some(quote(&|c| format!("Ok({c})"), "wrap it in `Ok`"))
+            }
             (Ty::Frame(id), want) if self.ck.frames[*id as usize].output == *want => Some(quote(
                 &|c| format!("{}.await", paren(c)),
                 "this is a future, which does nothing until it is awaited; add `.await` to get its result",
@@ -1205,13 +1213,21 @@ impl<'a> FnCx<'a> {
                     Ty::Closure(_) => "this closure".to_string(),
                     _ => format!("`{}`", self.ts(s)),
                 };
-                return self.err(
+                let (why, help) = match why.find("; if `") {
+                    Some(i) => (why[..i].to_string(), Some(why[i + 2..].to_string())),
+                    None => (why, None),
+                };
+                let d = Diagnostic::new(
                     span,
                     format!(
                         "{what} is not `{tr}`, so it cannot become `{}`: {why}",
                         self.ts(target)
                     ),
                 );
+                return Err(match help {
+                    Some(h) => d.help(h),
+                    None => d,
+                });
             }
         }
         match &d.base {
@@ -1566,7 +1582,9 @@ impl<'a> FnCx<'a> {
                         self.expr(e, None)?
                     };
                     if matches!(v.ty, Ty::Frame(_)) {
-                        return self.err(v.span, FUTURE_DROPPED);
+                        return Err(
+                            Diagnostic::new(v.span, FUTURE_DROPPED).help(FUTURE_DROPPED_HELP)
+                        );
                     }
                     let v = if stmt_ctx && !v.ty.is_unit() && !v.ty.is_never() {
                         self.coerce(v, &Ty::unit(), e.span)?
@@ -2007,13 +2025,22 @@ impl<'a> FnCx<'a> {
                     Some(v) if rt.is_unit() => {
                         let r = self.expr(v, Some(&rt))?;
                         if !r.ty.is_unit() && !r.ty.is_never() {
-                            return self.err(
+                            let d = Diagnostic::new(
                                 v.span,
                                 format!(
                                     "mismatched types: expected `()`, found `{}`",
                                     self.ts(&r.ty)
                                 ),
                             );
+                            let in_fn = self.async_cx.is_none() && self.captures.is_none();
+                            return Err(if in_fn {
+                                d.help(format!(
+                                    "this function has no return type; to return the value, declare one: `-> {}`",
+                                    self.ts(&r.ty)
+                                ))
+                            } else {
+                                d
+                            });
                         }
                         Some(self.coerce(r, &rt, v.span)?)
                     }
@@ -6067,12 +6094,17 @@ impl<'a> FnCx<'a> {
         if self.async_cx.is_some() {
             return Err(self.async_block_needs_type(span, what));
         }
-        let msg = if closure {
-            format!("to use `{what}` in a closure, give it a return type: `|x: i32| -> {example} {{ ... }}`")
+        Err(if closure {
+            Diagnostic::new(span, format!("`{what}` in a closure needs its return type")).help(
+                format!("give the closure a return type: `|x: i32| -> {example} {{ ... }}`"),
+            )
         } else {
-            format!("`{what}` is not allowed in a function returning `impl Trait`; make the value the block's final expression")
-        };
-        self.err(span, msg)
+            Diagnostic::new(
+                span,
+                format!("`{what}` is not allowed in a function returning `impl Trait`"),
+            )
+            .help("make the value the block's final expression")
+        })
     }
 
     /// `return`, `try` or `throw` in an `async` block without a declared
@@ -6080,8 +6112,9 @@ impl<'a> FnCx<'a> {
     fn async_block_needs_type(&self, span: Span, what: &str) -> Diagnostic {
         Diagnostic::new(
             span,
-            format!("to use `{what}` in an `async` block, give the block a result type: `async -> Result<i32, Error> {{ ... }}`"),
+            format!("`{what}` in an `async` block needs the block's result type"),
         )
+        .help("give the block a result type: `async -> Result<i32, Error> { ... }`")
     }
 
     /// `try e`: unwrap `Ok`/`Some` or return the `Err`/`None` early.

@@ -8,3 +8,4 @@ fn main() {
 }
 // error: mismatched types: expected `()`, found `i32`
 // error: return_value_from_unit_fn.xr:3:12
+// help: this function has no return type; to return the value, declare one: `-> i32`

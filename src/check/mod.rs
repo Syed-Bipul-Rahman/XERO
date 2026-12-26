@@ -12,8 +12,8 @@ mod expr;
 mod format;
 mod pat;
 pub mod record;
-mod suggest;
 mod spill;
+mod suggest;
 mod suspend;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

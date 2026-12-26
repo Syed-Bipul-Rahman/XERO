@@ -14,4 +14,5 @@ fn main() {
         Ok(a + 1)
     }
 }
-// error: to use `try` in an `async` block, give the block a result type
+// error: `try` in an `async` block needs the block's result type
+// help: give the block a result type
