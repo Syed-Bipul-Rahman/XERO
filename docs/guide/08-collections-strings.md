@@ -24,12 +24,12 @@ fn main() {
     owned.push_str(", ")
     owned += literal
     owned.push_byte('!')
-    println(&owned)
+    println(owned)
     println(owned.len())                     // in bytes
     println(initial(literal))
     println(initial(&owned))                 // a &String works as a &str
     let built = format("{}-{}", literal, 42)  // format returns a String
-    println(&built)
+    println(built)
     let back: &str = built.as_str()
     println(back)
 }
@@ -45,9 +45,26 @@ world-42
 ```
 
 Text is UTF-8, and `len()` counts bytes, not letters: `"héllo".len()` is 6.
-Slicing with `&s[a..b]` takes bytes `a` to `b`, so choose the positions with
-care in text that is not ASCII; `find` and the other methods return byte
-positions that are safe to slice at.
+Slicing with `&s[a..b]` takes bytes `a` to `b`. A `&str` is always valid
+UTF-8, so a slice that would cut a character in two stops the program:
+
+```xero
+// cut.xr
+fn main() {
+    let word = "héllo"
+    println(&word[0..1])
+    println(&word[0..2])
+}
+```
+
+```console
+$ xeroc run cut.xr
+h
+panic: string slice range is not on a character boundary (inside a multi-byte UTF-8 character)
+```
+
+`find` and the other methods return byte positions that are safe to slice
+at.
 
 ### String methods
 
@@ -201,7 +218,8 @@ None
 50
 ```
 
-The type of the elements is needed when the vector is created:
+`v.contains(&35)` tells whether a value is in a vector or slice. The type of
+the elements is needed when the vector is created:
 `Vec<i32>.new()`, or `Vec.new()` with the type written on the variable, as
 here. `v[i]` panics when `i` is out of bounds; `v.get(i)` returns an
 `Option` instead.

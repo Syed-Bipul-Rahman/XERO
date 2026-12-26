@@ -87,7 +87,7 @@ becomes the owner, and the old one can no longer be used.
 fn main() {
     let name = String.from("Ada")
     let other = name
-    println(&name)
+    println(name)
 }
 ```
 
@@ -96,19 +96,26 @@ $ xeroc check moved.xr
 error: use of moved value `name`
   --> moved.xr:5:13
   |
-5 |     println(&name)
-  |             ^^^^^
+5 |     println(name)
+  |             ^^^^
 note: value moved here
   --> moved.xr:4:17
   |
 4 |     let other = name
   |                 ^^^^
+note: `name` has type `String`, which is moved rather than copied
+  --> moved.xr:3:9
+  |
+3 |     let name = String.from("Ada")
+  |         ^^^^
+help: to keep using `name`, borrow it where it is moved (`&name`), if that accepts a reference, or move a copy: `name.clone()`
 
 error: could not compile due to 1 previous error
 ```
 
-The compiler reports the use of `name`, and points at where it was moved
-away. Calling a function moves the arguments into it in the same way:
+The compiler reports the use of `name`, points at where it was moved away,
+and suggests the two usual ways out, which the rest of this chapter
+explains. Calling a function moves the arguments into it in the same way:
 
 ```xero
 // moved_call.xr
@@ -119,8 +126,8 @@ fn shout(text: String) -> String {
 fn main() {
     let name = String.from("Ada")
     let loud = shout(name)
-    println(&loud)
-    println(&name)
+    println(loud)
+    println(name)
 }
 ```
 
@@ -129,13 +136,19 @@ $ xeroc check moved_call.xr
 error: use of moved value `name`
   --> moved_call.xr:10:13
    |
-10 |     println(&name)
-   |             ^^^^^
+10 |     println(name)
+   |             ^^^^
 note: value moved here
   --> moved_call.xr:8:22
   |
 8 |     let loud = shout(name)
   |                      ^^^^
+note: `name` has type `String`, which is moved rather than copied
+  --> moved_call.xr:7:9
+  |
+7 |     let name = String.from("Ada")
+  |         ^^^^
+help: to keep using `name`, borrow it where it is moved (`&name`), if that accepts a reference, or move a copy: `name.clone()`
 
 error: could not compile due to 1 previous error
 ```
@@ -145,7 +158,9 @@ needs the string, either `shout` should not take it over (that is
 *borrowing*, below), or the caller can pass a copy with `name.clone()`.
 
 You can make a move stand out with `move`: `let other = move name` does
-exactly what `let other = name` does, but reads as what it is.
+exactly what `let other = name` does, but reads as what it is. (`move` on a
+number or another copy type, described next, is an error: it would copy,
+not move.)
 
 ### Copy types
 
@@ -221,17 +236,23 @@ error: use of moved value `s`
   |
 7 |         keep(s)
   |              ^
-note: value moved here
+note: value moved here, in an earlier iteration of the loop
   --> moved_loop.xr:7:14
   |
 7 |         keep(s)
   |              ^
+note: `s` has type `String`, which is moved rather than copied
+  --> moved_loop.xr:5:9
+  |
+5 |     let s = String.from("hello")
+  |         ^
+help: to keep using `s`, borrow it where it is moved (`&s`), if that accepts a reference, or move a copy: `s.clone()`
 
 error: could not compile due to 1 previous error
 ```
 
-Here the "value moved here" note points at the same place as the error: the
-move in the first round makes the second round invalid.
+Here the note points at the same place as the error: the move in the first
+round of the loop makes the second round invalid.
 
 ## Rule 3: borrowing
 
@@ -264,7 +285,7 @@ fn main() {
     let mut word = String.from("green")
     println(count_vowels(&word))
     add_suffix(&mut word)
-    println(&word)
+    println(word)
     println(count_vowels(&word))
 }
 ```
@@ -281,12 +302,8 @@ only reads `word`, `add_suffix(&mut word)` may change it, and a call without
 borrows `word` exclusively for the call, because `push_str` takes
 `&mut self`.
 
-### Printing borrows, or moves
-
-`println` with a single argument takes that argument like any other
-function, so `println(word)` would move a `String` into it, and `word` would
-be gone afterwards. That is why the examples write `println(&word)`. With a
-format string, `println("{}", word)` borrows its arguments by itself.
+`println`, `print` and `format` are exceptions: they always borrow what they
+print, so `println(word)` leaves `word` usable.
 
 ## The borrowing rules
 
@@ -324,11 +341,16 @@ error: cannot mutably borrow `names` because it is borrowed
   |
 6 |     names.push(String.from("Grace"))
   |     ^^^^^
-note: borrow created here (and used later)
+note: borrow of `names` created here
   --> invalidated.xr:5:18
   |
 5 |     let first = &names[0]
   |                  ^^^^^^^^
+note: the borrow is used later here, through `first`
+  --> invalidated.xr:7:13
+  |
+7 |     println(first)
+  |             ^^^^^
 
 error: could not compile due to 1 previous error
 ```
@@ -381,11 +403,16 @@ error: cannot mutably borrow `text` because it is mutably borrowed
   |
 5 |     let b = &mut text
   |             ^^^^^^^^^
-note: mutable borrow created here (and used later)
+note: mutable borrow of `text` created here
   --> two_mut.xr:4:13
   |
 4 |     let a = &mut text
   |             ^^^^^^^^^
+note: the mutable borrow is used later here, through `a`
+  --> two_mut.xr:6:5
+  |
+6 |     a.push_str("!")
+  |     ^^^^^^^^^^^^^^^
 
 error: could not compile due to 1 previous error
 ```
@@ -412,34 +439,22 @@ fn main() {
 
 ```console
 $ xeroc check dangling.xr
-error: `text` does not live long enough: the borrow escapes the block that owns it
+error: function returns a reference to `text`, which is destroyed when the function returns
   --> dangling.xr:4:5
   |
 4 |     text.as_str()
   |     ^^^^^^^^^^^^^
-note: borrowed here
-  --> dangling.xr:4:5
+note: `text` is a local variable of this function
+  --> dangling.xr:3:9
   |
-4 |     text.as_str()
-  |     ^^^^
+3 |     let text = format("Hello, {}!", name)
+  |         ^^^^
+help: return an owned `String` instead of a `&str`
 
-error: function returns a reference to `text`, which is destroyed when the function returns
-  --> dangling.xr:2:38
-  |
-2 | fn make_greeting(name: &str) -> &str {
-  |                                      ^
-note: borrowed here
-  --> dangling.xr:4:5
-  |
-4 |     text.as_str()
-  |     ^^^^
-
-error: could not compile due to 2 previous errors
+error: could not compile due to 1 previous error
 ```
 
-The compiler reports the problem from two sides: the reference escapes the
-block that owns `text`, and the function returns it. The fix is to return
-the `String` itself, moving it to the caller:
+As the help line says, the fix is to return the `String` itself, moving it to the caller:
 `fn make_greeting(name: &str) -> String { format("Hello, {}!", name) }`.
 
 A function *can* return a reference that it received, or a part of one. The
@@ -483,23 +498,23 @@ fn first_name(names: &Vec<String>) -> String {
 fn main() {
     let mut names: Vec<String> = Vec.new()
     names.push(String.from("Ada"))
-    println(&first_name(&names))
+    println(first_name(&names))
 }
 ```
 
 ```console
 $ xeroc check move_out.xr
-error: cannot move a `String` out of a reference; borrow it or use `copy` on a copyable type
+error: cannot move a `String` out of a reference
   --> move_out.xr:3:5
   |
 3 |     names[0]
   |     ^^^^^^^^
+help: borrow it with `&`, or copy it with `.clone()`
 
 error: could not compile due to 1 previous error
 ```
 
-(`copy` in the hint is the opposite of `move`: `copy x` spells out a copy of
-a copy type. A `String` is not one.) Either return a reference (`fn first_name(names: &Vec<String>) -> &String {
+Either return a reference (`fn first_name(names: &Vec<String>) -> &String {
 &names[0] }`), or return a copy of the string with `names[0].clone()`.
 
 ## Changing what you own
@@ -549,9 +564,10 @@ All of this is checked at compile time and costs nothing at run time: a
 reference is a plain pointer, a move is a copy of a few bytes, and the
 destruction code is what you would have written by hand.
 
-When the compiler rejects a program, the error names the variable, points at
-the conflicting use, and in a note at the earlier borrow or move. The usual
-fixes are:
+When the compiler rejects a program, the error names the variable and points
+at the conflicting use; notes point at the earlier borrow or move and at
+where it is still needed, and a `help:` line often says what to change. The
+usual fixes are:
 
 * use a value before giving it away, or give away a `clone()`;
 * pass `&x` instead of `x` when the function only needs to look;

@@ -66,28 +66,21 @@ error: cannot use `count` because it is mutably borrowed
   |
 7 |     count += 1
   |     ^^^^^^^^^^
-note: mutable borrow created here (and used later)
+note: mutable borrow of `count` created here
   --> race.xr:4:13
   |
 4 |     let t = spawn {
   |             ^
-
-error: cannot assign to `count` because it is mutably borrowed
-  --> race.xr:7:5
+note: the mutable borrow is used later here, through `t`
+  --> race.xr:8:5
   |
-7 |     count += 1
-  |     ^^^^^^^^^^
-note: mutable borrow created here (and used later)
-  --> race.xr:4:13
-  |
-4 |     let t = spawn {
-  |             ^
+8 |     t.join()
+  |     ^
 
-error: could not compile due to 2 previous errors
+error: could not compile due to 1 previous error
 ```
 
-(`count += 1` both reads and writes `count`, and each is reported.) The
-thread borrows `count` exclusively, for as long as it may run, so `main`
+The thread borrows `count` exclusively, for as long as it may run, so `main`
 cannot touch it until the thread is joined. These are exactly the rules of
 chapter 5: one exclusive borrow, or any number of shared ones. Nothing new
 was needed for threads, and nothing is checked at run time.
@@ -248,8 +241,40 @@ error: could not compile due to 1 previous error
 be `Send`; a generic function that starts threads can require it too, with
 a `T: Send` bound. The error says which variable is the problem, and why.
 
-A trait object is never `Send` today, so a `Box<dyn Trait>` cannot be moved
-to another thread. (Writing `dyn Trait + Send` to promise it is planned.)
+A trait object is not `Send` unless its type says so: `dyn Trait + Send`
+promises that whatever value is behind it can move to another thread, and
+the compiler checks that promise where the box is made. That is how a
+queue of jobs can feed a worker thread:
+
+```xero
+// jobs.xr
+import std.sync.{Channel}
+
+fn main() {
+    let jobs: Channel<Box<dyn FnOnce() -> i32 + Send>> = Channel.new()
+    let results: Channel<i32> = Channel.new()
+    {
+        let worker = spawn {
+            while jobs.recv() is Some(job) {
+                results.send(job())
+            }
+            results.close()
+        }
+        let base = 40
+        jobs.send(Box.new(move || base + 2))
+        jobs.send(Box.new(|| 6 * 7))
+        jobs.close()
+        while results.recv() is Some(r) {
+            println(r)
+        }
+    }
+}
+```
+
+```text
+42
+42
+```
 
 ## Summary
 

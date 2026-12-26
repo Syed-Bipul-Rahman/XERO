@@ -43,7 +43,8 @@ $ xeroc run convert/main.xr
 `import temperature` loads `temperature.xr` from the directory of the main
 file, and binds the name `temperature`: the module's items are used as
 `temperature.to_fahrenheit`. `module temperature` at the top of the file
-names the module; it is optional, and documents what the file is.
+names the module. It is optional, but if it is there it must match the
+path the module is imported by: the compiler checks it.
 
 `scale` is not `pub`, so only `temperature.xr` can use it:
 
@@ -178,8 +179,8 @@ fn test_top_words() {
 
 ```console
 $ xeroc test
-test words::test_normalize ... ok
-test words::test_top_words ... ok
+test words.test_normalize ... ok
+test words.test_top_words ... ok
 
 2 passed, 0 failed
 ```

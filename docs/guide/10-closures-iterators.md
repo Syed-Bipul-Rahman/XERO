@@ -48,16 +48,21 @@ fn main() {
 
 ```console
 $ xeroc check closure_borrow.xr
-error: cannot use `total` because it is mutably borrowed
+error: cannot borrow `total` because it is mutably borrowed
   --> closure_borrow.xr:6:13
   |
 6 |     println(total)
   |             ^^^^^
-note: mutable borrow created here (and used later)
+note: mutable borrow of `total` created here
   --> closure_borrow.xr:4:19
   |
 4 |     let mut add = |x: i32| total += x
   |                   ^^^^^^^^^^^^^^^^^^^
+note: the mutable borrow is used later here, through `add`
+  --> closure_borrow.xr:7:5
+  |
+7 |     add(2)
+  |     ^^^^^^
 
 error: could not compile due to 1 previous error
 ```
@@ -101,8 +106,9 @@ Like other generics, each closure gets its own compiled copy of
 `apply_twice`, and the call is usually inlined. Closures cost no allocation
 and no indirect call.
 
-A parameter can also have a function pointer type, `fn(i32) -> i32`. It
-accepts a named function, such as `apply(double, 3)`, or a closure that
+A named function can be passed too: `apply_twice(double, 3)`, for a
+`fn double(x: i32) -> i32`. A parameter can also have a function pointer
+type, `fn(i32) -> i32`, which accepts a named function or a closure that
 captures nothing. Function pointers are what C callbacks are (chapter 13).
 
 ### `move` closures
@@ -131,6 +137,32 @@ fn main() {
 `impl Fn(i32) -> i32` as a return type means "some type that implements
 `Fn(i32) -> i32`": every closure has a type of its own, which has no name
 you could write.
+
+### Closures as trait objects
+
+Because every closure has its own type, a `Vec` cannot hold two different
+closures directly. As with other traits (chapter 7), `dyn` lifts that
+restriction: a `Box<dyn Fn(i32) -> i32>` holds any closure with that
+signature.
+
+```xero
+// boxed_closures.xr
+fn main() {
+    let factor = 10
+    let mut steps: Vec<Box<dyn Fn(i32) -> i32>> = Vec.new()
+    steps.push(Box.new(|x| x + 1))
+    steps.push(Box.new(move |x| x * factor))
+    let mut value = 4
+    for step in &steps {
+        value = step(value)
+    }
+    println(value)
+}
+```
+
+```text
+50
+```
 
 ## Iterators
 

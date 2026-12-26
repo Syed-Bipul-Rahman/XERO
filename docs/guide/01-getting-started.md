@@ -82,6 +82,7 @@ error: cannot find value `greting` in this scope
   |
 4 |     println(greting)
   |             ^^^^^^^
+help: a similar name exists: `greeting`
 
 error: could not compile due to 1 previous error
 ```
@@ -153,7 +154,7 @@ fn test_hello() {
     assert_eq(greeting.hello("Xero").as_str(), "Hello, Xero!")
 }
 $ xeroc test
-test greeting::test_hello ... ok
+test greeting.test_hello ... ok
 
 1 passed, 0 failed
 ```
@@ -177,10 +178,10 @@ fn test_shout() {
 
 ```console
 $ xeroc test
-test greeting::test_hello ... ok
-test greeting::test_shout ... FAILED
+test greeting.test_hello ... ok
+test greeting.test_shout ... FAILED
 
----- greeting::test_shout ----
+---- greeting.test_shout ----
 panic: assertion failed: left == right
   left: HELLO, YOU!
  right: Hello, YOU!

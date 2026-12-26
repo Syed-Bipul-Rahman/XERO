@@ -99,6 +99,8 @@ green
 blue
 ```
 
+`(0..3).rev()` goes through a range backwards: 2, 1, 0.
+
 `loop` repeats forever, until a `break`. A `break` in a `loop` can carry a
 value out of it, which makes `loop` an expression too:
 
@@ -199,11 +201,12 @@ fn main() {
 
 ```console
 $ xeroc check incomplete.xr
-error: non-exhaustive patterns: add a `_ => ...` arm to handle the remaining values
-  --> incomplete.xr:3:5
+error: non-exhaustive patterns: not every value of type `i32` is covered
+  --> incomplete.xr:3:11
   |
 3 |     match n {
-  |     ^
+  |           ^
+help: add a `_ => ...` arm to handle the remaining values
 
 error: could not compile due to 1 previous error
 ```

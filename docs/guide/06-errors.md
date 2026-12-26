@@ -79,21 +79,19 @@ fn average(a: &str, b: &str) -> Result<i64, &str> {
 }
 
 fn main() {
-    println(average("40", "60").unwrap())
-    if average("40", "sixty") is Err(e) {
-        println(e)
-    }
+    println(average("40", "60"))
+    println(average("40", "sixty"))
 }
 ```
 
 ```text
-50
-not a number
+Ok(50)
+Err(not a number)
 ```
 
-`try` makes every place where a function may stop early visible, which
-exceptions do not, and it compiles to an ordinary branch: there is no
-hidden cost.
+A `Result` prints as `Ok(...)` or `Err(...)`. `try` makes every place where
+a function may stop early visible, which exceptions do not, and it compiles
+to an ordinary branch: there is no hidden cost.
 
 `try` also works on an `Option` in a function that returns an `Option`: a
 `None` is returned at once.
@@ -210,7 +208,7 @@ fn line_count(path: &str) -> Result<usize, String> {
 
 fn main() {
     let n = line_count("no-such-file.txt") catch e {
-        println(&e)
+        println(e)
         0
     }
     println(n)

@@ -45,7 +45,37 @@ the whole chain of `.await`s pauses, and the thread can do something else.
 The compiler turns each async function into a state machine. A future is an
 ordinary value, as big as the variables it keeps across `.await`s: there is
 no hidden allocation and no runtime that must be running. `.await` is only
-allowed in an `async fn` or an `async { ... }` block.
+allowed in an `async fn` or an `async` block.
+
+An `async { ... }` block is a future made on the spot, like a closure.
+Giving it a result type, as in `async -> Result<i32, &str> { ... }`, lets
+`try`, `throw` and `return` work inside it, as in an `async fn`:
+
+```xero
+// async_block.xr
+import std.task
+
+async fn double(x: i32) -> i32 {
+    task.yield_now().await
+    x * 2
+}
+
+fn main() {
+    let limit = 100
+    let checked = async -> Result<i32, &str> {
+        let a = double(21).await
+        if a > limit {
+            throw "too big"
+        }
+        Ok(a)
+    }
+    println(task.block_on(checked))
+}
+```
+
+```text
+Ok(42)
+```
 
 ## Running many tasks
 
@@ -146,7 +176,7 @@ async fn ask(addr: SocketAddr, message: &str) -> Result<String, Error> {
 async fn client(addr: SocketAddr) {
     for message in ["hello", "async world"] {
         match ask(addr, message).await {
-            Ok(reply) => println(&reply)
+            Ok(reply) => println(reply)
             Err(e) => println("error: {}", e)
         }
     }

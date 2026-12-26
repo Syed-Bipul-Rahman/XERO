@@ -34,11 +34,17 @@ fn main() {
 
 ```console
 $ xeroc check counter.xr
-error: cannot mutate immutable variable `count`; declare it with `let mut count`
+error: cannot mutate immutable variable `count`
   --> counter.xr:4:5
   |
 4 |     count += 1
   |     ^^^^^^^^^^
+note: `count` is declared here without `mut`
+  --> counter.xr:3:9
+  |
+3 |     let count = 0
+  |         ^^^^^
+help: make it mutable: `let mut count`
 
 error: could not compile due to 1 previous error
 ```
@@ -150,15 +156,16 @@ fn main() {
 
 ```text
 1007
-142.857143
+142.85714285714286
 142
 44
 ```
 
 Without the `as i64`, the compiler would reject `total + count`. This is
 deliberate: a silent conversion between, say, a signed and an unsigned
-integer is a classic source of bugs. Floating-point numbers print with up to
-six digits after the point; chapter 8 shows how to choose the format.
+integer is a classic source of bugs. A floating-point number prints with as
+few digits as it takes to read back as exactly the same number; chapter 8
+shows how to choose the format.
 
 ### Overflow
 
@@ -361,6 +368,46 @@ fn main() {
 ```
 
 `tax` exists only inside the block.
+
+## Long lines
+
+A statement ends at the end of its line. To continue an expression on the
+next line, end the line with the operator; a method call may also continue
+on a line that starts with `.`:
+
+```xero fragment
+let total = price
+    + tax                 // wrong: a new statement
+let total = price +
+    tax                   // right
+let words = text.trim()
+    .split_whitespace()   // right
+```
+
+A line that starts with `+ tax` would be a statement of its own, which does
+nothing, so the compiler rejects it:
+
+```xero
+// continued.xr
+fn main() {
+    let price = 100
+    let total = price
+        - 20
+    println(total)
+}
+```
+
+```console
+$ xeroc check continued.xr
+error: the result of this `-` is never used, so this statement does nothing
+  --> continued.xr:5:9
+  |
+5 |         - 20
+  |         ^^^^
+help: a line that starts with `-` is a new statement; to continue the previous line, end that line with the operator instead
+
+error: could not compile due to 1 previous error
+```
 
 ## Comments
 

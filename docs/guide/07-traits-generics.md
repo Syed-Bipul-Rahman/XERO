@@ -175,7 +175,7 @@ fn main() {
     s.push(String.from("second"))
     println(s.len())
     if s.pop() is Some(top) {
-        println(&top)
+        println(top)
     }
 }
 ```

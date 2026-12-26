@@ -158,10 +158,11 @@ fn main() {
 ```console
 $ xeroc check triangle.xr
 error: non-exhaustive patterns: `Triangle(..)` not covered
-  --> triangle.xr:9:5
+  --> triangle.xr:9:11
   |
 9 |     match s {
-  |     ^
+  |           ^
+help: add an arm for it: `Shape.Triangle(_, _, _) => ...`, or a `_ => ...` arm for everything else
 
 error: could not compile due to 1 previous error
 ```
@@ -169,6 +170,50 @@ error: could not compile due to 1 previous error
 In a big program the compiler finds every place that needs updating for
 you. For that reason, prefer listing the variants to ending a `match` with
 a `_` arm, which would silently accept the new one.
+
+Inside a `match` on an enum, a variant can also be written without the
+enum's name: `Circle(r) => ...`. A name that is not a variant, on the other
+hand, is a new variable that matches anything. So a misspelt variant would
+quietly match every value; the compiler catches that, because the arms
+after it could never run:
+
+```xero
+// typo_variant.xr
+enum Light {
+    Red
+    Yellow
+    Green
+}
+
+fn action(l: Light) -> &str {
+    match l {
+        Red => "stop"
+        Yelow => "slow down"
+        Green => "go"
+    }
+}
+
+fn main() {
+    println(action(Light.Green))
+}
+```
+
+```console
+$ xeroc check typo_variant.xr
+error: this arm can never match: the arms before it already match every value it would
+  --> typo_variant.xr:12:9
+   |
+12 |         Green => "go"
+   |         ^^^^^
+note: `Yelow` is a new variable here, which matches any value
+  --> typo_variant.xr:11:9
+   |
+11 |         Yelow => "slow down"
+   |         ^^^^^
+help: did you mean the variant `Yellow`?
+
+error: could not compile due to 1 previous error
+```
 
 An enum whose variants carry no data is like an enumeration in C, and
 converts to an integer with `as`:
@@ -309,8 +354,9 @@ fields not listed.
 
 ## Printing your own types
 
-`println("{}", value)` needs to know how to show a value. Your types say so
-by implementing the `Display` trait (traits are the subject of chapter 7):
+`println(value)` and `println("{}", value)` need to know how to show a value.
+Your types say so by implementing the `Display` trait (traits are the subject
+of chapter 7):
 
 ```xero
 // display.xr
@@ -327,6 +373,7 @@ impl Display for Point {
 
 fn main() {
     let p = Point { x: 1, y: 2 }
+    println(p)
     println("p is {}", p)
     let text = format("{} and {}", p, Point { x: 3, y: 4 })
     println(text)
@@ -334,6 +381,7 @@ fn main() {
 ```
 
 ```text
+(1, 2)
 p is (1, 2)
 (1, 2) and (3, 4)
 ```
