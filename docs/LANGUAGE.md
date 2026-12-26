@@ -360,6 +360,11 @@ impl i32 {                                    // extension methods on any type
 Method calls borrow or dereference the receiver automatically (`u.rename("y")`
 borrows `u` mutably). All calls are statically dispatched.
 
+An `impl` for a type of another module, or for a built-in type, adds
+**extension methods**. They can be called only in the module that defines
+them and in the modules that import it, and they cannot replace a method the
+type already has (or one another module adds under the same name).
+
 ### Closures
 
 ```xero

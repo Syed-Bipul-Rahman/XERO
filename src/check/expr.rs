@@ -628,6 +628,24 @@ impl<'a> FnCx<'a> {
             span,
             format!("no method named `{name}` found for type `{}`", self.ts(ty)),
         );
+        // an extension method of a module that is not imported here
+        let head = |t: &Ty| match t {
+            Ty::Adt(id, _) => Ty::Adt(*id, Vec::new()),
+            t => t.clone(),
+        };
+        let want = head(ty.deref_all());
+        for (iid, im) in self.ck.impls.iter().enumerate() {
+            if im.trait_id.is_none()
+                && im.methods.contains_key(name)
+                && head(&im.self_ty) == want
+                && !self.ck.impl_visible(iid, self.module)
+            {
+                let path = &self.ck.modules[im.module as usize].path;
+                return d.help(format!(
+                    "`{name}` is an extension method from module `{path}`, which is not imported here: add `import {path}`"
+                ));
+            }
+        }
         let mut names: Vec<String> = Vec::new();
         for t in std::iter::once(ty.deref_all()).chain(tried.iter().map(|t| t.deref_all())) {
             for m in self.ck.members_of(t) {
@@ -3782,6 +3800,9 @@ impl<'a> FnCx<'a> {
             let Some(&fid) = im.methods.get(&name.name) else {
                 continue;
             };
+            if !self.ck.impl_visible(iid, self.module) {
+                continue;
+            }
             let impl_args = match gen {
                 Some(aid) => {
                     if !matches!(&im.self_ty, Ty::Adt(id, _) if *id == aid) {
@@ -3911,6 +3932,9 @@ impl<'a> FnCx<'a> {
             let Some(&fid) = self.ck.impls[iid].methods.get(name) else {
                 continue;
             };
+            if !self.ck.impl_visible(iid, self.module) {
+                continue;
+            }
             if let Some(args) = self.ck.match_impl(iid as ImplId, ty) {
                 return Some((fid, Some(args), None));
             }

@@ -135,6 +135,8 @@ pub struct ModuleDef {
     pub file: u32,
     pub scope: HashMap<String, Binding>,
     pub is_std: bool,
+    /// The modules this one imports (for extension methods).
+    pub imports: Vec<ModId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +476,7 @@ impl Checker {
                 file: pm.ast.file,
                 scope: HashMap::new(),
                 is_std: pm.is_std,
+                imports: Vec::new(),
             });
             for item in pm.ast.items {
                 self.collect_item(mid, item, &mut impl_decls, &mut imports);
@@ -795,6 +798,9 @@ impl Checker {
             self.error(Diagnostic::new(span, format!("module `{full}` not found")));
             return;
         };
+        if !self.modules[mid as usize].imports.contains(&target) {
+            self.modules[mid as usize].imports.push(target);
+        }
         if let Some(last) = imp.path.last() {
             self.record_def(last.span, Def::Module(target));
         }
@@ -1452,6 +1458,25 @@ impl Checker {
         });
     }
 
+    /// Can code in module `from` use the methods of inherent impl `iid`? An
+    /// extension (an impl outside the module of the type it is for, or a
+    /// user module's impl of a built-in type) is visible only in its own
+    /// module and in the modules that import it. The standard library's
+    /// impls are visible everywhere.
+    pub fn impl_visible(&self, iid: usize, from: ModId) -> bool {
+        let im = &self.impls[iid];
+        let m = im.module;
+        if im.trait_id.is_some() || self.modules[m as usize].is_std || m == from {
+            return true;
+        }
+        if let Ty::Adt(id, _) = &im.self_ty {
+            if self.adts[*id as usize].module == m {
+                return true;
+            }
+        }
+        self.modules[from as usize].imports.contains(&m)
+    }
+
     /// Two inherent impls (in any modules) for types that overlap must not
     /// define a method of the same name: both would be `Type.name`.
     fn check_duplicate_methods(&mut self, iid: usize) {
@@ -1469,14 +1494,32 @@ impl Checker {
             let mut errs = Vec::new();
             for (name, &fid) in names {
                 if let Some(&prev) = self.impls[other].methods.get(name) {
-                    let ty = self.ty_str(&self.impls[iid].self_ty);
-                    errs.push(
+                    // reported at the one outside the standard library
+                    let std_of =
+                        |f: FnId| self.modules[self.fns[f as usize].module as usize].is_std;
+                    let (here, there) = if std_of(fid) {
+                        (prev, fid)
+                    } else {
+                        (fid, prev)
+                    };
+                    let ty = match &self.impls[iid].self_ty {
+                        Ty::Adt(id, _) => self.adts[*id as usize].name.clone(),
+                        t => self.ty_str(t),
+                    };
+                    let span = self.fns[here as usize].decl.name.span;
+                    errs.push(if std_of(there) {
                         Diagnostic::new(
-                            self.fns[fid as usize].decl.name.span,
+                            span,
+                            format!("`{ty}` already has a method `{name}`; an extension method cannot replace it"),
+                        )
+                        .help("give the method another name")
+                    } else {
+                        Diagnostic::new(
+                            span,
                             format!("duplicate definitions of method `{name}` for `{ty}`"),
                         )
-                        .note(self.fns[prev as usize].decl.name.span, "first defined here"),
-                    );
+                        .note(self.fns[there as usize].decl.name.span, "first defined here")
+                    });
                 }
             }
             for e in errs {
