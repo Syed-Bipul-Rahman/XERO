@@ -13,6 +13,8 @@
 * Adds async networking to `std.net`: `AsyncTcpListener`, `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, ...) and `AsyncUdpSocket`, driven by a reactor thread, so one thread can serve many connections with `std.task`.
 * Fixes `try` and `throw` inside `async fn`s, which produced invalid code.
 * Fixes `xeroc fmt` refusing a file without a final line break.
+* Adds `xeroc lsp`, a language server: errors as you type (for unsaved text, across a project), go to definition, hover with types and doc comments, completion, document outline and formatting. It never fetches dependencies. `editors/vscode` has a VS Code extension with syntax highlighting.
+* Fixes large programs being rejected as having "too many generic instantiations"; runaway generic recursion is now caught in milliseconds.
 
 ## 0.8.0
 
