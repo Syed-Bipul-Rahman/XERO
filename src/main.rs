@@ -202,14 +202,58 @@ fn main() {
     if cmd == "test" {
         test_filter = input.take().map(|p: PathBuf| p.display().to_string());
     }
+    // a file inside a project (`xeroc check tests/parse.xr`) is compiled
+    // with the project's modules and dependencies
+    let mut file_project = None;
+    if let Some(f) = &input {
+        let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        if let Some(dir) = abs.parent() {
+            if let Ok(p) = xeroc::project::Project::find(dir) {
+                if abs.starts_with(&p.dir) {
+                    file_project = Some((p, abs));
+                }
+            }
+        }
+    }
+    let mut display_base = None;
     let input = match input {
-        Some(i) => i,
+        Some(i) => {
+            if let Some((p, abs)) = file_project {
+                let opts = xeroc::project::ResolveOptions {
+                    locked,
+                    update: None,
+                    ..Default::default()
+                };
+                let resolved = p.resolve(&opts).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    exit(1);
+                });
+                packages = resolved.packages;
+                let is_lib = p.root().map(|(_, l)| l).unwrap_or(false);
+                if is_lib {
+                    packages.push((p.manifest.name.clone(), p.src()));
+                }
+                if abs.parent() != Some(p.src().as_path()) {
+                    module_dirs.push(p.src());
+                }
+                // a test file, or the library itself, has no `main`
+                let is_test = abs.starts_with(p.dir.join("tests"));
+                if cmd == "check" && (is_test || (is_lib && abs == p.src().join("lib.xr"))) {
+                    lib = true;
+                }
+                display_base = Some(p.dir.clone());
+                abs
+            } else {
+                i
+            }
+        }
         None => {
             let cwd = std::env::current_dir().unwrap_or_default();
             let p = xeroc::project::Project::find(&cwd).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 exit(2);
             });
+            display_base = Some(p.dir.clone());
             let opts = xeroc::project::ResolveOptions {
                 locked,
                 update: None,
@@ -234,6 +278,9 @@ fn main() {
             // a library's tests import it by its name
             if is_lib {
                 packages.push((p.manifest.name.clone(), p.src()));
+            }
+            if is_lib && cmd == "check" {
+                lib = true;
             }
             if is_lib && matches!(cmd, "build" | "run") {
                 if cmd == "run" {
@@ -278,6 +325,7 @@ fn main() {
             packages,
             root_suffix: None,
             debug,
+            display_base: display_base.clone(),
         };
         exit(run_tests(&p, &base, test_filter.as_deref()));
     }
@@ -285,7 +333,7 @@ fn main() {
         let opts = Options {
             input,
             output: None,
-            emit: Emit::Xir,
+            emit: Emit::LlvmRaw, // (no output; nothing is written)
             opt_level,
             target,
             lib,
@@ -296,6 +344,7 @@ fn main() {
             packages,
             root_suffix: None,
             debug,
+            display_base: display_base.clone(),
         };
         let mut fe = xeroc::driver::Frontend {
             sm: Default::default(),
@@ -303,7 +352,7 @@ fn main() {
         match xeroc::driver::compile_to_llvm(&mut fe, &opts) {
             Ok(_) => return,
             Err(xeroc::driver::FrontendError::Diags(ds)) => {
-                eprint!("{}", fe.render(&ds));
+                eprint!("{}", fe.render_from(&ds, opts.display_base.as_deref()));
                 exit(1);
             }
             Err(xeroc::driver::FrontendError::Io(e)) => {
@@ -337,6 +386,7 @@ fn main() {
         packages,
         root_suffix: None,
         debug,
+        display_base,
     };
     match build(&opts) {
         Ok(path) => {

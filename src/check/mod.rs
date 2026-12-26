@@ -12,6 +12,7 @@ mod expr;
 mod format;
 mod pat;
 pub mod record;
+mod spill;
 mod suspend;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -20,6 +21,12 @@ use crate::ast::{self, FnDecl, GenericParam, Ident, ItemKind, SelfKind, TypeExpr
 use crate::diag::{Diagnostic, Result, Span};
 use crate::types::{match_template, AdtId, DynBase, DynTy, FloatTy, IntTy, Ty, TyFmt};
 use crate::xir;
+
+/// The most nodes a type argument of a function instance may have: more only
+/// comes from runaway instantiation (`f((x, x))` in `f<T>`).
+const MAX_TYPE_SIZE: usize = 5000;
+/// The deepest nesting of such a type argument (real types stay far below).
+const MAX_TYPE_DEPTH: usize = 400;
 
 pub use consteval::ConstValue;
 
@@ -992,6 +999,108 @@ impl Checker {
                 self.error(Diagnostic::new(span, format!("recursive type `{name}` has infinite size; use a raw pointer for indirection")));
             }
         }
+        self.check_expansive_adts();
+    }
+
+    /// Reject polymorphic recursion in type definitions, such as
+    /// `struct L<T> { next: Option<Box<L<(T, T)>>> }`: `L<i32>` would contain
+    /// `L<(i32, i32)>`, which contains `L<((i32, i32), (i32, i32))>`, and so
+    /// on, so a program using it would never finish instantiating its types
+    /// (drop glue, `Send` checks). The graph has a node per generic parameter
+    /// of each type; a field of `D` mentioning `C<.., A, ..>` adds an edge from
+    /// each parameter `P` of `D` in `A` to that parameter of `C`, an expanding
+    /// edge unless `A` is just `P`. A cycle through an expanding edge means
+    /// infinitely many instances.
+    fn check_expansive_adts(&mut self) {
+        fn walk(t: &Ty, out: &mut Vec<(AdtId, usize, u32, bool)>) {
+            match t {
+                Ty::Adt(c, args) => {
+                    for (j, a) in args.iter().enumerate() {
+                        let mut ps = Vec::new();
+                        a.params(&mut ps);
+                        for p in ps {
+                            out.push((*c, j, p, *a != Ty::Param(p)));
+                        }
+                        walk(a, out);
+                    }
+                }
+                Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => walk(t, out),
+                Ty::Tuple(ts) => ts.iter().for_each(|t| walk(t, out)),
+                Ty::FnPtr(ps, r) => {
+                    ps.iter().for_each(|t| walk(t, out));
+                    walk(r, out);
+                }
+                _ => {}
+            }
+        }
+        // node: (adt, parameter); edges: node -> (node, expanding, field span)
+        type Node = (AdtId, usize);
+        let mut edges: HashMap<Node, Vec<(Node, bool, Span)>> = HashMap::new();
+        for (id, a) in self.adts.iter().enumerate() {
+            if a.generics.is_empty() {
+                continue;
+            }
+            let spans: Vec<Span> = match &a.kind {
+                AdtKind::Struct(fs) => fs.iter().map(|f| f.ty.span).collect(),
+                AdtKind::Enum(vs) => vs
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|t| t.span))
+                    .collect(),
+            };
+            for (f, span) in a
+                .fields
+                .iter()
+                .chain(a.variants.iter().flatten())
+                .zip(spans)
+            {
+                let mut out = Vec::new();
+                walk(f, &mut out);
+                for (c, j, p, expanding) in out {
+                    edges.entry((id as AdtId, p as usize)).or_default().push((
+                        (c, j),
+                        expanding,
+                        span,
+                    ));
+                }
+            }
+        }
+        let reaches = |from: (AdtId, usize), to: (AdtId, usize)| {
+            let mut seen = HashSet::new();
+            let mut work = vec![from];
+            while let Some(n) = work.pop() {
+                if n == to {
+                    return true;
+                }
+                if seen.insert(n) {
+                    if let Some(es) = edges.get(&n) {
+                        work.extend(es.iter().map(|e| e.0));
+                    }
+                }
+            }
+            false
+        };
+        let mut errs = Vec::new();
+        let mut reported = HashSet::new();
+        let mut nodes: Vec<_> = edges.keys().copied().collect();
+        nodes.sort();
+        for from in nodes {
+            for &(to, expanding, span) in &edges[&from] {
+                if expanding && reaches(to, from) && reported.insert(from.0) {
+                    let a = &self.adts[from.0 as usize];
+                    let p = &a.generics[from.1].name.name;
+                    errs.push(Diagnostic::new(
+                        span,
+                        format!(
+                            "recursive type `{}` would need infinitely many instances: it contains itself with `{p}` wrapped in a larger type; recurse with the same type parameters",
+                            a.name
+                        ),
+                    ));
+                }
+            }
+        }
+        for e in errs {
+            self.error(e);
+        }
     }
 
     /// Does a value of type `t` contain a `target` by value (through fields,
@@ -1296,6 +1405,39 @@ impl Checker {
         });
     }
 
+    /// Two inherent impls (in any modules) for types that overlap must not
+    /// define a method of the same name: both would be `Type.name`.
+    fn check_duplicate_methods(&mut self, iid: usize) {
+        for other in 0..iid {
+            if self.impls[other].trait_id.is_some()
+                || !templates_unify(
+                    std::slice::from_ref(&self.impls[other].self_ty),
+                    std::slice::from_ref(&self.impls[iid].self_ty),
+                )
+            {
+                continue;
+            }
+            let mut names: Vec<(&String, &FnId)> = self.impls[iid].methods.iter().collect();
+            names.sort();
+            let mut errs = Vec::new();
+            for (name, &fid) in names {
+                if let Some(&prev) = self.impls[other].methods.get(name) {
+                    let ty = self.ty_str(&self.impls[iid].self_ty);
+                    errs.push(
+                        Diagnostic::new(
+                            self.fns[fid as usize].decl.name.span,
+                            format!("duplicate definitions of method `{name}` for `{ty}`"),
+                        )
+                        .note(self.fns[prev as usize].decl.name.span, "first defined here"),
+                    );
+                }
+            }
+            for e in errs {
+                self.error(e);
+            }
+        }
+    }
+
     fn validate_impls(&mut self) {
         let send = self.prelude_trait("Send");
         let sync = self.prelude_trait("Sync");
@@ -1316,6 +1458,7 @@ impl Checker {
                 continue;
             }
             let Some(tid) = self.impls[iid].trait_id else {
+                self.check_duplicate_methods(iid);
                 continue;
             };
             let span = self.impls[iid].span;
@@ -1725,7 +1868,9 @@ impl Checker {
                 let a = &self.adts[*id as usize];
                 !a.is_enum() && a.drop_impl.is_none()
             }
-            Ty::Tuple(_) => true,
+            // a `move` closure called once owns its captures: moving one
+            // out leaves the others (`f(captured_vec, captured_int)`)
+            Ty::Tuple(_) | Ty::Closure(_) => true,
             _ => false,
         }
     }
@@ -2618,13 +2763,13 @@ impl Checker {
         while let Some((key, name)) = self.queue.pop_front() {
             let count = per_fn.entry(key.fid).or_insert(0);
             *count += 1;
-            // a type nested this deeply only comes from instantiating
-            // without end (each step wrapping the last type)
-            let too_deep = key
-                .targs
-                .iter()
-                .chain(key.self_ty.iter())
-                .any(|t| t.depth() > 100);
+            // a type nested this deeply, or this large, only comes from
+            // instantiating without end (each step wrapping the last type,
+            // or doubling it: `f((x, x))`)
+            let too_deep =
+                key.targs.iter().chain(key.self_ty.iter()).any(|t| {
+                    t.depth() > MAX_TYPE_DEPTH || t.size_up_to(MAX_TYPE_SIZE) > MAX_TYPE_SIZE
+                });
             if *count > 5000 || too_deep {
                 let span = self.fns[key.fid as usize].decl.name.span;
                 self.error(Diagnostic::new(
@@ -2642,7 +2787,8 @@ impl Checker {
             match checked {
                 Ok((f, closures)) => {
                     // a function and the closures defined in it
-                    for f in std::iter::once(f).chain(closures) {
+                    for mut f in std::iter::once(f).chain(closures) {
+                        f.body = spill::spill_exits(f.body, &mut f.locals);
                         let mut tys = Vec::new();
                         for l in &f.locals {
                             tys.push(l.ty.clone());

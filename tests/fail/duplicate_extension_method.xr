@@ -1,0 +1,10 @@
+// Two modules adding a method of the same name to the same type: an error
+// (it used to fail in LLVM with "invalid redefinition").
+import dup_methods.a
+import dup_methods.b
+
+fn main() {
+    println(3.twice())
+}
+// error: duplicate definitions of method `twice` for `i32`
+// error: dup_methods/b.xr:4:12

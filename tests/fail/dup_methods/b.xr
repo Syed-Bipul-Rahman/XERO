@@ -1,0 +1,7 @@
+module dup_methods.b
+
+impl i32 {
+    pub fn twice(&self) -> i32 {
+        *self + *self
+    }
+}

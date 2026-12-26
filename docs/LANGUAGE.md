@@ -196,10 +196,11 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
 6. **Fields move one at a time.** Moving a field out of a local struct or tuple
    (`take(out.stdout)`) leaves its other fields usable; they are destroyed with
    it at the end of its scope. The moved field, and the value as a whole, can't
-   be used again (a struct with a `drop` block can't have fields moved out).
+   be used again until the field is assigned a new value
+   (`out.stdout = String.new()`); a struct with a `drop` block can't have
+   fields moved out.
    This works in `async fn`s too, across `.await`s; a future dropped while
-   suspended destroys only the fields still in place. (Captures of closures
-   and `async` blocks still move as a whole.)
+   suspended destroys only the fields still in place.
 
 ```xero
 struct Resource { id: i32 }
@@ -386,6 +387,9 @@ twice(|x| x - 1, 3)                     // so are closures without captures
   `return` needs a return type: `|x: i32| -> i32 { ... }`.
 * `fn(A) -> R` values are plain function pointers, compatible with C callbacks.
   Only closures without captures convert to them.
+* A generic function used as a value takes its type arguments explicitly
+  (`let f = max<i64>`) or from the function type expected there
+  (`let f: fn(i64, i64) -> i64 = max`, or a `fn(...)` parameter).
 * A field holding a closure is called like a method: `self.on_click(x)`.
 
 ## 6. Traits and generics
@@ -736,10 +740,10 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 
 | Module | Contents |
 |---|---|
-| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`, `Future`, `Poll`, `Context`, `Waker` |
+| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
 | `std.mem` | `Box<T>` (`new get get_mut set into_inner as_ptr`; method calls reach the boxed value), `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
-| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
+| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice contains iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
 | `std.string` | `String`: `from new from_utf8 push_str push_byte push_int as_str as_bytes into_bytes len is_empty truncate equals clear`, `+` and `+=` with a `&str`, every `str` method, and `is_utf8` |
 | `std.collections` | `HashMap<K, V>` (`new with_capacity len is_empty insert get get_mut contains_key remove get_or_insert_with clear iter keys values`, `map[&key]`), `HashSet<T>` (`new len is_empty insert contains remove clear iter`), `TreeMap<K, V>` in key order (`new len is_empty insert get get_mut contains_key remove first last clear iter keys values`), `VecDeque<T>` (`new len is_empty push_back push_front pop_back pop_front front back get get_mut clear iter`, `d[i]`). Map and set lookups take any borrowed form of the key (`&str` for a `String` key) |
 | `std.math` | `min max clamp abs isqrt sqrt pow_int gcd PI E` |
@@ -796,6 +800,10 @@ println("{:08.3} {:x}", 3.14159, 255)          // 0003.142 ff
 | `{:.2}` | 2 digits after the point |
 | `{:x}` `{:X}` `{:b}` `{:o}` | an integer in hex, upper-case hex, binary or octal |
 | `{{` `}}` | a literal brace |
+
+Floats print the shortest digits that read back as the same value, in full
+rather than with an exponent (`0.1`, `1e20` as `100000000000000000000.0`,
+`1e-7` as `0.0000001`); `{:.2}` rounds the exact value half to even.
 
 Every argument must be used, and `{}` needs the `Display` trait. Implement it
 to format your own types:
@@ -1183,7 +1191,11 @@ textutil = { git = "https://github.com/someone/textutil", rev = "v1.2.0" }
 
 Inside a project, `xeroc build`, `xeroc run`, `xeroc check` and `xeroc test`
 take no file name. `build` writes `build/<name>` (a library builds
-`build/<name>.o`). A dependency is imported by its name, which loads its
+`build/<name>.o`). Given a file of the project (`xeroc check
+tests/parse.xr`), they compile it with the project's modules and
+dependencies; diagnostics show paths relative to the project. Like `xeroc
+build`, this resolves the project's dependencies first, which can fetch git
+dependencies and write `xero.lock` (use `--locked` to refuse changes). A dependency is imported by its name, which loads its
 `src/lib.xr`, or as `geometry.shapes` for its `src/shapes.xr`. Git
 dependencies are fetched into `build/deps` at the given tag, branch or commit,
 and pinned to an exact commit in `xero.lock` (see Lock files below);

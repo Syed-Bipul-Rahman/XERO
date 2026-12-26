@@ -1,0 +1,15 @@
+// The same through another type: `A<T>` holds `B<T>`, which holds `A<Vec<T>>`.
+enum A<T> {
+    Nil
+    More(T, Box<B<T>>)
+}
+
+struct B<U> {
+    a: A<Vec<U>>
+}
+
+fn main() {
+    let a: A<i32> = A.Nil
+    let _ = a
+}
+// error: recursive type `B` would need infinitely many instances

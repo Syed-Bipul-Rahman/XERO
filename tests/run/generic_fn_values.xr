@@ -1,0 +1,37 @@
+// A generic function used as a value: with explicit type arguments, also at
+// the end of a line or in an array, or with the type arguments taken from
+// the expected function type.
+
+struct Big {
+    a: [i64; 8]
+}
+
+fn same<T>(x: T) -> T {
+    x
+}
+
+fn pick<T, U>(x: T, u: U) -> T {
+    x
+}
+
+fn twice(f: fn(i32) -> i32, x: i32) -> i32 {
+    f(f(x))
+}
+
+fn main() {
+    let f: fn(Big) -> Big = same<Big>
+    let g: fn(i64) -> i64 = same
+    let h = same<u8>
+    let fs = [same<i32>, same<i32>]
+    let p: fn(bool, i8) -> bool = pick
+    println("{} {} {} {}", f(Big { a: [3; 8] }).a[2], g(5), h(6), fs[1](7))
+    println("{} {}", twice(same, 8), p(true, 1))
+    let a = 1
+    let b = 2
+    println("{}", a < b >> 1)
+}
+
+// output:
+// 3 5 6 7
+// 8 true
+// false

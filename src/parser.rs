@@ -967,7 +967,9 @@ impl Parser {
     }
 
     /// Speculatively parse `<T, U>` in expression position; only succeeds
-    /// when followed by `(`, `.` or `{`, otherwise rewinds (it was `<`).
+    /// when followed by a token that can follow them (`(`, `.`, `{`, `,`, a
+    /// closing bracket or the end of the statement), otherwise rewinds (it
+    /// was `<`).
     fn try_generic_args(&mut self) -> Option<Vec<TypeExpr>> {
         if !self.at(&Tok::Lt) {
             return None;
@@ -991,11 +993,21 @@ impl Parser {
         })();
         match res {
             // `f<T>(..)`, `Vec<T>.new()`, `Point<T> { .. }`, and generic
-            // functions used as values: `apply(double<i64>, x)`
+            // functions used as values: `apply(double<i64>, x)`,
+            // `let f = double<i64>`, `[double<i64>]` (as comparisons, `a < b >`
+            // followed by any of these would be an error anyway)
             Ok(args)
                 if matches!(
                     self.raw(),
-                    Tok::LParen | Tok::Dot | Tok::Comma | Tok::RParen
+                    Tok::LParen
+                        | Tok::Dot
+                        | Tok::Comma
+                        | Tok::RParen
+                        | Tok::RBracket
+                        | Tok::RBrace
+                        | Tok::Semi
+                        | Tok::Newline
+                        | Tok::Eof
                 ) || (*self.raw() == Tok::LBrace && !self.no_struct) =>
             {
                 Some(args)
