@@ -8,6 +8,8 @@ use crate::diag::{Diagnostic, Result, Span};
 use crate::types::{match_template, AdtId, FloatTy, IntTy, Ty};
 use crate::xir::{self, BindMode, ExprKind as K, LocalId, Pat, Place, UseKind};
 
+const FUTURE_DROPPED: &str = "this future is dropped without running: futures do nothing until polled; `.await` it, or run it with `task.block_on`";
+
 pub type X = xir::Expr;
 
 /// Placeholder return type of an `-> impl Trait` function in signatures.
@@ -985,7 +987,16 @@ impl<'a> FnCx<'a> {
             _ => {}
         }
         if expected.is_unit() && matches!(v.ty, Ty::Frame(_)) {
-            return self.err(span, "this future is dropped without running: futures do nothing until polled; `.await` it, or run it with `task.block_on`");
+            // at the future itself, not at a block that ends with it (such
+            // as the function body)
+            let mut at = &v;
+            while let K::Block(b) = &at.kind {
+                match &b.tail {
+                    Some(t) => at = t,
+                    None => break,
+                }
+            }
+            return self.err(at.span, FUTURE_DROPPED);
         }
         if expected.is_unit() {
             // value in statement context: evaluate and discard
@@ -1316,6 +1327,9 @@ impl<'a> FnCx<'a> {
                     } else {
                         self.expr(e, None)?
                     };
+                    if matches!(v.ty, Ty::Frame(_)) {
+                        return self.err(v.span, FUTURE_DROPPED);
+                    }
                     let v = if stmt_ctx && !v.ty.is_unit() && !v.ty.is_never() {
                         self.coerce(v, &Ty::unit(), e.span)?
                     } else {
