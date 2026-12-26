@@ -2,6 +2,7 @@
 name = "xeroc"
 version = "0.10.0"
 edition = "2021"
+rust-version = "1.82"
 description = "The Xero compiler: a minimal, native, zero-runtime-cost systems language"
 license = "MIT OR Apache-2.0"
 
