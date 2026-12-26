@@ -46,8 +46,8 @@ the end of its line (you may use `;` to put two statements on one line), and
 `println` is part of the *prelude*, a small set of names that every file can
 use.
 
-`xeroc build` compiles without running. It writes an executable next to the
-source file:
+`xeroc build` compiles without running. It writes an executable to the
+current directory (`-o` chooses another name):
 
 ```console
 $ xeroc build hello.xr

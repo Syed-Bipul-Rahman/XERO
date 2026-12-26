@@ -99,9 +99,7 @@ fn run_console(cwd: &mut PathBuf, body: &str, bin: &Path, at: &str, failures: &m
         let (got, new_cwd) = shell(cwd, &cmd, bin);
         *cwd = new_cwd;
         if got.trim_end() != want.trim_end() {
-            failures.push(format!(
-                "{at}: `$ {cmd}`\n--- want\n{want}--- got\n{got}"
-            ));
+            failures.push(format!("{at}: `$ {cmd}`\n--- want\n{want}--- got\n{got}"));
         }
     }
 }
