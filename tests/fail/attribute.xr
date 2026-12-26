@@ -1,0 +1,5 @@
+#[inline]
+fn f() {}
+
+fn main() {}
+// error: attributes (`#[...]`) are not supported yet

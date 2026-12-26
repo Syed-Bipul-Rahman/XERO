@@ -453,7 +453,7 @@ const KEYWORDS: &[&str] = &[
     "module", "import", "pub", "let", "mut", "const", "static", "fn", "return", "if", "else",
     "match", "for", "while", "loop", "break", "continue", "struct", "enum", "trait", "impl",
     "type", "where", "move", "copy", "drop", "unsafe", "async", "await", "spawn", "try", "catch",
-    "throw", "true", "false", "as", "in", "is", "self", "Self", "export",
+    "throw", "true", "false", "as", "in", "is", "self", "Self", "export", "extends", "dyn",
 ];
 
 fn item_kind(k: SymKind) -> u32 {

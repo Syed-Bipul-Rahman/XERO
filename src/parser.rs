@@ -18,6 +18,9 @@ pub struct Parser {
     nl: Vec<bool>,
     /// Struct literals are not allowed in `if`/`while`/`match`/`for` heads.
     no_struct: bool,
+    /// An ambiguous `a < b, c > (d)` was read as generic arguments: the
+    /// error to report.
+    ambiguous: Option<Diagnostic>,
 }
 
 pub fn parse_module(file: u32, toks: Vec<Token>) -> Result<Module> {
@@ -27,8 +30,13 @@ pub fn parse_module(file: u32, toks: Vec<Token>) -> Result<Module> {
         file,
         nl: vec![true],
         no_struct: false,
+        ambiguous: None,
     };
-    p.module()
+    let m = p.module();
+    if let Some(d) = p.ambiguous.take() {
+        return Err(d);
+    }
+    m
 }
 
 impl Parser {
@@ -139,7 +147,33 @@ impl Parser {
                 let span = self.bump().span;
                 Ok(Ident { name, span })
             }
+            Tok::Kw(k) => {
+                let w = crate::lexer::kw_name(k);
+                let d = Diagnostic::new(
+                    self.span(),
+                    if crate::lexer::is_reserved(k) {
+                        format!("`{w}` is a reserved word and cannot be used as a name")
+                    } else {
+                        format!("expected a name, found the keyword `{w}`")
+                    },
+                )
+                .help(format!("`{w}` is a keyword; choose another name"));
+                Err(d)
+            }
             t => self.err(format!("expected identifier, found {}", t.describe())),
+        }
+    }
+
+    /// A reserved word (`extern`, `yield`, `macro`, `union`) where code is.
+    fn reserved(&mut self, k: Kw) -> Diagnostic {
+        let w = crate::lexer::kw_name(k);
+        let d = Diagnostic::new(
+            self.span(),
+            format!("`{w}` is reserved for a future version of Xero"),
+        );
+        match k {
+            Kw::Extern => d.help("declare a C function as `unsafe fn name(...)` without a body"),
+            _ => d,
         }
     }
 
@@ -245,7 +279,15 @@ impl Parser {
         let vis = if self.eat_kw(Kw::Pub) {
             Vis::Pub
         } else {
-            self.eat_kw(Kw::Private);
+            if matches!(self.peek(), Tok::Ident(w) if w == "private")
+                && matches!(self.peek_at(1), Tok::Kw(_))
+            {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "`private` was removed: items are private unless marked `pub`",
+                )
+                .help("remove `private`"));
+            }
             Vis::Private
         };
         let kind = match self.peek().clone() {
@@ -344,6 +386,7 @@ impl Parser {
                 return self.err("`spawn { ... }` is an expression; use it inside a function body")
             }
             Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
+            Tok::Kw(k) if crate::lexer::is_reserved(k) => return Err(self.reserved(k)),
             t => {
                 return self.err(format!(
                     "expected an item (fn, struct, enum, trait, impl, import, ...), found {}",
@@ -819,7 +862,7 @@ impl Parser {
                 }
                 TypeKind::Impl(bounds)
             }
-            Tok::Ident(name) if name == "dyn" && matches!(self.peek_at(1), Tok::Ident(_)) => {
+            Tok::Kw(Kw::Dyn) => {
                 self.bump();
                 // `dyn Shape + Send`: the `+` binds as in `impl A + B`
                 let mut bounds = vec![self.ty()?];
@@ -1010,6 +1053,51 @@ impl Parser {
                         | Tok::Eof
                 ) || (*self.raw() == Tok::LBrace && !self.no_struct) =>
             {
+                // `f(a < b, c > (d))`: two comparisons, or a call of
+                // `a<b, c>`? Names that look like values make it an error.
+                let in_list = !self.nl.last().copied().unwrap_or(true);
+                let value_like = |t: &TypeExpr| match &t.kind {
+                    TypeKind::Path(segs, targs) => {
+                        segs.len() == 1
+                            && targs.is_empty()
+                            && segs[0].name.starts_with(|c: char| c.is_ascii_lowercase())
+                            && !matches!(
+                                segs[0].name.as_str(),
+                                "i8" | "i16"
+                                    | "i32"
+                                    | "i64"
+                                    | "isize"
+                                    | "u8"
+                                    | "u16"
+                                    | "u32"
+                                    | "u64"
+                                    | "usize"
+                                    | "f32"
+                                    | "f64"
+                                    | "bool"
+                                    | "str"
+                            )
+                    }
+                    _ => false,
+                };
+                if in_list
+                    && *self.raw() == Tok::LParen
+                    && args.len() >= 2
+                    && args.iter().any(value_like)
+                {
+                    let span = Span::new(
+                        self.file,
+                        self.toks[save.saturating_sub(1)].span.lo,
+                        self.prev_span().hi,
+                    );
+                    self.ambiguous = Some(
+                        Diagnostic::new(
+                            span,
+                            "ambiguous `<` ... `>(`: this reads as generic arguments, but it may be two comparisons",
+                        )
+                        .help("put each comparison in parentheses: `(a < b), (c > d)`"),
+                    );
+                }
                 Some(args)
             }
             _ => {
@@ -1078,14 +1166,7 @@ impl Parser {
         let async_block = matches!(self.peek(), Tok::Kw(Kw::Async))
             && !matches!(self.peek_at(1), Tok::Kw(Kw::Fn));
         if let Tok::Kw(
-            k @ (Kw::Async
-            | Kw::Await
-            | Kw::Own
-            | Kw::Fn
-            | Kw::Struct
-            | Kw::Enum
-            | Kw::Impl
-            | Kw::Trait),
+            k @ (Kw::Async | Kw::Await | Kw::Fn | Kw::Struct | Kw::Enum | Kw::Impl | Kw::Trait),
         ) = self.peek().clone()
         {
             let what = crate::lexer::kw_name(k);
@@ -1097,9 +1178,6 @@ impl Parser {
             return self.err(match k {
                 Kw::Async => "`async fn` items must be declared at module level".to_string(),
                 Kw::Await => AWAIT_IS_POSTFIX.to_string(),
-                Kw::Own => {
-                    "`own` is reserved; ownership is the default for every binding".to_string()
-                }
                 _ => format!("`{what}` items must be declared at module level"),
             });
         }
@@ -1259,7 +1337,7 @@ impl Parser {
                 let e = self.unary()?;
                 Ok(mk(self, ExprKind::Unary(UnOp::Neg, Box::new(e))))
             }
-            Tok::Bang | Tok::Tilde => {
+            Tok::Bang => {
                 self.bump();
                 let e = self.unary()?;
                 Ok(mk(self, ExprKind::Unary(UnOp::Not, Box::new(e))))
@@ -1281,11 +1359,22 @@ impl Parser {
                     inner
                 })
             }
-            Tok::Kw(Kw::Borrow) => {
-                self.bump();
-                let m = self.eat_kw(Kw::Mut);
-                let e = self.unary()?;
-                Ok(mk(self, ExprKind::Ref(m, Box::new(e))))
+            // `borrow x` / `borrow mut x` were spellings of `&x` / `&mut x`
+            Tok::Ident(w)
+                if w == "borrow"
+                    && matches!(
+                        self.peek_at(1),
+                        Tok::Ident(_) | Tok::Kw(Kw::Mut | Kw::SelfValue)
+                    ) =>
+            {
+                let m = matches!(self.peek_at(1), Tok::Kw(Kw::Mut));
+                let (old, new) = if m {
+                    ("borrow mut x", "&mut x")
+                } else {
+                    ("borrow x", "&x")
+                };
+                Err(Diagnostic::new(self.span(), format!("`{old}` was removed"))
+                    .help(format!("write `{new}`")))
             }
             Tok::Kw(Kw::Move) if matches!(self.peek_at(1), Tok::Pipe | Tok::OrOr) => {
                 self.bump();
@@ -1682,6 +1771,7 @@ impl Parser {
                 }))
             }
             Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
+            Tok::Kw(k) if crate::lexer::is_reserved(k) => return Err(self.reserved(k)),
             t => return self.err(format!("expected an expression, found {}", t.describe())),
         };
         Ok(Expr {
@@ -1872,6 +1962,16 @@ impl Parser {
                 } else {
                     PatKind::Variant(path, None)
                 }
+            }
+            Tok::Kw(k) if !matches!(k, Kw::True | Kw::False | Kw::Mut | Kw::SelfType) => {
+                let w = crate::lexer::kw_name(k);
+                let msg = if crate::lexer::is_reserved(k) {
+                    format!("`{w}` is a reserved word and cannot be used as a name")
+                } else {
+                    format!("expected a pattern, found the keyword `{w}`")
+                };
+                return Err(Diagnostic::new(self.span(), msg)
+                    .help(format!("`{w}` is a keyword; choose another name")));
             }
             t => return self.err(format!("expected a pattern, found {}", t.describe())),
         };

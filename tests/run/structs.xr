@@ -87,7 +87,7 @@ fn main() {
     user.greet()
 
     let c = Circle { radius: 2.0 }
-    let r = Rect(3.0, 4.0)
+    let r = Rect { w: 3.0, h: 4.0 }
     c.describe()
     r.describe()
     println(total_area(&c, &r))

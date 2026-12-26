@@ -559,7 +559,7 @@ fn run_tests(p: &xeroc::project::Project, base: &Options, filter: Option<&str>) 
         let src = std::fs::read_to_string(f).unwrap_or_default();
         let names: Vec<String> = xeroc::project::test_names(&src)
             .into_iter()
-            .filter(|n| filter.is_none_or(|w| n.contains(w) || stem.contains(w)))
+            .filter(|n| filter.is_none_or(|w| format!("{stem}.{n}").contains(w)))
             .collect();
         if names.is_empty() {
             continue;
@@ -581,18 +581,18 @@ fn run_tests(p: &xeroc::project::Project, base: &Options, filter: Option<&str>) 
             let r = Command::new(&exe).arg(n).output();
             match r {
                 Ok(o) if o.status.success() => {
-                    println!("test {stem}::{n} ... ok");
+                    println!("test {stem}.{n} ... ok");
                     passed += 1;
                 }
                 Ok(o) => {
-                    println!("test {stem}::{n} ... FAILED");
+                    println!("test {stem}.{n} ... FAILED");
                     let out = String::from_utf8_lossy(&o.stdout);
                     let err = String::from_utf8_lossy(&o.stderr);
-                    failed.push((format!("{stem}::{n}"), format!("{out}{err}")));
+                    failed.push((format!("{stem}.{n}"), format!("{out}{err}")));
                 }
                 Err(e) => {
-                    println!("test {stem}::{n} ... FAILED");
-                    failed.push((format!("{stem}::{n}"), format!("cannot run: {e}\n")));
+                    println!("test {stem}.{n} ... FAILED");
+                    failed.push((format!("{stem}.{n}"), format!("cannot run: {e}\n")));
                 }
             }
         }

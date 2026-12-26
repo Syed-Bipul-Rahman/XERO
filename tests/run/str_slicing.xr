@@ -1,0 +1,19 @@
+// Slicing a `&str` on character boundaries (slicing inside a multi-byte
+// character is stopped at run time, so a `&str` is always UTF-8).
+
+fn main() {
+    let s = "héllo"
+    println(&s[0..1])
+    println(&s[1..3])
+    println(&s[3..])
+    println(s[6..].len())
+    let t = "a\x7fb"
+    println(t.len())
+}
+
+// output:
+// h
+// é
+// llo
+// 0
+// 3

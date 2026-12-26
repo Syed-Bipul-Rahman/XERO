@@ -1,0 +1,4 @@
+fn main() {
+    let dyn = 2
+}
+// error: expected a pattern, found the keyword `dyn`

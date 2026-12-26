@@ -475,17 +475,23 @@ fn project_workflow() {
         "module extra\npub fn one() -> i32 { 1 }\n"
     );
     let t = ok(&x(&app, &["test"]), "test");
-    assert!(t.contains("test greeting::test_hello ... ok"), "{t}");
+    assert!(t.contains("test greeting.test_hello ... ok"), "{t}");
     // one test passes, one fails: exit code 1 and the assertion shown
     let lib = x(&tmp.join("mathlib"), &["test"]);
     assert!(!lib.status.success());
     let lt = String::from_utf8_lossy(&lib.stdout);
-    assert!(lt.contains("test basics::test_triple ... ok"), "{lt}");
-    assert!(lt.contains("test basics::test_broken ... FAILED"), "{lt}");
+    assert!(lt.contains("test basics.test_triple ... ok"), "{lt}");
+    assert!(lt.contains("test basics.test_broken ... FAILED"), "{lt}");
     assert!(lt.contains("left: 6"), "{lt}");
     assert!(lt.contains("1 passed, 1 failed"), "{lt}");
     let only = ok(&x(&tmp.join("mathlib"), &["test", "triple"]), "test filter");
     assert!(only.contains("1 passed, 0 failed"), "{only}");
+    // the full name, as printed, works as a filter too
+    let full = ok(
+        &x(&tmp.join("mathlib"), &["test", "basics.test_triple"]),
+        "test filter by full name",
+    );
+    assert!(full.contains("1 passed, 0 failed"), "{full}");
     // `check` of a library, and of a file in a project (a test file, which
     // imports the project's modules and has no `main`), also from `src/`
     ok(&x(&tmp.join("mathlib"), &["check"]), "check a library");

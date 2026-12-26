@@ -1,0 +1,5 @@
+fn main() {
+    let o = Some(3)
+    let y = if o is Some(v) { v }
+}
+// error: `if` may be missing an `else` clause: the `if` block has type `i32`, but without `else` the value is `()`

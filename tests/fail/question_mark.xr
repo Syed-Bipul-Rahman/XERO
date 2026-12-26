@@ -1,0 +1,10 @@
+fn f() -> Result<i32, i32> { Ok(1) }
+
+fn g() -> Result<i32, i32> {
+    let x = f()?
+    Ok(x)
+}
+
+fn main() {}
+// error: Xero has no `?` operator
+// error: to pass an error on, write `try` before the expression: `try f()`

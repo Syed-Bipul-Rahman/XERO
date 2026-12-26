@@ -11,33 +11,52 @@ that are reserved but not implemented yet are marked **(reserved)**.
 * Comments: `// line` and `/* block */`. Block comments nest.
 * **Statements end at a newline** or a `;`. Inside `(...)` and `[...]`, newlines
   are ignored. A line may continue after a binary operator, and a method chain
-  may continue on the next line if that line starts with `.`.
+  may continue on the next line if that line starts with `.`. A line that
+  starts with any other operator begins a new statement, so put the operator
+  at the end of the line you continue:
+
+  ```xero
+  let c = a -
+      2           // not `let c = a` and then `- 2`, which is an error
+  ```
 * Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. `_` alone is the wildcard.
 * Integer literals: `42`, `1_000_000`, `0xFF`, `0b1010`, `0o777`, with an
   optional type suffix such as `10u8`, `3i64` or `7usize`.
 * Float literals: `1.5`, `2e10`, `1.0f32`.
-* Character literals `'a'`, `'\n'` and `'\x41'` are bytes (`u8`).
-* String literals `"..."` have type `&str`. Escapes: `\n \t \r \0 \\ \" \' \xNN`.
-  Every literal is also stored with a trailing NUL that `.len()` does not count,
-  so `"text" as *u8` is a valid C string.
+* Character literals `'a'`, `'\n'` and `'\xff'` are bytes (`u8`): any ASCII
+  character or escape, including `\x80`-`\xFF`. This is permanent: there is
+  no `char` type, and a future Unicode character type would get its own
+  literal syntax.
+* String literals `"..."` have type `&str`, which is always valid UTF-8.
+  Escapes: `\n \t \r \0 \\ \" \' \xNN`, where `\xNN` is at most `\x7F`
+  (other characters are written as themselves; raw bytes belong in a `[u8]`).
+  A literal may span lines, and each line break in it is `\n`, whatever line
+  endings the file uses. Every literal is also stored with a trailing NUL that
+  `.len()` does not count, so `"text" as *u8` is a valid C string.
+* Slicing a `&str` (`&s[a..b]`) checks at run time that both ends are on
+  character boundaries; slicing inside a multi-byte character panics.
+* Reserved punctuation: `#` (for attributes, `#[...]`, in a future version),
+  `@` and `?` have no meaning (errors are passed on with `try`, not `?`), and
+  `~` is not an operator (`!` is both logical and bitwise not).
 
 ### Keywords
 
 | Group | Keywords |
 |---|---|
-| Modules | `module` `import` `export` `pub` `private` |
+| Modules | `module` `import` `export` `pub` |
 | Bindings | `let` `mut` `const` `static` |
 | Functions | `fn` `return` |
 | Control flow | `if` `else` `match` `for` `while` `loop` `break` `continue` |
-| Types | `struct` `enum` `trait` `impl` `type` `where` `extends` |
-| Ownership | `own` (reserved) `borrow` `move` `copy` `drop` `unsafe` |
+| Types | `struct` `enum` `trait` `impl` `type` `where` `extends` `dyn` |
+| Ownership | `move` `copy` `drop` `unsafe` |
 | Concurrency | `spawn` `async` `await` (postfix: `future.await`) |
 | Errors | `try` `catch` `throw` |
 | Literals | `true` `false` |
 | Misc | `as` `in` `is` `self` `Self` |
+| Reserved | `extern` `yield` `macro` `union` (for future versions; not usable as names) |
 
-Xero deliberately has no `class`, `new`, `null`, `extends` for classes,
-`implements`, `go` or `chan`. `struct`, `trait` and `impl` cover composition.
+Xero deliberately has no `class`, `new`, `null`, `implements`, `go` or
+`chan` (`extends` is only for supertraits: `trait Solid extends Shape`). `struct`, `trait` and `impl` cover composition.
 Concurrency is `spawn { ... }` plus library types such as `Channel<T>` and `Mutex<T>` (section 11),
 and `async fn`, `async { ... }` and `.await` (section 12).
 
@@ -68,8 +87,11 @@ Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
 the root file, and `import std.x` loads a module of the standard library. A
 file may start with `module a.b`, which must then match the path it is
 imported by (in a package, the path inside the package). Items
-are private by default. `pub` exports them, and `private` states the default
-explicitly. Struct fields are private to their module unless they are marked `pub`.
+are private by default, and `pub` exports them. A name is looked up among the local
+variables first, then the module's items and imports, then the prelude:
+a local `helper` hides a module `helper` (`helper.f()` is then a method
+call on the variable). Struct fields are private to
+their module unless they are marked `pub`.
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
 `Result`, `Ok`, `Err`, `Display`, `print`, `println`, `eprint`, `eprintln`,
@@ -106,9 +128,11 @@ struct User {
     pub age: u32
 }
 
-let u = User { name: String.from("Bipul"), age: 25 }   // named fields
-let u = User(String.from("Bipul"), 25)                 // positional
+let u = User { name: String.from("Bipul"), age: 25 }
 ```
+
+A struct is always built with its field names (`User(...)` is an error), so
+reordering a struct's fields never breaks the code that builds it.
 
 Struct layout follows the C layout rules, so a struct can be shared with C as-is.
 
@@ -187,8 +211,8 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
 2. **Values are destroyed deterministically.** When the owner goes out of scope,
    the value's `drop` block runs, and then its fields are dropped. Locals are
    dropped in reverse declaration order.
-3. **Borrowing**: `&x` (or `borrow x`) creates a shared reference and `&mut x`
-   (or `borrow mut x`) creates an exclusive one. While a `&mut` borrow is live,
+3. **Borrowing**: `&x` creates a shared reference and `&mut x` creates an
+   exclusive one. While a `&mut` borrow is live,
    nothing else may use the value. While a `&` borrow is live, the value may not
    be mutated or moved. A borrow lasts until the last use of the reference.
 4. **No dangling references.** A reference can't outlive its referent. A
@@ -431,6 +455,14 @@ impl<T: Display> Display for Stack<T> { ... }
   checked at each call site.
 * Type arguments are inferred from the arguments and the expected type, or
   given explicitly: `size_of<u64>()`, `Vec<i32>.new()`, `mem.alloc<T>(n)`.
+  In an expression, `name<...>` is read as type arguments when what is
+  between `<` and `>` parses as types and the next token is `(`, `.`, `{`,
+  `,`, `)`, `]`, `}`, `;` or the end of the line (so `let f = double<i64>`
+  is a generic function as a value); otherwise `<` is a comparison. Since
+  comparisons cannot be chained, the one ambiguous case is
+  `f(a < b, c > (d))` inside an argument list or array, where a name in
+  the brackets looks like a value (lowercase, not a primitive type): that is
+  an error asking for parentheses around the comparisons.
 * Two implementations of the same trait for the same type are rejected.
 
 ### Generic traits and associated types
@@ -574,7 +606,10 @@ reference to a `dyn Shape + Sync`. No other trait can be added (section 4,
 * `let x = e`, `let mut x: T = e` and `let (a, b) = pair`. Every variable must
   be initialized when it is declared.
 * `if c { a } else { b }` is an expression. `if x is Some(v) { ... }` matches
-  and binds in a single step.
+  and binds in a single step. An `if` without `else` has the value `()`, so
+  using one as a value (`let x = if c { 1 }`) is an error.
+* An expression statement must do something: a value that is computed and
+  thrown away (`x + 1`, `-2`, a literal, `&x`, a closure) is an error.
 * `match value { pattern => expr ... }` must be exhaustive.
 * `while cond { }`, `while x is Some(v) { }`, `loop { ... break value }`.
 * `for i in 0..n`, `for i in a..=b`, `for x in &array`, `for x in slice`,
@@ -1224,7 +1259,7 @@ dependencies of dependencies are included.
 functions in a separate process, with overflow checks on. A test passes when it
 returns, and fails when it panics, which `assert`, `assert_eq` and `assert_ne`
 do with a message showing the values. `xeroc test name` runs only the tests
-whose name, or file name, contains `name`.
+whose full name (`file.test_name`, as the report prints it) contains `name`.
 
 ```xero
 import greeting
@@ -1236,7 +1271,7 @@ fn test_hello() {
 
 ```console
 $ xeroc test
-test greeting::test_hello ... ok
+test greeting.test_hello ... ok
 
 1 passed, 0 failed
 ```
