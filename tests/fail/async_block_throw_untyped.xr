@@ -1,0 +1,11 @@
+import std.io
+import std.task
+
+fn main() {
+    let f = async move {
+        task.yield_now().await
+        throw io.error_from(2)
+    }
+    task.block_on(f)
+}
+// error: to use `throw` in an `async` block, give the block a result type: `async -> Result<i32, Error> { ... }`

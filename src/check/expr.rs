@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::{Checker, Def, Env, FnId, FnKey, FnOwner, ImplId, IntrinsicFn, ModId, TraitId};
 use crate::ast::{self, BinOp, ExprKind as E, Ident, SelfKind, UnOp, Vis};
 use crate::diag::{Diagnostic, Result, Span};
-use crate::types::{match_template, AdtId, FloatTy, IntTy, Ty};
+use crate::types::{match_template, AdtId, DynBase, DynTy, FloatTy, IntTy, Ty};
 use crate::xir::{self, BindMode, ExprKind as K, LocalId, Pat, Place, UseKind};
 
 pub type X = xir::Expr;
@@ -100,6 +100,12 @@ pub enum PathRes {
 enum Recv {
     Place(Place, Ty),
     Value(X),
+}
+
+/// Can a `have` trait object be used as a `want` one: the same trait,
+/// promising at least as much (`dyn T + Send` is a `dyn T`)?
+fn dyn_weakens(have: &DynTy, want: &DynTy) -> bool {
+    have.base == want.base && (have.send || !want.send) && (have.sync || !want.sync)
 }
 
 pub fn x(kind: K, ty: Ty, span: Span) -> X {
@@ -362,7 +368,12 @@ fn check_async_body(
     });
     cx.ret_ty = ret_ty.clone();
     let body_ast = decl.body.as_ref().unwrap();
+    // what the future holds is known once the body is checked
+    let was_busy = !cx.ck.frame_busy.insert(frame);
     let body = cx.block(body_ast, Some(&ret_ty));
+    if !was_busy {
+        cx.ck.frame_busy.remove(&frame);
+    }
     let body = body.and_then(|b| cx.coerce(b, &ret_ty, body_ast.span));
     *pending_out = cx.pending.take();
     let body = body?;
@@ -372,20 +383,19 @@ fn check_async_body(
     let body = spill_suspends(body, &mut locals);
     let closures = std::mem::take(&mut cx.pending_funcs);
     let overflow_checks = cx.ck.overflow_checks && !cx.ck.modules[cx.module as usize].is_std;
-    Ok((
-        xir::Func {
-            name,
-            params,
-            ret: poll_ty,
-            locals,
-            body,
-            export: false,
-            span,
-            async_frame: Some((frame, cx_local)),
-            overflow_checks,
-        },
-        closures,
-    ))
+    let f = xir::Func {
+        name,
+        params,
+        ret: poll_ty,
+        locals,
+        body,
+        export: false,
+        span,
+        async_frame: Some((frame, cx_local)),
+        overflow_checks,
+    };
+    cx.ck.set_frame_held(frame, &f);
+    Ok((f, closures))
 }
 
 /// Make values computed before a suspension point survive it: the operands
@@ -945,11 +955,21 @@ impl<'a> FnCx<'a> {
                     return Ok(self.weaken(v));
                 }
                 // &S -> &dyn Trait
-                if let Ty::Dyn(tid) = &**b {
+                if let Ty::Dyn(d) = &**b {
                     if !a.is_unsized() {
-                        let (s, tid, m2) = ((**a).clone(), *tid, *m2);
+                        let (s, d, m2) = ((**a).clone(), (**d).clone(), *m2);
                         let v = if *m1 && !m2 { self.weaken(v) } else { v };
-                        return self.to_dyn(v, &s, tid, expected.clone(), span);
+                        return self.to_dyn(v, &s, &d, expected.clone(), span);
+                    }
+                    // &dyn T + Send -> &dyn T
+                    if let Ty::Dyn(have) = &**a {
+                        if dyn_weakens(have, d) {
+                            let v = if *m1 && !*m2 { self.weaken(v) } else { v };
+                            return Ok(X {
+                                ty: expected.clone(),
+                                ..v
+                            });
+                        }
                     }
                 }
             }
@@ -958,29 +978,29 @@ impl<'a> FnCx<'a> {
                 if i1 == i2
                     && a1.len() == 1
                     && matches!(a2.first(), Some(Ty::Dyn(_)))
-                    && !a1[0].is_unsized()
                     && self.ck.adts[*i1 as usize].name == "Box" =>
             {
-                let Ty::Dyn(tid) = a2[0] else { unreachable!() };
+                let Ty::Dyn(d) = &a2[0] else { unreachable!() };
+                let d = (**d).clone();
                 let s = a1[0].clone();
-                if !self.ck.implements(&s, tid) {
-                    return self.err(
-                        span,
-                        format!(
-                            "`{}` does not implement `{}`, so it cannot become `{}`",
-                            self.ts(&s),
-                            self.ck.traits[tid as usize].name,
-                            self.ts(expected)
-                        ),
-                    );
+                // Box<dyn T + Send> -> Box<dyn T>
+                if let Ty::Dyn(have) = &s {
+                    if dyn_weakens(have, &d) {
+                        return Ok(X {
+                            ty: expected.clone(),
+                            ..v
+                        });
+                    }
                 }
-                let vt = self.ck.vtable(&s, tid, span)?;
-                let vs = v.span;
-                return Ok(x(
-                    K::Intrinsic(xir::Intrinsic::UnsizeBox(vt), vec![v]),
-                    expected.clone(),
-                    vs,
-                ));
+                if !s.is_unsized() {
+                    let vt = self.dyn_vtable(&s, &d, expected, span)?;
+                    let vs = v.span;
+                    return Ok(x(
+                        K::Intrinsic(xir::Intrinsic::UnsizeBox(vt), vec![v]),
+                        expected.clone(),
+                        vs,
+                    ));
+                }
             }
             _ => {}
         }
@@ -1010,20 +1030,89 @@ impl<'a> FnCx<'a> {
         )
     }
 
-    /// `&S` (or `&mut S`) as `&dyn T`: the pointer plus `S`'s vtable.
-    fn to_dyn(&mut self, v: X, s: &Ty, tid: TraitId, target: Ty, span: Span) -> Result<X> {
-        if !self.ck.implements(s, tid) {
-            return self.err(
-                span,
-                format!(
-                    "`{}` does not implement `{}`, so it cannot become `{}`",
-                    self.ts(s),
-                    self.ck.traits[tid as usize].name,
-                    self.ts(&target)
-                ),
-            );
+    /// The vtable that makes an `S` a `d` (checking that it can be one):
+    /// the trait's, or for `dyn Fn(A) -> R`, the closure's call shim.
+    fn dyn_vtable(&mut self, s: &Ty, d: &DynTy, target: &Ty, span: Span) -> Result<String> {
+        for (want, send, tr) in [(d.send, true, "Send"), (d.sync, false, "Sync")] {
+            if want && !self.ck.auto_trait(s, send) {
+                let why = self.ck.auto_why(s, send);
+                let what = match s {
+                    Ty::Closure(_) => "this closure".to_string(),
+                    _ => format!("`{}`", self.ts(s)),
+                };
+                return self.err(
+                    span,
+                    format!(
+                        "{what} is not `{tr}`, so it cannot become `{}`: {why}",
+                        self.ts(target)
+                    ),
+                );
+            }
         }
-        let vt = self.ck.vtable(s, tid, span)?;
+        match &d.base {
+            DynBase::Trait(tid) => {
+                let tid = *tid;
+                if !self.ck.implements(s, tid) {
+                    return self.err(
+                        span,
+                        format!(
+                            "`{}` does not implement `{}`, so it cannot become `{}`",
+                            self.ts(s),
+                            self.ck.traits[tid as usize].name,
+                            self.ts(target)
+                        ),
+                    );
+                }
+                self.ck.vtable(s, tid, span)
+            }
+            DynBase::Fn(kind, ps, r) => {
+                let (kind, ps, r) = (*kind, ps.clone(), r.clone());
+                let names = ["Fn", "FnMut", "FnOnce"];
+                let Ty::Closure(cid) = s else {
+                    return self.err(
+                        span,
+                        format!(
+                            "only a closure can become `{}`, not `{}`",
+                            self.ts(target),
+                            self.ts(s)
+                        ),
+                    );
+                };
+                let c = self.ck.closures[*cid as usize].clone();
+                if c.params != ps || c.ret != r {
+                    let sig = Ty::FnPtr(c.params.clone(), Box::new(c.ret.clone()));
+                    return self.err(
+                        span,
+                        format!(
+                            "this closure has the signature `{}`, so it cannot become `{}`",
+                            self.ts(&sig),
+                            self.ts(target)
+                        ),
+                    );
+                }
+                if c.kind > kind {
+                    let why = if c.kind == 2 {
+                        "moves out of what it captures, so it can only be called once"
+                    } else {
+                        "changes what it captures"
+                    };
+                    return self.err(
+                        span,
+                        format!(
+                            "this closure {why} (it is `{}`), so it cannot become `{}`",
+                            names[c.kind as usize],
+                            self.ts(target)
+                        ),
+                    );
+                }
+                Ok(self.ck.closure_vtable(*cid, kind, span))
+            }
+        }
+    }
+
+    /// `&S` (or `&mut S`) as `&dyn T`: the pointer plus `S`'s vtable.
+    fn to_dyn(&mut self, v: X, s: &Ty, d: &DynTy, target: Ty, span: Span) -> Result<X> {
+        let vt = self.dyn_vtable(s, d, &target, span)?;
         let vs = v.span;
         let meta = x(
             K::Intrinsic(xir::Intrinsic::Vtable(vt), Vec::new()),
@@ -1622,7 +1711,7 @@ impl<'a> FnCx<'a> {
                     Some(t) => self.expr_as(v, t)?,
                     None => self.expr(v, None)?,
                 };
-                let count = self.ck.const_int(n, self.module)?;
+                let count = self.ck.const_int_in(n, self.module, &self.env.clone())?;
                 if count < 0 {
                     return self.err(n.span, "array length must be non-negative");
                 }
@@ -1747,6 +1836,9 @@ impl<'a> FnCx<'a> {
             E::Return(v) => {
                 let rt = self.ret_ty.clone();
                 if rt == super::closure::UNKNOWN_RET {
+                    if self.async_cx.is_some() {
+                        return Err(self.async_block_needs_type(span, "return"));
+                    }
                     if self.captures.is_none() {
                         return self.err(span, "`return` is not allowed in a function returning `impl Trait`; make the value the block's final expression");
                     }
@@ -1781,6 +1873,9 @@ impl<'a> FnCx<'a> {
             E::Try(inner) => self.try_expr(inner, span),
             E::Throw(inner) => {
                 let rt = self.ret_ty.clone();
+                if rt == super::closure::UNKNOWN_RET && self.async_cx.is_some() {
+                    return Err(self.async_block_needs_type(span, "throw"));
+                }
                 let Some((rid, args)) = self.result_parts(&rt) else {
                     return self.err(span, format!("`throw` requires the function to return `Result<T, E>`, but it returns `{}`", self.ts(&rt)));
                 };
@@ -2763,16 +2858,28 @@ impl<'a> FnCx<'a> {
                 Some(s)
             }
         };
+        // `Box.new(|x| ..)` where `Box<dyn Fn(i32) -> i32>` is expected: the
+        // closure's parameter types (as a `fn(i32) -> i32` hint)
+        let mut dyn_fn_hints: HashMap<usize, Ty> = HashMap::new();
         // a result that is thrown away (`()` expected) says nothing about it
         if let Some(exp) = expected.filter(|e| !e.is_unit() && !e.is_never()) {
             if ret_tpl.has_params() && *ret_tpl != OPAQUE_RET {
                 let mut trial = slots.clone();
                 // `Box.new(c)` where `Box<dyn T>` is expected: `T` is still the
                 // argument's type (the result coerces afterwards)
-                if match_template(ret_tpl, exp, &mut trial)
-                    && !trial.iter().flatten().any(|t| matches!(t, Ty::Dyn(_)))
-                {
-                    slots = trial;
+                if match_template(ret_tpl, exp, &mut trial) {
+                    if !trial.iter().flatten().any(|t| matches!(t, Ty::Dyn(_))) {
+                        slots = trial;
+                    } else {
+                        for (j, t) in trial.iter().enumerate() {
+                            if let Some(Ty::Dyn(d)) = t {
+                                if let DynBase::Fn(_, ps, r) = &d.base {
+                                    let h = Ty::FnPtr(ps.clone(), Box::new(r.clone()));
+                                    dyn_fn_hints.insert(j, h);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2804,6 +2911,8 @@ impl<'a> FnCx<'a> {
                         .map(|(j, s)| s.clone().unwrap_or(Ty::Param(j as u32)))
                         .collect();
                     exp = Some(h.subst(&partial));
+                } else if let (Ty::Param(j), E::Closure(_)) = (tpl, &a.kind) {
+                    exp = dyn_fn_hints.get(&(*j as usize)).cloned();
                 }
             }
             let v = self.expr(a, exp.as_ref())?;
@@ -3635,17 +3744,22 @@ impl<'a> FnCx<'a> {
         {
             let mut dyn_tid = None;
             let mut boxed = false;
+            let mut dyn_ty = None;
             match recv_ty.deref_all() {
-                Ty::Dyn(tid) => dyn_tid = Some(*tid),
+                Ty::Dyn(d) => {
+                    dyn_tid = d.trait_id();
+                    dyn_ty = Some(Ty::Dyn(d.clone()));
+                }
                 Ty::Adt(aid, targs) if self.ck.adts[*aid as usize].name == "Box" => {
-                    if let Some(Ty::Dyn(tid)) = targs.first() {
+                    if let Some(Ty::Dyn(d)) = targs.first() {
                         boxed = true;
-                        dyn_tid = Some(*tid);
+                        dyn_tid = d.trait_id();
+                        dyn_ty = Some(Ty::Dyn(d.clone()));
                     }
                 }
                 _ => {}
             }
-            if let Some(tid) = dyn_tid {
+            if let (Some(tid), Some(dyn_ty)) = (dyn_tid, dyn_ty) {
                 let (mut p, mut pt) = self.recv_place(recv, span);
                 // down to the `dyn` place itself
                 loop {
@@ -3657,11 +3771,11 @@ impl<'a> FnCx<'a> {
                         }
                         Ty::Adt(..) if boxed => {
                             // the box's contents: `*box.ptr`
-                            let ptr_ty = Ty::Ptr(Box::new(Ty::Dyn(tid)));
+                            let ptr_ty = Ty::Ptr(Box::new(dyn_ty.clone()));
                             let field = Place::Field(Box::new(p), 0);
                             let f = x(K::Use(field, UseKind::Copy), ptr_ty, span);
                             p = Place::Deref(Box::new(f));
-                            pt = Ty::Dyn(tid);
+                            pt = dyn_ty.clone();
                         }
                         _ => break,
                     }
@@ -5696,7 +5810,19 @@ impl<'a> FnCx<'a> {
     }
 
     /// `try e`: unwrap `Ok`/`Some` or return the `Err`/`None` early.
+    /// `return`, `try` or `throw` in an `async` block without a declared
+    /// result type.
+    fn async_block_needs_type(&self, span: Span, what: &str) -> Diagnostic {
+        Diagnostic::new(
+            span,
+            format!("to use `{what}` in an `async` block, give the block a result type: `async -> Result<i32, Error> {{ ... }}`"),
+        )
+    }
+
     fn try_expr(&mut self, inner: &ast::Expr, span: Span) -> Result<X> {
+        if self.ret_ty == super::closure::UNKNOWN_RET && self.async_cx.is_some() {
+            return Err(self.async_block_needs_type(span, "try"));
+        }
         let v = self.expr(inner, None)?;
         let vty = v.ty.clone();
         let rt = self.ret_ty.clone();

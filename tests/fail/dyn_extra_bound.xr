@@ -1,0 +1,4 @@
+trait Shape { fn area(&self) -> f64 }
+fn f(s: &dyn Shape + Clone) {}
+fn main() {}
+// error: only `Send` and `Sync` can be added to a `dyn` type (`dyn Shape + Send`)
