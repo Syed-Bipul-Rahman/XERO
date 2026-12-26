@@ -12,7 +12,19 @@ fn main() {
         Other => 2
     }
     println(n)
+    // `Red` is two letters from `Set`: too far for a three-letter name
+    let k = K.Set
+    match k {
+        K.Map => println(1)
+        Red => println(3)
+    }
+}
+
+enum K {
+    Map
+    Set
 }
 
 // output:
 // 2
+// 3

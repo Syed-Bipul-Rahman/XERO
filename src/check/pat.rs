@@ -3,7 +3,7 @@
 use super::expr::{FnCx, PathRes};
 use super::{AdtKind, Def};
 use crate::ast::{self, ExprKind as E, PatKind, UnOp, Vis};
-use crate::diag::Result;
+use crate::diag::{Diagnostic, Result};
 use crate::types::{AdtId, Ty};
 use crate::xir::{BindMode, LocalId, Pat};
 
@@ -41,6 +41,18 @@ impl FnCx<'_> {
             PatKind::Bind(id, mutable) => {
                 if let Some((aid, idx)) = self.bare_variant(id, ty) {
                     return self.variant_pat(aid, idx, None, ty, mode, p.span, binds);
+                }
+                // a capitalized binding close to a variant's name is a
+                // misspelt variant (it would match everything)
+                if let Some(v) = self.misspelt_variant(&id.name, ty) {
+                    return Err(Diagnostic::new(
+                        id.span,
+                        format!(
+                            "`{}` matches any value; did you mean the variant `{v}`?",
+                            id.name
+                        ),
+                    )
+                    .help("write `_` or a lowercase name to match anything"));
                 }
                 if binds.iter().any(|(n, _)| *n == id.name) {
                     return self.err(
@@ -259,6 +271,30 @@ impl FnCx<'_> {
 
     /// A bare name in a pattern that names a unit variant of `ty` (or an
     /// imported/prelude variant like `None`).
+    /// The variant of enum `ty` that a capitalized binding `name` is likely
+    /// a misspelling of: one edit away (two for names over four letters), and
+    /// no more edits than half its letters.
+    fn misspelt_variant(&self, name: &str, ty: &Ty) -> Option<String> {
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let Ty::Adt(aid, _) = ty.deref_all() else {
+            return None;
+        };
+        let a = &self.ck.adts[*aid as usize];
+        if !a.is_enum() {
+            return None;
+        }
+        let len = name.chars().count();
+        let limit = if len <= 4 { 1 } else { 2 };
+        a.variant_names()
+            .into_iter()
+            .map(|v| (super::suggest::edit_distance(name, &v), v))
+            .filter(|(d, _)| *d <= limit && *d * 2 <= len)
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, v)| v)
+    }
+
     fn bare_variant(&mut self, id: &ast::Ident, ty: &Ty) -> Option<(AdtId, u32)> {
         let target = match ty.deref_all() {
             Ty::Adt(aid, _) => Some(*aid),
