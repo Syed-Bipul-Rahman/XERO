@@ -192,7 +192,8 @@ panic: assertion failed: left == right
 process of its own, so a failing test does not stop the others.
 `xeroc test shout` runs only the tests whose name contains `shout`.
 
-`assert(condition)` and `assert_ne(a, b)` are the other two checks. All three
+`assert_ne(a, b)` and `assert(condition, "message")` are the other two
+checks. All three
 can be used in programs too, not only in tests.
 
 ## Editors
