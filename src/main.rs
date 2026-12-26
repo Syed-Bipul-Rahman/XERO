@@ -209,6 +209,7 @@ fn main() {
             let opts = xeroc::project::ResolveOptions {
                 locked,
                 update: None,
+                ..Default::default()
             };
             let resolved = p.resolve(&opts).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
@@ -383,6 +384,7 @@ fn run_update(args: &[String]) -> i32 {
             Some(n) => xeroc::project::Update::Only(n),
             None => xeroc::project::Update::All,
         }),
+        ..Default::default()
     };
     match p.resolve(&opts) {
         Ok(r) if r.lock.packages.is_empty() => {
