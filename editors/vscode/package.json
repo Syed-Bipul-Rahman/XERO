@@ -1,0 +1,57 @@
+{
+  "name": "xero",
+  "displayName": "Xero",
+  "description": "Xero language support: syntax highlighting, and diagnostics, go to definition, hover, completion, symbols and formatting from `xeroc lsp`",
+  "version": "0.1.0",
+  "publisher": "xero-lang",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Syed-Bipul-Rahman/xero",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "xero",
+        "aliases": [
+          "Xero",
+          "xero"
+        ],
+        "extensions": [
+          ".xr"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "xero",
+        "scopeName": "source.xero",
+        "path": "./syntaxes/xero.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Xero",
+      "properties": {
+        "xero.serverPath": {
+          "type": "string",
+          "default": "xeroc",
+          "description": "The xeroc executable that runs the language server (`xeroc lsp`)."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}
