@@ -3568,9 +3568,9 @@ fn collect_expr_tys(e: &xir::Expr, out: &mut Vec<Ty>) {
 }
 
 /// Visit direct sub-expressions of an XIR expression.
-pub fn xir_children(e: &xir::Expr, f: &mut dyn FnMut(&xir::Expr)) {
+pub fn xir_children<'e>(e: &'e xir::Expr, f: &mut dyn FnMut(&'e xir::Expr)) {
     use xir::ExprKind as K;
-    fn place(p: &xir::Place, f: &mut dyn FnMut(&xir::Expr)) {
+    fn place<'e>(p: &'e xir::Place, f: &mut dyn FnMut(&'e xir::Expr)) {
         match p {
             xir::Place::Field(b, _) => place(b, f),
             xir::Place::Index(b, i) => {

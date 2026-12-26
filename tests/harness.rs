@@ -243,7 +243,8 @@ fn rejected_programs() {
 }
 
 /// `-g` puts DWARF into the executable; where gdb is installed, it can stop
-/// in a function and show its arguments and locals.
+/// in a function and show its arguments and locals, the right one of
+/// several variables of the same name, and enums by variant.
 #[test]
 #[cfg(target_os = "linux")]
 fn debug_info() {
@@ -295,6 +296,50 @@ fn debug_info() {
         assert!(out.contains("{x = 3, y = 4}"), "{out}");
         assert!(out.contains("w = 3"), "{out}");
         assert!(out.contains("8\t    let h = p.y as i64"), "{out}");
+    }
+    // a shadowed variable in a block (and after `let x` again) is told
+    // apart; an enum with data shows its variant and the variant's fields
+    std::fs::write(
+        &src,
+        "enum Shape {\n    Circle(f64)\n    Rect(i32, i32)\n}\n\nfn show(n: i32) {\n    println(n)\n}\n\nfn main() {\n    let s = Shape.Rect(3, 4)\n    let o: Option<i64> = Some(5)\n    let x = 1\n    show(x)\n    {\n        let x = 2\n        show(x)\n    }\n    show(x)\n    let x = 3\n    show(x)\n}\n",
+    )
+    .unwrap();
+    let b = Command::new(xeroc())
+        .args(["build", "-g", "-O0"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    if Command::new("gdb").arg("--version").output().is_ok() {
+        let mut args = vec!["-q", "-batch", "-ex", "break show", "-ex", "run"];
+        for i in 0..4 {
+            args.extend(["-ex", "up", "-ex", "print x"]);
+            if i < 3 {
+                args.extend(["-ex", "continue"]);
+            }
+        }
+        args.extend(["-ex", "print s", "-ex", "print o"]);
+        let g = Command::new("gdb").args(&args).arg(&exe).output().unwrap();
+        let out = String::from_utf8_lossy(&g.stdout);
+        let values: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.strip_prefix('$'))
+            .filter_map(|l| l.split_once(" = ").map(|(_, v)| v))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "1",
+                "2",
+                "1",
+                "3",
+                "{tag = Rect, Rect = {__0 = 3, __1 = 4}}",
+                "{tag = Some, Some = {__0 = 5}}"
+            ],
+            "{out}"
+        );
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -61,6 +61,12 @@ pub struct Codegen<'a> {
     /// Debug information (`-g`), and the debug type of each type described.
     dbg: Option<DebugInfo<'a>>,
     dbg_types: HashMap<Ty, u32>,
+    /// Lexical blocks of the current function: of each block (by address),
+    /// of the statement of a block where a shadowing `let` starts a new one,
+    /// and of each local.
+    dbg_blocks: HashMap<usize, u32>,
+    dbg_splits: HashMap<(usize, usize), u32>,
+    dbg_local_scope: HashMap<LocalId, u32>,
     /// The current function returns a memory value through `%sret`.
     sret: bool,
 }
@@ -101,6 +107,9 @@ pub fn generate<'a>(
         field_moved: HashMap::new(),
         dbg: debug.map(|d| DebugInfo::new(d.sm, d.root_file, d.codeview, d.optimized)),
         dbg_types: HashMap::new(),
+        dbg_blocks: HashMap::new(),
+        dbg_splits: HashMap::new(),
+        dbg_local_scope: HashMap::new(),
         glue_queue: Vec::new(),
         intrinsics: BTreeSet::new(),
         externs: prog
@@ -889,6 +898,12 @@ impl<'a> Codegen<'a> {
     fn function(&mut self, f: &'a Func) {
         self.func = Some(f);
         let sp = self.dbg.as_mut().map(|d| d.subprogram(&f.name, f.span));
+        self.dbg_blocks.clear();
+        self.dbg_splits.clear();
+        self.dbg_local_scope.clear();
+        if let Some(sp) = sp {
+            self.dbg_scopes(f, sp);
+        }
         self.body.clear();
         self.allocas.clear();
         self.field_moved.clear();
@@ -1092,14 +1107,16 @@ impl<'a> Codegen<'a> {
             .iter()
             .position(|p| *p as usize == i)
             .map(|k| k + 1);
+        let scope = self.dbg_local_scope.get(&(i as LocalId)).copied();
         let Some(d) = self.dbg.as_mut() else { return };
-        let Some(var) = d.variable(&l.name, l.span, arg, ty) else {
+        let Some(var) = d.variable(&l.name, l.span, arg, ty, scope) else {
             return;
         };
-        let saved = d.span;
+        let saved = (d.span, d.scope);
         d.span = l.span;
+        d.scope = scope;
         let loc = d.loc();
-        d.span = saved;
+        (d.span, d.scope) = saved;
         let Some(loc) = loc else { return };
         self.intrinsics.insert(
             "declare void @llvm.dbg.declare(metadata, metadata, metadata) nounwind readnone".into(),
@@ -1108,6 +1125,78 @@ impl<'a> Codegen<'a> {
             self.allocas,
             "  call void @llvm.dbg.declare(metadata ptr %l{i}, metadata !{var}, metadata !DIExpression()), !dbg !{loc}"
         );
+    }
+
+    /// Lexical blocks for the blocks of `f` (its body is the subprogram
+    /// itself), so that a debugger shows the variable a name means at each
+    /// point: an inner block's `x`, not the outer one it shadows.
+    fn dbg_scopes(&mut self, f: &Func, sp: u32) {
+        fn bind(p: &Pat, scope: u32, out: &mut HashMap<LocalId, u32>) {
+            match p {
+                Pat::Bind(l, _) => {
+                    out.insert(*l, scope);
+                }
+                Pat::Tuple(ps) | Pat::Variant(_, ps) | Pat::Or(ps) => {
+                    ps.iter().for_each(|q| bind(q, scope, out))
+                }
+                Pat::Deref(q) => bind(q, scope, out),
+                _ => {}
+            }
+        }
+        fn walk(cg: &mut Codegen, f: &Func, e: &Expr, scope: u32, body: bool) {
+            match &e.kind {
+                K::Block(b) => {
+                    let key = b as *const xir::Block as usize;
+                    let mut cur = if body || e.span.hi == 0 {
+                        scope
+                    } else {
+                        cg.dbg.as_mut().unwrap().lexical_block(scope, e.span)
+                    };
+                    cg.dbg_blocks.insert(key, cur);
+                    let mut names: HashSet<&str> = HashSet::new();
+                    for (i, st) in b.stmts.iter().enumerate() {
+                        match st {
+                            Stmt::Let(l, v) => {
+                                walk(cg, f, v, cur, false);
+                                let loc = &f.locals[*l as usize];
+                                if !names.insert(loc.name.as_str()) && loc.span.hi > 0 {
+                                    // `let x` again: a new scope for the rest of the block
+                                    cur = cg.dbg.as_mut().unwrap().lexical_block(cur, loc.span);
+                                    cg.dbg_splits.insert((key, i), cur);
+                                }
+                                cg.dbg_local_scope.insert(*l, cur);
+                            }
+                            Stmt::LetPat(p, v) => {
+                                walk(cg, f, v, cur, false);
+                                bind(p, cur, &mut cg.dbg_local_scope);
+                            }
+                            Stmt::Expr(v) => walk(cg, f, v, cur, false),
+                        }
+                    }
+                    if let Some(t) = &b.tail {
+                        walk(cg, f, t, cur, false);
+                    }
+                }
+                K::Match(_, arms) => {
+                    let mut kids = Vec::new();
+                    crate::check::xir_children(e, &mut |c| kids.push(c));
+                    for a in arms {
+                        bind(&a.pat, scope, &mut cg.dbg_local_scope);
+                    }
+                    for k in kids {
+                        walk(cg, f, k, scope, false);
+                    }
+                }
+                _ => {
+                    let mut kids = Vec::new();
+                    crate::check::xir_children(e, &mut |c| kids.push(c));
+                    for k in kids {
+                        walk(cg, f, k, scope, false);
+                    }
+                }
+            }
+        }
+        walk(self, f, &f.body, sp, true);
     }
 
     /// The debug description of `t` (made once per type).
@@ -1201,6 +1290,9 @@ impl<'a> Codegen<'a> {
                 let els: Vec<String> = els.iter().map(|e| format!("!{e}")).collect();
                 format!("distinct !DICompositeType(tag: DW_TAG_enumeration_type, name: \"{name}\", baseType: !{tag}, size: {bits}, align: {abits}, elements: !{{{}}})", els.join(", "))
             }
+            Ty::Adt(id, args) if self.ck.adts[*id as usize].is_enum() => {
+                self.dbg_enum(t, n, *id, &args.clone(), &name, bits, abits)
+            }
             Ty::Adt(id, _) if !self.ck.adts[*id as usize].is_enum() => {
                 let names = self.ck.adts[*id as usize].field_names();
                 let fields = self.ck.fields_of(t).unwrap_or_default();
@@ -1230,6 +1322,141 @@ impl<'a> Codegen<'a> {
         };
         self.dbg.as_mut().unwrap().define(n, body);
         n
+    }
+
+    /// An enum with data, as DWARF describes a tagged union (and rustc
+    /// emits Rust's enums): a variant part whose discriminator is the tag,
+    /// with one member per variant, a struct of that variant's fields, so a
+    /// debugger shows the active variant and its fields by name. An enum
+    /// stored as a pointer (`Option<&T>`) has the pointer as discriminator:
+    /// null is the fieldless variant, anything else the other one.
+    #[allow(clippy::too_many_arguments)]
+    fn dbg_enum(
+        &mut self,
+        t: &Ty,
+        n: u32,
+        id: u32,
+        args: &[Ty],
+        name: &str,
+        bits: u64,
+        abits: u64,
+    ) -> String {
+        let a = &self.ck.adts[id as usize];
+        let vnames = a.variant_names();
+        let discs = a.discriminants.clone();
+        let variants = self.ck.enum_variants(id, args);
+        let niche = self.niche(t);
+        // the discriminator and where the fields start
+        let (disc_bits, disc_ty, payload_off) = match &niche {
+            Some(_) => (self.ptr_bits as u64, None, 0u64),
+            None => {
+                let (tag, payload) = self.enum_layout(t);
+                let tb: u64 = tag[1..].parse().unwrap();
+                let unit = payload
+                    .map(|(_, u)| u[1..].parse::<u64>().unwrap() / 8)
+                    .unwrap_or(1);
+                (tb, Some(tag), (tb / 8).div_ceil(unit) * unit)
+            }
+        };
+        let dt = self.dbg_type(&Ty::Int(match disc_bits {
+            8 => IntTy::I8,
+            16 => IntTy::I16,
+            32 => IntTy::I32,
+            _ => IntTy::U64,
+        }));
+        // the tag shows the variant's name
+        let dt = if niche.is_none() {
+            let d = self.dbg.as_mut().unwrap();
+            let els: Vec<String> = vnames
+                .iter()
+                .zip(&discs)
+                .map(|(vn, v)| {
+                    format!(
+                        "!{}",
+                        d.node(format!("!DIEnumerator(name: \"{}\", value: {v})", esc(vn)))
+                    )
+                })
+                .collect();
+            d.node(format!(
+                "!DICompositeType(tag: DW_TAG_enumeration_type, name: \"{name}.tag\", baseType: !{dt}, size: {disc_bits}, align: {disc_bits}, elements: !{{{}}})",
+                els.join(", ")
+            ))
+        } else {
+            dt
+        };
+        let d = self.dbg.as_mut().unwrap();
+        let discr = d.node(format!(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"tag\", scope: !{n}, baseType: !{dt}, size: {disc_bits}, offset: 0, flags: DIFlagArtificial)"
+        ));
+        let vp = d.reserve();
+        let mut members = Vec::new();
+        for (vi, fields) in variants.iter().enumerate() {
+            let vn = vnames.get(vi).cloned().unwrap_or_default();
+            let vs = self.dbg.as_mut().unwrap().reserve();
+            // the fields, at their offsets in the whole enum
+            let mut off = payload_off;
+            let mut els = Vec::new();
+            for (fi, ft) in fields.iter().enumerate() {
+                let (fs, fa) = self.layout(ft);
+                off = off.div_ceil(fa.max(1)) * fa.max(1);
+                let base = self.dbg_type(ft);
+                let m = self.dbg.as_mut().unwrap().node(format!(
+                    "!DIDerivedType(tag: DW_TAG_member, name: \"__{fi}\", scope: !{vs}, baseType: !{base}, size: {}, offset: {})",
+                    fs * 8,
+                    off * 8
+                ));
+                els.push(format!("!{m}"));
+                off += fs;
+            }
+            let d = self.dbg.as_mut().unwrap();
+            d.define(
+                vs,
+                format!(
+                    "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", scope: !{n}, size: {bits}, align: {abits}, elements: !{{{}}})",
+                    esc(&vn),
+                    els.join(", ")
+                ),
+            );
+            let value = match (&niche, &disc_ty) {
+                _ if d.codeview() => String::new(),
+                (Some((empty, _, _)), _) if *empty as usize == vi => {
+                    ", extraData: i64 0".to_string()
+                }
+                (Some(_), _) => String::new(),
+                (None, Some(tag)) => format!(", extraData: {tag} {}", discs[vi]),
+                (None, None) => String::new(),
+            };
+            members.push(format!(
+                "!{}",
+                d.node(format!(
+                    "!DIDerivedType(tag: DW_TAG_member, name: \"{}\", scope: !{vp}, baseType: !{vs}, size: {bits}, align: {abits}, offset: 0{value})",
+                    esc(&vn)
+                ))
+            ));
+        }
+        let d = self.dbg.as_mut().unwrap();
+        if d.codeview() {
+            // CodeView has no variant parts: the tag, and a union of the variants
+            d.define(
+                vp,
+                format!(
+                    "distinct !DICompositeType(tag: DW_TAG_union_type, scope: !{n}, size: {bits}, align: {abits}, elements: !{{{}}})",
+                    members.join(", ")
+                ),
+            );
+            let u = d.node(format!(
+                "!DIDerivedType(tag: DW_TAG_member, name: \"variants\", scope: !{n}, baseType: !{vp}, size: {bits}, offset: 0)"
+            ));
+            return format!("distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {bits}, align: {abits}, elements: !{{!{discr}, !{u}}})");
+        }
+        d.define(
+            vp,
+            format!(
+                "distinct !DICompositeType(tag: DW_TAG_variant_part, scope: !{n}, size: {bits}, align: {abits}, elements: !{{{}}}, discriminator: !{discr})",
+                members.join(", ")
+            ),
+        );
+        format!("distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {bits}, align: {abits}, elements: !{{!{vp}}})")
     }
 
     /// Member nodes of a struct or tuple (C layout), as `!a, !b, ...`.
@@ -2575,7 +2802,15 @@ impl<'a> Codegen<'a> {
         dst: Option<&str>,
     ) -> String {
         self.scopes.push(b.scope.clone());
-        for s in &b.stmts {
+        let key = b as *const xir::Block as usize;
+        let saved_scope = self.dbg.as_ref().map(|d| d.scope);
+        if let (Some(d), Some(&sc)) = (self.dbg.as_mut(), self.dbg_blocks.get(&key)) {
+            d.scope = Some(sc);
+        }
+        for (i, s) in b.stmts.iter().enumerate() {
+            if let (Some(d), Some(&sc)) = (self.dbg.as_mut(), self.dbg_splits.get(&(key, i))) {
+                d.scope = Some(sc);
+            }
             // a statement's instructions (the store of a `let` too) are on its line
             match s {
                 Stmt::Let(_, v) | Stmt::LetPat(_, v) | Stmt::Expr(v) => self.at(v.span),
@@ -2644,6 +2879,9 @@ impl<'a> Codegen<'a> {
             self.exit_scopes(depth);
         }
         self.scopes.pop();
+        if let (Some(d), Some(s)) = (self.dbg.as_mut(), saved_scope) {
+            d.scope = s;
+        }
         v
     }
 
