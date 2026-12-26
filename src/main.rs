@@ -285,7 +285,7 @@ fn main() {
         let opts = Options {
             input,
             output: None,
-            emit: Emit::Xir,
+            emit: Emit::LlvmRaw, // (no output; nothing is written)
             opt_level,
             target,
             lib,

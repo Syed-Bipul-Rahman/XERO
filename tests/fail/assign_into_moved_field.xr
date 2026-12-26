@@ -15,4 +15,4 @@ fn main() {
     eat(d.n)
     d.n.s = String.from("x")
 }
-// error: cannot assign to `n` of `d`, which was moved out
+// error: cannot assign to a part of `n` of `d`, which was moved out

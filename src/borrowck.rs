@@ -401,7 +401,13 @@ impl<'a> Ck<'a> {
                 };
                 if let Some(&(i, mspan)) = hit {
                     let field = self.field_name(l, i);
-                    let msg = if kind == Access::Write {
+                    let msg = if kind == Access::Write && path.len() > 1 {
+                        // moving `d.a.b` moves all of `d.a`
+                        format!(
+                            "cannot assign to a part of `{field}` of {}, which was moved out (moving a nested field moves the whole field; only a whole field can be assigned again)",
+                            self.name(l)
+                        )
+                    } else if kind == Access::Write {
                         format!(
                             "cannot assign to `{field}` of {}, which was moved out",
                             self.name(l)

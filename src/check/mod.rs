@@ -23,7 +23,9 @@ use crate::xir;
 
 /// The most nodes a type argument of a function instance may have: more only
 /// comes from runaway instantiation (`f((x, x))` in `f<T>`).
-const MAX_TYPE_SIZE: usize = 2000;
+const MAX_TYPE_SIZE: usize = 5000;
+/// The deepest nesting of such a type argument (real types stay far below).
+const MAX_TYPE_DEPTH: usize = 400;
 
 pub use consteval::ConstValue;
 
@@ -2700,11 +2702,10 @@ impl Checker {
             // a type nested this deeply, or this large, only comes from
             // instantiating without end (each step wrapping the last type,
             // or doubling it: `f((x, x))`)
-            let too_deep = key
-                .targs
-                .iter()
-                .chain(key.self_ty.iter())
-                .any(|t| t.depth() > 100 || t.size_up_to(MAX_TYPE_SIZE) > MAX_TYPE_SIZE);
+            let too_deep =
+                key.targs.iter().chain(key.self_ty.iter()).any(|t| {
+                    t.depth() > MAX_TYPE_DEPTH || t.size_up_to(MAX_TYPE_SIZE) > MAX_TYPE_SIZE
+                });
             if *count > 5000 || too_deep {
                 let span = self.fns[key.fid as usize].decl.name.span;
                 self.error(Diagnostic::new(

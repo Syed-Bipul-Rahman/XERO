@@ -1,0 +1,9 @@
+// A deeply nested (but finite) type is not mistaken for runaway instantiation.
+fn main() {
+    let mut v: Vec<Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(Option<[(i32, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>, u8); 1]>> = Vec.new()
+    v.push(None)
+    println(v.len())
+}
+
+// output:
+// 1
