@@ -653,6 +653,12 @@ automatically.
   `for` and `is` (in the condition of an `if` or `while`, wrap it in
   parentheses: `if p is (Point { x: 0, .. }) { ... }`).
 * Every alternative of `A | B` binds the same names: `Ok(s) | Err(s) => s`.
+* When the matched value is an enum, a bare name that is one of its variants
+  means that variant: `Red => ...` matches `Color.Red`. Any other bare name is
+  a binding, which matches everything.
+* An arm that can never match, because the arms before it already match
+  every value it would, is an error. This also catches a misspelt variant
+  (`Gren => ...` is a binding), unless it is the last arm.
 
 ### Integer semantics
 

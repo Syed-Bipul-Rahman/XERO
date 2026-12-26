@@ -6059,9 +6059,62 @@ impl<'a> FnCx<'a> {
                 a.body.ty = ty.clone();
             }
         }
+        if let Some(i) = super::exhaust::unreachable_arm(self.ck, &sty, &out) {
+            return Err(self.unreachable_arm_error(&sty, arms, i));
+        }
         super::exhaust::check(self.ck, &sty, &out, scrut.span)?;
         self.check_match_moves(&p, &out, span)?;
         Ok(self.with_pre(pre, x(K::Match(p, out), ty, span)))
+    }
+
+    /// Arm `i` can never match. A bare name before it is the usual cause:
+    /// a misspelt variant (`Grn`) is a binding that matches everything.
+    fn unreachable_arm_error(&self, sty: &Ty, arms: &[ast::Arm], i: usize) -> Diagnostic {
+        let mut d = Diagnostic::new(
+            arms[i].pat.span,
+            "this arm can never match: the arms before it already match every value it would",
+        );
+        let variants = match sty.deref_all() {
+            Ty::Adt(aid, _) if self.ck.adts[*aid as usize].is_enum() => {
+                self.ck.adts[*aid as usize].variant_names()
+            }
+            _ => Vec::new(),
+        };
+        // (a bare name that is a variant is not a binding)
+        let catch_all = arms[..i].iter().find_map(|a| match &a.pat.kind {
+            ast::PatKind::Bind(id, _)
+                if a.guard.is_none()
+                    && !variants.contains(&id.name)
+                    && !matches!(
+                        self.ck.lookup(self.module, &id.name),
+                        Some(Def::Variant(..))
+                    ) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        });
+        if let Some(id) = catch_all {
+            d = d.note(
+                id.span,
+                format!(
+                    "`{}` is a new variable here, which matches any value",
+                    id.name
+                ),
+            );
+            match super::suggest::similar(&id.name, variants.iter().map(|s| s.as_str())) {
+                Some(v) => d = d.help(format!("did you mean the variant `{v}`?")),
+                None if id.name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                    d = d.help(format!(
+                        "`{}` is not a variant of `{}`; a bare name in a pattern is a variant only if the matched type has one by that name",
+                        id.name,
+                        self.ts(sty)
+                    ))
+                }
+                None => {}
+            }
+        }
+        d
     }
 
     /// Moving bindings require the scrutinee to be an owned local.
