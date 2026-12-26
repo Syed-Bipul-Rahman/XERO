@@ -265,8 +265,8 @@ move to another thread, and `Sync` when threads can use it through shared
 references at once (`&T` is `Send` exactly when `T` is `Sync`; `&mut T` when
 `T` is `Send`). The compiler decides both from a type's parts: numbers,
 `bool`, `str`, and structs, enums, tuples, arrays and closures made of `Send`
-(`Sync`) parts are `Send` (`Sync`). Raw pointers and `dyn` objects are
-neither, since the compiler cannot see what they reach.
+(`Sync`) parts are `Send` (`Sync`). Raw pointers and plain `dyn` objects
+are neither, since the compiler cannot see what they reach.
 
 `spawn` (and `thread.start`) requires what the block uses, and what it
 returns, to be `Send`; a generic function can require it too (`T: Send`).
@@ -302,9 +302,21 @@ spawn move { task.block_on(f) }       // fine: the guard is not kept
 Holding the guard across the `.await` instead makes `spawn` an error that
 names it: "the future keeps `g` (type `MutexGuard<i32>`) across an `.await`".
 
-`dyn Trait` objects are neither `Send` nor `Sync`, and there is no
-`dyn Trait + Send` yet, so a boxed closure cannot be sent to another thread
-(a job queue of `Box<dyn FnOnce()>` is not possible yet).
+A plain `dyn Trait` object is neither `Send` nor `Sync`: it may hold any
+type. `dyn Trait + Send` (and `+ Sync`, or both) holds only values that are,
+which the conversion into it checks, and is `Send` (`Sync`) itself:
+
+```xero
+type Job = Box<dyn FnOnce() + Send>
+
+let jobs: Channel<Job> = Channel.new()
+let worker = spawn {
+    while jobs.recv() is Some(job) { job() }
+}
+jobs.send(Box.new(move || println(name)))   // `name` must be `Send`
+```
+
+A `dyn Trait + Send` converts to a plain `dyn Trait` (it promises more).
 
 A type of your own built on raw pointers that you have made thread-safe says
 so with `unsafe impl`, the one place the compiler trusts you instead:
@@ -521,6 +533,28 @@ A trait can be used as `dyn` when its methods take `&self` or `&mut self`,
 are not generic and do not mention `Self`, and it has no generic parameters or
 associated types. Dynamic dispatch is opt-in: generics stay statically
 dispatched.
+
+Closures are trait objects too: `dyn Fn(A) -> R`, `dyn FnMut(A) -> R` and
+`dyn FnOnce(A) -> R`, behind a reference or in a `Box`. A closure converts
+to one if its signature matches and it is callable that way (one that
+changes its captures is not a `dyn Fn`; one that moves out of them is only a
+`dyn FnOnce`). Calling a `Box<dyn FnOnce()>` consumes the box:
+
+```xero
+let mut handlers: Vec<Box<dyn Fn(i32) -> i32>> = Vec.new()
+handlers.push(Box.new(|x| x + 1))           // parameter types from the `dyn Fn`
+handlers.push(Box.new(move |x| x * k))
+for h in &handlers { println(h(10)) }
+
+let cleanup: Box<dyn FnOnce()> = Box.new(move || println("closing {}", path))
+cleanup()                                   // runs once; the box is gone
+```
+
+`Send` and `Sync` can be added to a trait object's type, after the trait:
+`Box<dyn Shape + Send>`, `&dyn Shape + Sync`, `Box<dyn FnOnce() -> i32 + Send>`.
+The `+` belongs to the `dyn`, as in `impl A + B`: `&dyn Shape + Sync` is a
+reference to a `dyn Shape + Sync`. No other trait can be added (section 4,
+"Send and Sync").
 
 ## 7. Expressions and statements
 

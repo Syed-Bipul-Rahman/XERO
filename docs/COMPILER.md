@@ -197,7 +197,14 @@ judged before its body has been checked is checked on the spot, as for
 `&dyn Trait` is a fat pointer: the data pointer and a vtable address. A vtable
 (one per concrete type and trait) holds the type's drop glue and its methods,
 in the order of the trait's (and supertraits') declarations. Method calls load
-the function pointer from the vtable; `Box<dyn Trait>` drops through it.
+the function pointer from the vtable; `Box<dyn Trait>` drops through it. The
+type `Ty::Dyn` records the trait (or, for `dyn Fn(A) -> R`, the closure
+signature and kind) and the `+ Send` / `+ Sync` it promises, which is all
+the auto-trait check looks at. A closure's vtable as a `dyn Fn*` holds one
+generated *call shim* `(data: *Closure, args...) -> R` that passes the
+environment as the closure's function expects it (`&`, `&mut`, or moved
+out of `data` for `dyn FnOnce`, whose caller then frees the box without
+dropping it, through `std.mem.free_moved_box`).
 
 ## Testing
 

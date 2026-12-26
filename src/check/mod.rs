@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{self, FnDecl, GenericParam, Ident, ItemKind, SelfKind, TypeExpr, TypeKind, Vis};
 use crate::diag::{Diagnostic, Result, Span};
-use crate::types::{match_template, AdtId, FloatTy, IntTy, Ty, TyFmt};
+use crate::types::{match_template, AdtId, DynBase, DynTy, FloatTy, IntTy, Ty, TyFmt};
 use crate::xir;
 
 pub use consteval::ConstValue;
@@ -1533,11 +1533,7 @@ impl Checker {
                     "`Name = Type` is only allowed in a trait bound, e.g. `I: Iterator<Item = i32>`",
                 ))
             }
-            TypeKind::Dyn(tr) => {
-                let tid = self.resolve_trait_ref(tr, module)?;
-                self.check_object_safe(tid, tr.span)?;
-                Ty::Dyn(tid)
-            }
+            TypeKind::Dyn(bounds) => self.resolve_dyn(bounds, module, env)?,
             TypeKind::Impl(_) => {
                 return Err(Diagnostic::new(
                     t.span,
@@ -1547,7 +1543,7 @@ impl Checker {
             TypeKind::FnTrait(..) => {
                 return Err(Diagnostic::new(
                     t.span,
-                    "`Fn(...)` is a bound for generic parameters (`F: Fn(i32) -> i32`); for a value type use a function pointer `fn(i32) -> i32`",
+                    "`Fn(...)` is a bound for generic parameters (`F: Fn(i32) -> i32`); for a value use `Box<dyn Fn(i32) -> i32>`, or a function pointer `fn(i32) -> i32`",
                 ))
             }
             TypeKind::Infer => {
@@ -1740,6 +1736,15 @@ impl Checker {
                 Some((c.params.clone(), c.ret.clone(), c.kind))
             }
             Ty::FnPtr(ps, r) => Some((ps.clone(), (**r).clone(), 0)),
+            // `dyn Fn(A) -> R`, and a `Box` of one
+            Ty::Dyn(d) => match &d.base {
+                DynBase::Fn(k, ps, r) => Some((ps.clone(), r.clone(), *k)),
+                DynBase::Trait(_) => None,
+            },
+            Ty::Adt(id, args) if self.adts[*id as usize].name == "Box" => match args.first() {
+                Some(d @ Ty::Dyn(_)) => self.callable_sig(d),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -2982,7 +2987,10 @@ impl Checker {
         seen.push(key);
         match t {
             Ty::Ptr(_) => format!("`{ts}` is a raw pointer, which the compiler cannot check"),
-            Ty::Dyn(_) => format!("`{ts}` is a trait object, which may hold anything"),
+            Ty::Dyn(d) => {
+                let fix = self.dyn_with(d, send);
+                format!("`{ts}` is a trait object, which may hold anything (`{fix}` would only hold `{tr}` values)")
+            }
             Ty::Ref(inner, m) => {
                 let inner_send = send && *m;
                 let is = if inner_send { "Send" } else { "Sync" };
@@ -3078,6 +3086,45 @@ impl Checker {
                 if is_std && name == "MutexGuard" && send {
                     return format!("a `MutexGuard` must be dropped, which unlocks its mutex, by the thread that locked it");
                 }
+                // an `unsafe impl` whose bounds fail: the argument that
+                // misses its bound (`Channel<T>` is `Sync` when `T: Send`)
+                if let Some(tid) = self.prelude_trait(tr) {
+                    for iid in 0..self.impls.len() {
+                        if self.impls[iid].trait_id != Some(tid) {
+                            continue;
+                        }
+                        let mut slots = Vec::new();
+                        if !match_template(&self.impls[iid].self_ty, t, &mut slots) {
+                            continue;
+                        }
+                        let generics = self.impls[iid].generics.clone();
+                        let module = self.impls[iid].module;
+                        for (g, a) in generics.iter().zip(slots.iter()) {
+                            let Some(a) = a else { continue };
+                            for b in &g.bounds {
+                                let Ok(btid) = self.resolve_trait_ref(b, module) else {
+                                    continue;
+                                };
+                                let need_send = if Some(btid) == self.prelude_trait("Send") {
+                                    true
+                                } else if Some(btid) == self.prelude_trait("Sync") {
+                                    false
+                                } else {
+                                    continue;
+                                };
+                                // (the same trait: "holds" below says it)
+                                if need_send != send && !self.auto_trait(a, need_send) {
+                                    let why = self.auto_why_in(a, need_send, seen);
+                                    let need = if need_send { "Send" } else { "Sync" };
+                                    return format!(
+                                        "`{ts}` is `{tr}` only when `{}` is `{need}`, and {why}",
+                                        self.ty_str(a)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 // a generic argument first (`Vec<Shared>`: the `Shared`)
                 for g in args.clone() {
                     if !self.auto_trait(&g, send) {
@@ -3151,6 +3198,13 @@ impl Checker {
                             self.ty_str(&f)
                         );
                     }
+                    if let Ty::Dyn(d) = &f {
+                        let fix = self.dyn_with(d, send);
+                        return format!(
+                            "`{name}` has the {what}, a trait object `{}`, which may hold anything; to hold only `{tr}` values, make it `{fix}`",
+                            self.ty_str(&f)
+                        );
+                    }
                     // with generics, the impl needs them to be thread-safe too
                     let (generics, for_generics) = if args.is_empty() {
                         (String::new(), String::new())
@@ -3178,6 +3232,17 @@ impl Checker {
         }
     }
 
+    /// `dyn T` with `+ Send` (`send`) or `+ Sync` added, as text.
+    fn dyn_with(&self, d: &DynTy, send: bool) -> String {
+        let mut d = d.clone();
+        if send {
+            d.send = true;
+        } else {
+            d.sync = true;
+        }
+        self.ty_str(&Ty::Dyn(Box::new(d)))
+    }
+
     fn auto_parts(&mut self, t: &Ty, send: bool) -> bool {
         match t {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Never | Ty::Str | Ty::FnPtr(..) => true,
@@ -3190,7 +3255,15 @@ impl Checker {
                     self.auto_trait(inner, false)
                 }
             }
-            Ty::Ptr(_) | Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_) => false,
+            // a trait object is what it promises: `dyn Shape + Send`
+            Ty::Dyn(d) => {
+                if send {
+                    d.send
+                } else {
+                    d.sync
+                }
+            }
+            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) => false,
             Ty::Array(e, _) | Ty::Slice(e) => self.auto_trait(e, send),
             Ty::Tuple(ts) => ts.clone().iter().all(|e| self.auto_trait(e, send)),
             Ty::Closure(id) => {
@@ -3236,6 +3309,55 @@ impl Checker {
             stack.extend(self.traits[t as usize].supertraits.iter().rev());
         }
         out
+    }
+
+    /// `dyn Trait + Send + Sync`, `dyn FnOnce(A) -> R + Send`: the trait (or
+    /// closure signature) first, then the auto traits it promises.
+    fn resolve_dyn(&mut self, bounds: &[TypeExpr], module: ModId, env: &Env) -> Result<Ty> {
+        let first = &bounds[0];
+        let base = match &first.kind {
+            TypeKind::FnTrait(kind, ps, r) => {
+                let ps = ps
+                    .iter()
+                    .map(|t| self.resolve_type(t, module, env))
+                    .collect::<Result<Vec<_>>>()?;
+                let r = match r {
+                    Some(r) => self.resolve_type(r, module, env)?,
+                    None => Ty::unit(),
+                };
+                DynBase::Fn(*kind, ps, r)
+            }
+            _ => {
+                let tid = self.resolve_trait_ref(first, module)?;
+                self.check_object_safe(tid, first.span)?;
+                DynBase::Trait(tid)
+            }
+        };
+        let (send, sync) = (self.prelude_trait("Send"), self.prelude_trait("Sync"));
+        let mut d = DynTy {
+            base,
+            send: false,
+            sync: false,
+        };
+        for b in &bounds[1..] {
+            let tid = match &b.kind {
+                TypeKind::Path(_, args) if args.is_empty() => {
+                    self.resolve_trait_ref(b, module).ok()
+                }
+                _ => None,
+            };
+            match tid {
+                Some(t) if Some(t) == send => d.send = true,
+                Some(t) if Some(t) == sync => d.sync = true,
+                _ => {
+                    return Err(Diagnostic::new(
+                        b.span,
+                        "only `Send` and `Sync` can be added to a `dyn` type (`dyn Shape + Send`)",
+                    ))
+                }
+            }
+        }
+        Ok(Ty::Dyn(Box::new(d)))
     }
 
     /// `dyn T` needs every method to be callable through a pointer.
@@ -3333,6 +3455,111 @@ impl Checker {
             methods: names,
         });
         Ok(name)
+    }
+
+    /// The vtable of closure `cid` as a `dyn Fn` (`kind` 0), `dyn FnMut` (1)
+    /// or `dyn FnOnce` (2): its drop glue and a call shim
+    /// `(data: *Closure, args...) -> R`. The `FnOnce` shim moves the closure
+    /// out of `data` (the caller frees the box without dropping it).
+    pub fn closure_vtable(&mut self, cid: u32, kind: u8, span: Span) -> String {
+        let t = Ty::Closure(cid);
+        let key = (t.clone(), u32::MAX - kind as u32);
+        if let Some(i) = self.vtable_index.get(&key) {
+            return self.vtables[*i].name.clone();
+        }
+        let c = self.closures[cid as usize].clone();
+        let shim = format!("{}.dyn{}", c.fn_name, kind);
+        let local = |name: &str, ty: Ty| xir::Local {
+            name: name.to_string(),
+            ty,
+            mutable: false,
+            span,
+            synthetic: true,
+        };
+        let ex = |kind: xir::ExprKind, ty: Ty| xir::Expr { kind, ty, span };
+        let data_ty = Ty::Ptr(Box::new(t.clone()));
+        let mut locals = vec![local("data", data_ty.clone())];
+        let mut params = vec![0];
+        for (i, p) in c.params.iter().enumerate() {
+            locals.push(local(&format!("a{i}"), p.clone()));
+            params.push(i as xir::LocalId + 1);
+        }
+        let data = ex(
+            xir::ExprKind::Use(xir::Place::Local(0), xir::UseKind::Copy),
+            data_ty.clone(),
+        );
+        let mut stmts = Vec::new();
+        let mut scope = Vec::new();
+        let mut args = Vec::new();
+        if !c.fields.is_empty() {
+            let env = if kind == 2 {
+                // take the closure out of the box
+                let l = locals.len() as xir::LocalId;
+                locals.push(local("env", t.clone()));
+                stmts.push(xir::Stmt::Let(
+                    l,
+                    ex(
+                        xir::ExprKind::Intrinsic(xir::Intrinsic::PtrRead, vec![data]),
+                        t.clone(),
+                    ),
+                ));
+                scope.push(l);
+                xir::Place::Local(l)
+            } else {
+                xir::Place::Deref(Box::new(data))
+            };
+            args.push(match c.kind {
+                2 => ex(xir::ExprKind::Use(env, xir::UseKind::Move), t.clone()),
+                k => ex(
+                    xir::ExprKind::Borrow(env, k == 1),
+                    Ty::reference(t.clone(), k == 1),
+                ),
+            });
+        }
+        for (i, p) in c.params.iter().enumerate() {
+            let k = if self.is_copy(p) {
+                xir::UseKind::Copy
+            } else {
+                xir::UseKind::Move
+            };
+            args.push(ex(
+                xir::ExprKind::Use(xir::Place::Local(i as xir::LocalId + 1), k),
+                p.clone(),
+            ));
+        }
+        let call = ex(xir::ExprKind::Call(c.fn_name.clone(), args), c.ret.clone());
+        let body = ex(
+            xir::ExprKind::Block(xir::Block {
+                stmts,
+                tail: Some(Box::new(call)),
+                scope,
+            }),
+            c.ret.clone(),
+        );
+        self.ensure_drop(&t);
+        self.out_funcs.push(xir::Func {
+            name: shim.clone(),
+            params,
+            ret: c.ret.clone(),
+            locals,
+            body,
+            export: false,
+            span,
+            async_frame: None,
+            overflow_checks: false,
+        });
+        let name = format!(
+            "vtable.<{} as {}>",
+            self.ty_mangle(&t),
+            ["Fn", "FnMut", "FnOnce"][kind as usize]
+        );
+        self.vtable_index.insert(key, self.vtables.len());
+        self.vtables.push(Vtable {
+            name: name.clone(),
+            ty: t,
+            methods: vec![shim],
+        });
+        name
     }
 
     pub fn declare_extern(&mut self, fid: FnId) -> Result<String> {

@@ -821,7 +821,12 @@ impl Parser {
             }
             Tok::Ident(name) if name == "dyn" && matches!(self.peek_at(1), Tok::Ident(_)) => {
                 self.bump();
-                TypeKind::Dyn(Box::new(self.ty()?))
+                // `dyn Shape + Send`: the `+` binds as in `impl A + B`
+                let mut bounds = vec![self.ty()?];
+                while self.eat(&Tok::Plus) {
+                    bounds.push(self.ty()?);
+                }
+                TypeKind::Dyn(bounds)
             }
             Tok::Ident(name)
                 if (name == "Fn" || name == "FnMut" || name == "FnOnce")
