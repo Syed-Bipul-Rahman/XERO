@@ -1255,7 +1255,7 @@ impl<'a> FnCx<'a> {
                 let t = self.ts(expected);
                 Some(quote(
                     &|c| format!("{} as {t}", paren(c)),
-                    &format!("convert it with `as`"),
+                    "convert it with `as`",
                 ))
             }
             (Ty::Int(_), Ty::Bool) => Some(quote(
