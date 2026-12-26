@@ -22,6 +22,11 @@ fn join(a: &mut Set, b: Set) {
 
 struct Walk {
     held: BTreeSet<LocalId>,
+    /// The locals of the blocks being walked, innermost last: a `break` or
+    /// `continue` destroys those of the blocks it leaves.
+    scopes: Vec<Vec<LocalId>>,
+    /// How many blocks were open when each loop started.
+    loop_depth: HashMap<LoopId, usize>,
     breaks: HashMap<LoopId, Set>,
     conts: HashMap<LoopId, Set>,
 }
@@ -32,6 +37,8 @@ struct Walk {
 pub fn held_across_suspends(body: &Expr, params: &[LocalId], skip: LocalId) -> BTreeSet<LocalId> {
     let mut w = Walk {
         held: BTreeSet::new(),
+        scopes: Vec::new(),
+        loop_depth: HashMap::new(),
         breaks: HashMap::new(),
         conts: HashMap::new(),
     };
@@ -65,6 +72,20 @@ fn remove(st: &mut Set, l: LocalId) {
 }
 
 impl Walk {
+    /// The state as a `break` or `continue` out of loop `id` leaves it:
+    /// without the locals of the blocks it exits (they are destroyed).
+    fn leaving(&self, id: LoopId, st: Set) -> Set {
+        let depth = self.loop_depth.get(&id).copied().unwrap_or(0);
+        st.map(|mut s| {
+            for scope in &self.scopes[depth.min(self.scopes.len())..] {
+                for l in scope {
+                    s.remove(l);
+                }
+            }
+            s
+        })
+    }
+
     fn place(&mut self, p: &Place, st: &mut Set) {
         match p {
             Place::Local(_) | Place::Static(..) => {}
@@ -147,6 +168,7 @@ impl Walk {
                 self.place(p, st);
             }
             K::Block(b) => {
+                self.scopes.push(b.scope.clone());
                 for s in &b.stmts {
                     match s {
                         Stmt::Let(l, init) => {
@@ -165,6 +187,7 @@ impl Walk {
                 if let Some(t) = &b.tail {
                     self.expr(t, st);
                 }
+                self.scopes.pop();
                 // the block's locals are destroyed when it ends
                 for l in &b.scope {
                     remove(st, *l);
@@ -182,6 +205,7 @@ impl Walk {
             K::Loop(body, id) => {
                 // iterate until the state at the loop's start stops growing
                 let mut head = st.clone();
+                self.loop_depth.insert(*id, self.scopes.len());
                 loop {
                     self.breaks.insert(*id, None);
                     self.conts.insert(*id, None);
@@ -202,11 +226,11 @@ impl Walk {
                 if let Some(v) = v {
                     self.expr(v, st);
                 }
-                let s = st.take();
+                let s = self.leaving(*id, st.take());
                 join(self.breaks.entry(*id).or_insert(None), s);
             }
             K::Continue(id) => {
-                let s = st.take();
+                let s = self.leaving(*id, st.take());
                 join(self.conts.entry(*id).or_insert(None), s);
             }
             K::Return(v) => {

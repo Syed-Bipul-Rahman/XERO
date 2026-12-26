@@ -1460,12 +1460,23 @@ impl Checker {
                 format!("async fn {}#{i}", self.fns[k.fid as usize].decl.name.name)
             }
         };
+        // a closure by its signature: `|i32, &str| -> bool`
+        let closure_name = |i: u32| {
+            let c = &self.closures[i as usize];
+            let ps: Vec<String> = c.params.iter().map(|p| self.ty_str(p)).collect();
+            if c.ret.is_unit() {
+                format!("|{}|", ps.join(", "))
+            } else {
+                format!("|{}| -> {}", ps.join(", "), self.ty_str(&c.ret))
+            }
+        };
         TyFmt {
             ty: t,
             adt_name: &adt_name,
             param_name: &param_name,
             trait_name: &trait_name,
             frame_name: &frame_name,
+            closure_name: &closure_name,
         }
         .to_string()
     }
@@ -1486,12 +1497,14 @@ impl Checker {
                 format!("async fn {}#{i}", self.fns[k.fid as usize].decl.name.name)
             }
         };
+        let closure_name = |i: u32| format!("closure#{i}");
         TyFmt {
             ty: t,
             adt_name: &adt_name,
             param_name: &param_name,
             trait_name: &trait_name,
             frame_name: &frame_name,
+            closure_name: &closure_name,
         }
         .to_string()
     }
@@ -3061,10 +3074,13 @@ impl Checker {
                         continue;
                     }
                     let why = self.auto_why_in(&t, send, seen);
-                    let what = if n.is_empty() {
-                        format!("a value of type `{}`", self.ty_str(&t))
-                    } else {
-                        format!("`{n}` (type `{}`)", self.ty_str(&t))
+                    let what = match (n.is_empty(), &t) {
+                        (true, Ty::Closure(_) | Ty::Frame(_)) => self.describe_ty(&t),
+                        (true, _) => format!("a value of type `{}`", self.ty_str(&t)),
+                        (false, Ty::Closure(_) | Ty::Frame(_)) => {
+                            format!("`{n}` ({})", self.describe_ty(&t))
+                        }
+                        (false, _) => format!("`{n}` (type `{}`)", self.ty_str(&t)),
                     };
                     return format!("the future keeps {what} across an `.await`, and {why}");
                 }
