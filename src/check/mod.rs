@@ -1393,6 +1393,39 @@ impl Checker {
         });
     }
 
+    /// Two inherent impls (in any modules) for types that overlap must not
+    /// define a method of the same name: both would be `Type.name`.
+    fn check_duplicate_methods(&mut self, iid: usize) {
+        for other in 0..iid {
+            if self.impls[other].trait_id.is_some()
+                || !templates_unify(
+                    std::slice::from_ref(&self.impls[other].self_ty),
+                    std::slice::from_ref(&self.impls[iid].self_ty),
+                )
+            {
+                continue;
+            }
+            let mut names: Vec<(&String, &FnId)> = self.impls[iid].methods.iter().collect();
+            names.sort();
+            let mut errs = Vec::new();
+            for (name, &fid) in names {
+                if let Some(&prev) = self.impls[other].methods.get(name) {
+                    let ty = self.ty_str(&self.impls[iid].self_ty);
+                    errs.push(
+                        Diagnostic::new(
+                            self.fns[fid as usize].decl.name.span,
+                            format!("duplicate definitions of method `{name}` for `{ty}`"),
+                        )
+                        .note(self.fns[prev as usize].decl.name.span, "first defined here"),
+                    );
+                }
+            }
+            for e in errs {
+                self.error(e);
+            }
+        }
+    }
+
     fn validate_impls(&mut self) {
         let send = self.prelude_trait("Send");
         let sync = self.prelude_trait("Sync");
@@ -1413,6 +1446,7 @@ impl Checker {
                 continue;
             }
             let Some(tid) = self.impls[iid].trait_id else {
+                self.check_duplicate_methods(iid);
                 continue;
             };
             let span = self.impls[iid].span;
