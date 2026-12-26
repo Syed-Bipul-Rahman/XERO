@@ -89,4 +89,4 @@ incremental compilation; a self-hosted compiler.
 
 ## Estimates (working time)
 
-v0.9: about 1.5–2 h left. v0.10: 5–8 h. v0.11: 4–6 h. v0.12: 1–3 h.
+1.0.0-rc: 2–4 h. v0.12 (fixes from the release candidate): 1–3 h.
