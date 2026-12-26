@@ -997,8 +997,19 @@ fn main() {
 * An `async fn` cannot call itself (its future would contain itself), and
   `.await` is not allowed in plain closures.
 * `try` and `throw` work in an `async fn` returning a `Result` (or
-  `Option`). In an `async { ... }` block they don't, because the block has
-  no declared return type: use an `async fn`.
+  `Option`). An `async` block that uses them (or `return`) declares its
+  result type, like a closure does its return type:
+
+  ```xero
+  let f = async move -> Result<usize, Error> {
+      let n = try conn.read(&mut buf).await
+      if n == 0 { throw io.error_from(104) }
+      Ok(n)
+  }
+  ```
+
+  Without the type, `try` there is an error that asks for it: the block's
+  type is otherwise known only from its final expression.
 * A future holds the locals that live across an `.await`, and is passed
   around by value. Keep large buffers on the heap (`Vec<u8>`) rather than in
   an array local of an `async fn`: arrays of a few KB there make compiling

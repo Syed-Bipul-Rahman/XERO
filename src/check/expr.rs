@@ -1747,6 +1747,9 @@ impl<'a> FnCx<'a> {
             E::Return(v) => {
                 let rt = self.ret_ty.clone();
                 if rt == super::closure::UNKNOWN_RET {
+                    if self.async_cx.is_some() {
+                        return Err(self.async_block_needs_type(span, "return"));
+                    }
                     if self.captures.is_none() {
                         return self.err(span, "`return` is not allowed in a function returning `impl Trait`; make the value the block's final expression");
                     }
@@ -1781,6 +1784,9 @@ impl<'a> FnCx<'a> {
             E::Try(inner) => self.try_expr(inner, span),
             E::Throw(inner) => {
                 let rt = self.ret_ty.clone();
+                if rt == super::closure::UNKNOWN_RET && self.async_cx.is_some() {
+                    return Err(self.async_block_needs_type(span, "throw"));
+                }
                 let Some((rid, args)) = self.result_parts(&rt) else {
                     return self.err(span, format!("`throw` requires the function to return `Result<T, E>`, but it returns `{}`", self.ts(&rt)));
                 };
@@ -5696,7 +5702,19 @@ impl<'a> FnCx<'a> {
     }
 
     /// `try e`: unwrap `Ok`/`Some` or return the `Err`/`None` early.
+    /// `return`, `try` or `throw` in an `async` block without a declared
+    /// result type.
+    fn async_block_needs_type(&self, span: Span, what: &str) -> Diagnostic {
+        Diagnostic::new(
+            span,
+            format!("to use `{what}` in an `async` block, give the block a result type: `async -> Result<i32, Error> {{ ... }}`"),
+        )
+    }
+
     fn try_expr(&mut self, inner: &ast::Expr, span: Span) -> Result<X> {
+        if self.ret_ty == super::closure::UNKNOWN_RET && self.async_cx.is_some() {
+            return Err(self.async_block_needs_type(span, "try"));
+        }
         let v = self.expr(inner, None)?;
         let vty = v.ty.clone();
         let rt = self.ret_ty.clone();

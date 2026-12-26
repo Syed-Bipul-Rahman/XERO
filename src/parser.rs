@@ -1642,14 +1642,20 @@ impl Parser {
                 ExprKind::Spawn(is_move, self.block()?)
             }
             Tok::Kw(Kw::Async) => {
-                // `async { ... }`, `async move { ... }`: a future
+                // `async { ... }`, `async move { ... }`: a future;
+                // `async -> T { ... }` declares its result type
                 self.bump();
                 let is_move = self.eat_kw(Kw::Move);
+                let ret = if self.eat(&Tok::Arrow) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 let b = self.block()?;
                 let bspan = b.span;
                 ExprKind::Closure(Box::new(ClosureExpr {
                     params: Vec::new(),
-                    ret: None,
+                    ret,
                     body: Expr {
                         kind: ExprKind::Block(b),
                         span: bspan,

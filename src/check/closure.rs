@@ -549,7 +549,7 @@ impl FnCx<'_> {
             );
             inner.async_cx = Some(super::expr::AsyncCx {
                 cx,
-                poll_ty: Ty::Adt(poll_id, vec![Ty::unit()]),
+                poll_ty: Ty::Adt(poll_id, vec![ret.clone().unwrap_or(Ty::unit())]),
                 next_state: 1,
             });
             self.async_block_cx = Some(cx);
