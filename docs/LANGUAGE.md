@@ -65,7 +65,9 @@ type Pair<T> = (T, T)                         // type alias
 ### Modules
 
 Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
-the root file, and `import std.x` loads a module of the standard library. Items
+the root file, and `import std.x` loads a module of the standard library. A
+file may start with `module a.b`, which must then match the path it is
+imported by (in a package, the path inside the package). Items
 are private by default. `pub` exports them, and `private` states the default
 explicitly. Struct fields are private to their module unless they are marked `pub`.
 
