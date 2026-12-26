@@ -3007,6 +3007,26 @@ impl<'a> FnCx<'a> {
         Ok(x(K::Struct(xs), Ty::Adt(aid, slots), span))
     }
 
+    /// `User(a, b)`: structs are built with their field names.
+    fn positional_struct(&self, aid: AdtId, span: Span) -> Diagnostic {
+        let a = &self.ck.adts[aid as usize];
+        let names = a.field_names();
+        let lit = if names.is_empty() {
+            format!("{} {{}}", a.name)
+        } else {
+            let fs: Vec<String> = names.iter().map(|n| format!("{n}: ...")).collect();
+            format!("{} {{ {} }}", a.name, fs.join(", "))
+        };
+        Diagnostic::new(
+            span,
+            format!(
+                "a struct is not built like a function call: `{}` has named fields",
+                a.name
+            ),
+        )
+        .help(format!("write `{lit}`"))
+    }
+
     fn struct_lit(
         &mut self,
         path: &ast::Expr,
@@ -3266,11 +3286,10 @@ impl<'a> FnCx<'a> {
             PathRes::Def(Def::Intrinsic(i), targs, _) => {
                 self.intrinsic(i, targs, args, expected, span)
             }
-            PathRes::Type(Ty::Adt(aid, targs)) if !self.ck.adts[aid as usize].is_enum() => {
-                self.struct_ctor(aid, targs, args, expected, span)
-            }
-            PathRes::GenericAdt(aid) if !self.ck.adts[aid as usize].is_enum() => {
-                self.struct_ctor(aid, Vec::new(), args, expected, span)
+            PathRes::Type(Ty::Adt(aid, _)) | PathRes::GenericAdt(aid)
+                if !self.ck.adts[aid as usize].is_enum() =>
+            {
+                Err(self.positional_struct(aid, span))
             }
             PathRes::Member(ty, gen, name, targs) => {
                 if let Some((aid, idx, eargs)) = self.member_variant(&ty, gen, &name) {

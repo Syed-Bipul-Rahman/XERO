@@ -116,9 +116,11 @@ struct User {
     pub age: u32
 }
 
-let u = User { name: String.from("Bipul"), age: 25 }   // named fields
-let u = User(String.from("Bipul"), 25)                 // positional
+let u = User { name: String.from("Bipul"), age: 25 }
 ```
+
+A struct is always built with its field names (`User(...)` is an error), so
+reordering a struct's fields never breaks the code that builds it.
 
 Struct layout follows the C layout rules, so a struct can be shared with C as-is.
 
