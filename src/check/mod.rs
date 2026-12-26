@@ -14,6 +14,7 @@ mod pat;
 pub mod record;
 mod spill;
 mod suggest;
+pub use suggest::similar as similar_name;
 mod suspend;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -831,10 +832,20 @@ impl Checker {
             Some(names) => {
                 for n in names {
                     let Some(b) = self.modules[target as usize].scope.get(&n.name).copied() else {
-                        self.error(Diagnostic::new(
+                        let d = Diagnostic::new(
                             n.span,
                             format!("module `{full}` has no item named `{}`", n.name),
-                        ));
+                        );
+                        let names = self.modules[target as usize]
+                            .scope
+                            .iter()
+                            .filter(|(_, b)| b.vis == Vis::Pub && !b.imported)
+                            .map(|(k, _)| k.as_str());
+                        let d = match suggest::similar(&n.name, names) {
+                            Some(m) => d.help(format!("a similar name exists: `{m}`")),
+                            None => d,
+                        };
+                        self.error(d);
                         continue;
                     };
                     self.record_def(n.span, b.def);

@@ -1,0 +1,9 @@
+fn parse() -> Result<i32, String> { Ok(1) }
+
+fn run() {
+    let x = try parse()
+}
+
+fn main() {}
+// error: `try` on a `Result` requires the function to return `Result<_, String>`, but it returns `()`
+// help: declare the function `-> Result<(), String>` and end it with `Ok(())`

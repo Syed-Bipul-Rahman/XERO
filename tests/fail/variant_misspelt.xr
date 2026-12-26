@@ -1,0 +1,10 @@
+enum Color {
+    Red
+    Green
+}
+
+fn main() {
+    let c = Color.Gren
+}
+// error: no variant or associated item named `Gren` in `Color`
+// help: did you mean the variant `Green`?

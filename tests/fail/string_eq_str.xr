@@ -1,0 +1,8 @@
+fn main() {
+    let s = String.from("a")
+    if s == "a" {
+        println("yes")
+    }
+}
+// error: mismatched types
+// help: compare the text as a `&str`: `s.as_str() == "a"`

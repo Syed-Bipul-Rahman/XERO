@@ -1,0 +1,6 @@
+fn main() {
+    let a = "x"
+    let s = a + "y"
+}
+// error: cannot apply `+` to `&str` and `&str`
+// help: `+` appends to an owned `String`: `String.from(a) + "y"`, or build one with `format("{}{}", a, "y")`

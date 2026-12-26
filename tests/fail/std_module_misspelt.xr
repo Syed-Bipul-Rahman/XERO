@@ -1,0 +1,5 @@
+import std.colections
+
+fn main() {}
+// error: unknown standard library module `std.colections`
+// help: a module with a similar name exists: `std.collections`

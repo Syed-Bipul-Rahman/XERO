@@ -1,0 +1,6 @@
+fn main() {
+    let v: Vec<i32> = Vec.new()
+    let n = v.len
+}
+// error: field `len` of struct `Vec` is private
+// help: did you mean to call the method `len()`?
