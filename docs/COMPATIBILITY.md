@@ -198,9 +198,8 @@ Policy for the minimum LLVM and Rust versions:
   as that release is in standard support. (Ubuntu 22.04 offers clang 15, so
   15 is the minimum while 22.04 is supported.)
 * The Rust toolchain needed to build `xeroc` from source is stated as
-  `rust-version` in `Cargo.toml` (it is not stated today; the code needs at
-  least Rust 1.82). It may be raised in a minor release, to a stable Rust
-  that is at least six months old.
+  `rust-version` in `Cargo.toml` (1.82 today). It may be raised in a minor
+  release, to a stable Rust that is at least six months old.
 
 ## Targets
 

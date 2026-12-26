@@ -139,11 +139,16 @@ error: cannot use `count` because it is mutably borrowed
   |
 6 |     count += 1
   |     ^^^^^^^^^^
-note: mutable borrow created here (and used later)
+note: mutable borrow of `count` created here
   --> race.xr:3:13
   |
 3 |     let t = spawn {
   |             ^
+note: the mutable borrow is used later here, through `t`
+  --> race.xr:7:5
+  |
+7 |     t.join()
+  |     ^
 ```
 
 ### Zero-cost abstractions
@@ -261,7 +266,7 @@ Common options:
 -g                 debug information for gdb and lldb
 --overflow-checks  panic on integer overflow (the default below -O2)
 --target <name>    cross-compile, e.g. aarch64-linux, riscv64-linux, wasm32
---lib              build a library object or wasm module (no `main`)
+--lib              no `main`: a library object (with `--emit obj`) or a wasm module
 --libc, --no-libc  link the C library or not (Linux; automatic by default)
 --locked           fail instead of changing xero.lock (for CI)
 ```
@@ -306,7 +311,7 @@ macOS and Windows.
 | [`examples/whats_new_0_10.xr`](examples/whats_new_0_10.xr) | async TCP: servers and clients as tasks on one thread |
 | [`examples/whats_new_0_9.xr`](examples/whats_new_0_9.xr) | `Send` and `Sync`, TCP and UDP sockets, `io.Error` |
 | [`examples/sieve.xr`](examples/sieve.xr) | CPU-bound code, within about 10% of C at `-O3` |
-| [`examples/wasm_math.xr`](examples/wasm_math.xr) | a 447-byte WebAssembly module |
+| [`examples/wasm_math.xr`](examples/wasm_math.xr) | a 444-byte WebAssembly module |
 | [`examples/baremetal.xr`](examples/baremetal.xr) | no OS: memory-mapped I/O and inline assembly |
 
 The programs in [`tests/run`](tests/run) exercise every feature, and
