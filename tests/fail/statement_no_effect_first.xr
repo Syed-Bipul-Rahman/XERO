@@ -1,0 +1,5 @@
+fn main() {
+    |x: i32| x + 1
+}
+// error: this closure is never used, so this statement does nothing
+// error: use the value, or remove the statement

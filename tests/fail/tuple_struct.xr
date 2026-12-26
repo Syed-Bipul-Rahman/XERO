@@ -1,0 +1,5 @@
+struct T(i32, i32)
+
+fn main() {}
+// error: Xero has no tuple structs: struct fields have names
+// error: write `struct T { a: i32, b: i32 }`
