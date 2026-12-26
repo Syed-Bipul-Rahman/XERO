@@ -184,6 +184,14 @@ future dropped before it finishes. Fields moved out of a local one at a time
 (`take(o.a)`) have their "moved out" flags in the frame too, after the drop
 flags, so the glue skips them.
 
+Whether a future is `Send` or `Sync` depends on what it keeps across its
+`.await`s: once its body is checked, `check/suspend.rs` walks it (a forward
+"may hold a value" analysis: moves, `drop`, scope ends and loops to a fixed
+point) and records the locals that may be alive at a `Suspend`, plus the
+arguments, as the frame's `held` types. An `async fn` whose future is
+judged before its body has been checked is checked on the spot, as for
+`-> impl Trait`.
+
 ## Trait objects
 
 `&dyn Trait` is a fat pointer: the data pointer and a vtable address. A vtable

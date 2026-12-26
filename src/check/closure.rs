@@ -381,7 +381,7 @@ impl FnCx<'_> {
         let n_params = params.len();
         let overflow_checks =
             self.ck.overflow_checks && !self.ck.modules[self.module as usize].is_std;
-        self.pending_funcs.push(xir::Func {
+        let func = xir::Func {
             name: fn_name,
             params,
             ret,
@@ -391,7 +391,11 @@ impl FnCx<'_> {
             span,
             async_frame,
             overflow_checks,
-        });
+        };
+        if let Some((frame, _)) = async_frame {
+            self.ck.set_frame_held(frame, &func);
+        }
+        self.pending_funcs.push(func);
 
         // the closure value: its captured references or values
         let mut vals = Vec::new();

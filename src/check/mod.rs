@@ -12,6 +12,7 @@ mod expr;
 mod format;
 mod pat;
 pub mod record;
+mod suspend;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -269,6 +270,9 @@ pub struct FrameDef {
     pub name: String,
     pub output: Ty,
     pub params: Vec<Ty>,
+    /// What the future keeps across its `.await`s (name, type), once its
+    /// body has been checked: decides whether it is `Send` and `Sync`.
+    pub held: Option<Vec<(String, Ty)>>,
 }
 
 /// A vtable: drop glue, then the trait's methods, for one concrete type.
@@ -345,6 +349,8 @@ pub struct Checker {
     /// Return types of `-> impl Trait` instances, found by checking them early.
     pub opaque: HashMap<FnKey, Ty>,
     opaque_busy: HashSet<FnKey>,
+    /// Frames whose bodies are being checked (their `held` is not known yet).
+    pub frame_busy: HashSet<u32>,
     /// Instances checked early (for `impl Trait`); `None` if checking failed.
     prechecked: HashMap<FnKey, Option<(xir::Func, Vec<xir::Func>)>>,
     /// Closure types, indexed by `Ty::Closure(id)`.
@@ -421,6 +427,7 @@ impl Checker {
             vtable_index: HashMap::new(),
             opaque: HashMap::new(),
             opaque_busy: HashSet::new(),
+            frame_busy: HashSet::new(),
             prechecked: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
@@ -2724,9 +2731,70 @@ impl Checker {
             name: name.to_string(),
             output,
             params,
+            held: None,
         });
         self.frame_index.insert(key.clone(), id);
         id
+    }
+
+    /// Record what frame `id` keeps across its `.await`s, from its finished
+    /// `poll` function.
+    pub fn set_frame_held(&mut self, id: u32, f: &xir::Func) {
+        let (_, cx) = f.async_frame.unwrap();
+        let held = suspend::held_across_suspends(&f.body, &f.params, cx);
+        let mut v: Vec<(String, Ty)> = Vec::new();
+        for &l in f.params.iter().chain(held.iter()) {
+            let local = &f.locals[l as usize];
+            let name = if local.synthetic || local.name.contains('#') {
+                String::new()
+            } else {
+                local.name.clone()
+            };
+            if !v.iter().any(|(n, t)| *n == name && *t == local.ty) {
+                v.push((name, local.ty.clone()));
+            }
+        }
+        self.frames[id as usize].held = Some(v);
+    }
+
+    /// What frame `id` holds (see `FrameDef::held`). An `async fn`'s body is
+    /// checked now if it has not been yet; until it is known (while it is
+    /// being checked), only the arguments.
+    fn frame_held(&mut self, id: u32) -> Vec<(String, Ty)> {
+        if let Some(h) = &self.frames[id as usize].held {
+            return h.clone();
+        }
+        let key = self.frames[id as usize].key.clone();
+        let args = |ck: &Checker| -> Vec<(String, Ty)> {
+            ck.frames[id as usize]
+                .params
+                .iter()
+                .map(|t| (String::new(), t.clone()))
+                .collect()
+        };
+        if key.fid == u32::MAX
+            || self.frame_busy.contains(&id)
+            || self.prechecked.contains_key(&key)
+        {
+            return args(self);
+        }
+        let name = self.frames[id as usize].name.clone();
+        self.frame_busy.insert(id);
+        let r = expr::check_fn(self, &key, name);
+        self.frame_busy.remove(&id);
+        match r {
+            Ok((f, closures)) => {
+                self.prechecked.insert(key, Some((f, closures)));
+            }
+            Err(d) => {
+                self.error(d);
+                self.prechecked.insert(key, None);
+            }
+        }
+        match &self.frames[id as usize].held {
+            Some(h) => h.clone(),
+            None => args(self),
+        }
     }
 
     /// Does `t` contain frame `target` by value (through other frames' locals)?
@@ -2965,11 +3033,13 @@ impl Checker {
                 format!("a closure it uses is not `{tr}`")
             }
             Ty::Frame(id) => {
-                let block = self.frames[*id as usize].key.fid == u32::MAX;
-                let ps = self.frames[*id as usize].params.clone();
-                for p in ps {
-                    if !self.auto_trait(&p, send) {
-                        let why = self.auto_why_in(&p, send, seen);
+                let id = *id;
+                let block = self.frames[id as usize].key.fid == u32::MAX;
+                let ps = self.frames[id as usize].params.clone();
+                // the arguments (or the block's environment) first
+                for p in &ps {
+                    if !self.auto_trait(p, send) {
+                        let why = self.auto_why_in(p, send, seen);
                         let holds = if block {
                             "an `async` block's future holds what the block uses"
                         } else {
@@ -2977,6 +3047,18 @@ impl Checker {
                         };
                         return format!("{holds}, and {why}");
                     }
+                }
+                for (n, t) in self.frame_held(id) {
+                    if self.auto_trait(&t, send) {
+                        continue;
+                    }
+                    let why = self.auto_why_in(&t, send, seen);
+                    let what = if n.is_empty() {
+                        format!("a value of type `{}`", self.ty_str(&t))
+                    } else {
+                        format!("`{n}` (type `{}`)", self.ty_str(&t))
+                    };
+                    return format!("the future keeps {what} across an `.await`, and {why}");
                 }
                 format!("this future is not `{tr}`")
             }
@@ -3115,12 +3197,11 @@ impl Checker {
                 let fs = self.closures[*id as usize].fields.clone();
                 fs.iter().all(|e| self.auto_trait(e, send))
             }
-            // a future is judged by its arguments; values it keeps across an
-            // `.await` are not seen here, which is sound only while no safe
-            // API moves a started future (std's executors poll in place)
+            // a future holds its arguments and whatever it keeps across an
+            // `.await`, and moves to another thread only between polls
             Ty::Frame(id) => {
-                let ps = self.frames[*id as usize].params.clone();
-                ps.iter().all(|e| self.auto_trait(e, send))
+                let held = self.frame_held(*id);
+                held.iter().all(|(_, e)| self.auto_trait(e, send))
             }
             Ty::Adt(id, args) => {
                 let a = &self.adts[*id as usize];

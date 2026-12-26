@@ -362,7 +362,12 @@ fn check_async_body(
     });
     cx.ret_ty = ret_ty.clone();
     let body_ast = decl.body.as_ref().unwrap();
+    // what the future holds is known once the body is checked
+    let was_busy = !cx.ck.frame_busy.insert(frame);
     let body = cx.block(body_ast, Some(&ret_ty));
+    if !was_busy {
+        cx.ck.frame_busy.remove(&frame);
+    }
     let body = body.and_then(|b| cx.coerce(b, &ret_ty, body_ast.span));
     *pending_out = cx.pending.take();
     let body = body?;
@@ -372,20 +377,19 @@ fn check_async_body(
     let body = spill_suspends(body, &mut locals);
     let closures = std::mem::take(&mut cx.pending_funcs);
     let overflow_checks = cx.ck.overflow_checks && !cx.ck.modules[cx.module as usize].is_std;
-    Ok((
-        xir::Func {
-            name,
-            params,
-            ret: poll_ty,
-            locals,
-            body,
-            export: false,
-            span,
-            async_frame: Some((frame, cx_local)),
-            overflow_checks,
-        },
-        closures,
-    ))
+    let f = xir::Func {
+        name,
+        params,
+        ret: poll_ty,
+        locals,
+        body,
+        export: false,
+        span,
+        async_frame: Some((frame, cx_local)),
+        overflow_checks,
+    };
+    cx.ck.set_frame_held(frame, &f);
+    Ok((f, closures))
 }
 
 /// Make values computed before a suspension point survive it: the operands

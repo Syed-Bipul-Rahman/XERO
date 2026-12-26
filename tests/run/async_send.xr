@@ -1,0 +1,68 @@
+// A future is `Send` when what it keeps across its `.await`s is: a value
+// that is moved, dropped or out of scope before every `.await` does not
+// count, so such futures can run on another thread.
+
+import std.sync
+import std.task
+import std.thread
+
+struct Handle {
+    p: *u8
+}
+
+impl Handle {
+    fn get(&self) -> i32 { 1 }
+}
+
+async fn drops_first() -> i32 {
+    let n = {
+        let h = Handle { p: 0 as *u8 }
+        h.get()
+    }
+    task.yield_now().await
+    n + 1
+}
+
+async fn moves_first() -> i32 {
+    let h = Handle { p: 0 as *u8 }
+    let n = h.get()
+    drop h
+    task.yield_now().await
+    n + 2
+}
+
+async fn unlocks_first(m: &sync.Mutex<i32>) -> i32 {
+    let v = {
+        let g = m.lock()
+        *g.get() + 1
+    }
+    task.yield_now().await
+    v
+}
+
+fn main() {
+    let f = drops_first()
+    let t = spawn move { task.block_on(f) }
+    println(t.join())
+    let g = moves_first()
+    let t2 = spawn move { task.block_on(g) }
+    println(t2.join())
+    let b = async {
+        let n = {
+            let h = Handle { p: 0 as *u8 }
+            h.get()
+        }
+        task.yield_now().await
+        n + 10
+    }
+    println(thread.start(move || task.block_on(b)).join())
+    let m = sync.Mutex.new(41)
+    let u = unlocks_first(&m)
+    println(spawn move { task.block_on(u) }.join())
+}
+
+// output:
+// 2
+// 3
+// 11
+// 42

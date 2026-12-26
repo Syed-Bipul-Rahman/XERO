@@ -1,0 +1,21 @@
+import std.task
+
+struct Handle {
+    p: *u8
+}
+
+impl Handle {
+    fn get(&self) -> i32 { 1 }
+}
+
+async fn keeps() -> i32 {
+    let h = Handle { p: 0 as *u8 }
+    task.yield_now().await
+    h.get()
+}
+
+fn main() {
+    let f = keeps()
+    let t = spawn move { task.block_on(f) }
+}
+// error: this closure cannot run on another thread: it takes `f` (a future), and the future keeps `h` (type `Handle`) across an `.await`, and `Handle` has the field `p`, a raw pointer `*u8`; if `Handle` is in fact safe to move between threads, say so with `unsafe impl Send for Handle {}`

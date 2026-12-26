@@ -279,6 +279,29 @@ to one thread at a time. `Atomic<T>` is as thread-safe as the `T` it holds
 thread that locked must unlock. A thread handle can be moved to another
 thread and joined there.
 
+A future (from an `async fn` or an `async` block) is `Send` (`Sync`) when
+everything it holds is: its arguments (or what the block uses) and every
+value it keeps across an `.await`, that is, each local still alive at a
+suspension point. A value moved away, dropped (`drop x`) or whose block ended
+before the `.await` is not kept:
+
+```xero
+async fn bump(m: &Mutex<i32>) -> i32 {
+    let v = {
+        let g = m.lock()              // a `MutexGuard`, which is not `Send`
+        *g.get() + 1
+    }                                 // unlocked here, before the `.await`
+    task.yield_now().await
+    v
+}
+
+let f = bump(&counter)
+spawn move { task.block_on(f) }       // fine: the guard is not kept
+```
+
+Holding the guard across the `.await` instead makes `spawn` an error that
+names it: "the future keeps `g` (type `MutexGuard<i32>`) across an `.await`".
+
 `dyn Trait` objects are neither `Send` nor `Sync`, and there is no
 `dyn Trait + Send` yet, so a boxed closure cannot be sent to another thread
 (a job queue of `Box<dyn FnOnce()>` is not possible yet).
