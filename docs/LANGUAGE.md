@@ -16,10 +16,21 @@ that are reserved but not implemented yet are marked **(reserved)**.
 * Integer literals: `42`, `1_000_000`, `0xFF`, `0b1010`, `0o777`, with an
   optional type suffix such as `10u8`, `3i64` or `7usize`.
 * Float literals: `1.5`, `2e10`, `1.0f32`.
-* Character literals `'a'`, `'\n'` and `'\x41'` are bytes (`u8`).
-* String literals `"..."` have type `&str`. Escapes: `\n \t \r \0 \\ \" \' \xNN`.
-  Every literal is also stored with a trailing NUL that `.len()` does not count,
-  so `"text" as *u8` is a valid C string.
+* Character literals `'a'`, `'\n'` and `'\xff'` are bytes (`u8`): any ASCII
+  character or escape, including `\x80`-`\xFF`. This is permanent: there is
+  no `char` type, and a future Unicode character type would get its own
+  literal syntax.
+* String literals `"..."` have type `&str`, which is always valid UTF-8.
+  Escapes: `\n \t \r \0 \\ \" \' \xNN`, where `\xNN` is at most `\x7F`
+  (other characters are written as themselves; raw bytes belong in a `[u8]`).
+  A literal may span lines, and each line break in it is `\n`, whatever line
+  endings the file uses. Every literal is also stored with a trailing NUL that
+  `.len()` does not count, so `"text" as *u8` is a valid C string.
+* Slicing a `&str` (`&s[a..b]`) checks at run time that both ends are on
+  character boundaries; slicing inside a multi-byte character panics.
+* Reserved punctuation: `#` (for attributes, `#[...]`, in a future version),
+  `@` and `?` have no meaning (errors are passed on with `try`, not `?`), and
+  `~` is not an operator (`!` is both logical and bitwise not).
 
 ### Keywords
 

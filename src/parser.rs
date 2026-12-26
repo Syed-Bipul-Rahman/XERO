@@ -1284,7 +1284,7 @@ impl Parser {
                 let e = self.unary()?;
                 Ok(mk(self, ExprKind::Unary(UnOp::Neg, Box::new(e))))
             }
-            Tok::Bang | Tok::Tilde => {
+            Tok::Bang => {
                 self.bump();
                 let e = self.unary()?;
                 Ok(mk(self, ExprKind::Unary(UnOp::Not, Box::new(e))))

@@ -1,0 +1,4 @@
+fn main() {
+    let a = @x
+}
+// error: `@` is reserved and has no meaning in Xero
