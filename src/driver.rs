@@ -44,6 +44,9 @@ pub struct Options {
     pub root_suffix: Option<String>,
     /// Emit debug information (`-g`).
     pub debug: bool,
+    /// Show the paths of files under this directory (a project's) relative
+    /// to it in diagnostics.
+    pub display_base: Option<PathBuf>,
 }
 
 impl Options {
@@ -352,6 +355,31 @@ impl Frontend {
         let mut out = String::new();
         for d in ds {
             out.push_str(&d.render(&self.sm));
+            out.push('\n');
+        }
+        let n = ds.len();
+        out.push_str(&format!(
+            "error: could not compile due to {} previous error{}\n",
+            n,
+            if n == 1 { "" } else { "s" }
+        ));
+        out
+    }
+
+    /// `render`, with the paths of files under `base` shown relative to it
+    /// (the files keep those names afterwards).
+    pub fn render_from(&mut self, ds: &[Diagnostic], base: Option<&Path>) -> String {
+        if let Some(base) = base {
+            for f in &mut self.sm.files {
+                if let Ok(r) = Path::new(&f.path).strip_prefix(base) {
+                    f.path = r.display().to_string();
+                }
+            }
+        }
+        let sm = &self.sm;
+        let mut out = String::new();
+        for d in ds {
+            out.push_str(&d.render(sm));
             out.push('\n');
         }
         let n = ds.len();
@@ -743,7 +771,9 @@ pub fn build(opts: &Options) -> Result<PathBuf, String> {
     };
     let (ll, xir, libc) = match compile_to_llvm(&mut fe, opts) {
         Ok(r) => r,
-        Err(FrontendError::Diags(ds)) => return Err(fe.render(&ds)),
+        Err(FrontendError::Diags(ds)) => {
+            return Err(fe.render_from(&ds, opts.display_base.as_deref()))
+        }
         Err(FrontendError::Io(e)) => return Err(format!("error: {e}\n")),
     };
     let stem = opts

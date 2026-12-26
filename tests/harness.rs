@@ -420,6 +420,39 @@ fn project_workflow() {
     assert!(lt.contains("1 passed, 1 failed"), "{lt}");
     let only = ok(&x(&tmp.join("mathlib"), &["test", "triple"]), "test filter");
     assert!(only.contains("1 passed, 0 failed"), "{only}");
+    // `check` of a library, and of a file in a project (a test file, which
+    // imports the project's modules and has no `main`), also from `src/`
+    ok(&x(&tmp.join("mathlib"), &["check"]), "check a library");
+    ok(
+        &x(&tmp.join("mathlib"), &["check", "tests/basics.xr"]),
+        "check a test file",
+    );
+    ok(
+        &x(&app.join("src"), &["check", "main.xr"]),
+        "check from src/",
+    );
+    // diagnostics show paths relative to the project, in every mode
+    std::fs::write(
+        app.join("src/extra.xr"),
+        "module extra\n\npub fn one() -> i32 {\n    true\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/main.xr"),
+        "import extra\n\nfn main() {\n    println(extra.one())\n}\n",
+    )
+    .unwrap();
+    for (dir, args) in [
+        (&app, &["check"][..]),
+        (&app, &["build"][..]),
+        (&app, &["check", "src/main.xr"][..]),
+        (&app.join("src"), &["run", "main.xr"][..]),
+    ] {
+        let o = x(dir, args);
+        let err = String::from_utf8_lossy(&o.stderr).replace('\\', "/");
+        assert!(!o.status.success(), "{args:?} should fail");
+        assert!(err.contains("--> src/extra.xr:3:"), "{args:?}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
