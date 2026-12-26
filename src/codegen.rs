@@ -47,6 +47,11 @@ pub struct Codegen<'a> {
     /// convention.
     exports: HashMap<String, (Vec<Ty>, Ty)>,
     layouts: RefCell<HashMap<Ty, (u64, u64)>>,
+    /// C-convention functions whose address is taken as a Xero `fn`
+    /// value with memory values in its signature: they are called through
+    /// an adapter (made once, collected in `adapter_fns`).
+    adapters: HashSet<String>,
+    adapter_fns: String,
     // per function
     func: Option<&'a Func>,
     /// `async fn` instances by frame id (their locals give the frame layout).
@@ -123,6 +128,8 @@ pub fn generate<'a>(
             })
             .collect(),
         layouts: RefCell::new(HashMap::new()),
+        adapters: HashSet::new(),
+        adapter_fns: String::new(),
         func: None,
         frames: prog
             .funcs
@@ -356,6 +363,8 @@ impl<'a> Codegen<'a> {
         while let Some(t) = self.glue_queue.pop() {
             self.drop_glue(&t);
         }
+        let adapters = std::mem::take(&mut self.adapter_fns);
+        self.out.push_str(&adapters);
         let ut = self.usize_ty();
         let _ = writeln!(self.globals, "@xero.argc = internal global {ut} 0");
         let _ = writeln!(self.globals, "@xero.argv = internal global ptr null");
@@ -812,6 +821,20 @@ impl<'a> Codegen<'a> {
         ));
         self.ins(&format!(
             "call void @llvm.memset.p0.{us}(ptr align {a} {dst}, i8 {byte}, {us} {size}, i1 false)"
+        ));
+    }
+
+    /// `llvm.lifetime.start`/`end` of a temporary, so that the stack slots
+    /// of temporaries whose lives do not overlap can be shared.
+    fn lifetime(&mut self, which: &str, ptr: &str, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.intrinsics.insert(format!(
+            "declare void @llvm.lifetime.{which}.p0(i64 immarg, ptr nocapture) nounwind"
+        ));
+        self.ins(&format!(
+            "call void @llvm.lifetime.{which}.p0(i64 {size}, ptr {ptr})"
         ));
     }
 
@@ -2072,13 +2095,7 @@ impl<'a> Codegen<'a> {
                 self.ins(&format!("{r2} = insertvalue {fty} {r1}, {us} {n}, 1"));
                 r2
             }
-            K::FnRef(name) => {
-                if self.is_extern_name(name) {
-                    format!("@{name}")
-                } else {
-                    quote(name)
-                }
-            }
+            K::FnRef(name) => self.fn_ref(name),
             K::CallPtr(f, args) => {
                 let fp = self.expr(f);
                 self.call(&fp, None, args, &e.ty, false, None)
@@ -2310,6 +2327,63 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// A function as a `fn` value. Calls through `fn` values use the Xero
+    /// calling convention, so a C function (`extern`, `export fn`) with
+    /// memory-value parameters or result is reached through an adapter.
+    fn fn_ref(&mut self, name: &str) -> String {
+        let (callee, _, c_abi) = self.callee(name);
+        let sig = match self.externs.get(name) {
+            Some((ps, r, false)) => Some((ps.clone(), r.clone())),
+            Some(_) => None,
+            None => self.exports.get(name).cloned(),
+        };
+        let Some((params, ret)) = sig.filter(|_| c_abi) else {
+            return callee;
+        };
+        if !params.iter().chain([&ret]).any(|t| self.is_mem(t)) {
+            return callee;
+        }
+        let adapter = quote(&format!("xero.adapter.{name}"));
+        if !self.adapters.insert(name.to_string()) {
+            return adapter;
+        }
+        let mut ps = Vec::new();
+        let mut body = String::new();
+        let mut args = Vec::new();
+        let sret = self.is_mem(&ret);
+        if sret {
+            ps.push("ptr noalias %sret".to_string());
+        }
+        for (i, t) in params.iter().enumerate() {
+            let lt = self.llty(t);
+            if self.is_mem(t) {
+                ps.push(format!("ptr %p{i}"));
+                let _ = writeln!(body, "  %v{i} = load {lt}, ptr %p{i}");
+                args.push(format!("{lt} %v{i}"));
+            } else {
+                ps.push(format!("{lt} %p{i}"));
+                args.push(format!("{lt} %p{i}"));
+            }
+        }
+        let rt = self.ret_llty(&ret);
+        let args = args.join(", ");
+        if sret {
+            let _ = writeln!(body, "  %r = call {rt} {callee}({args})");
+            let _ = writeln!(body, "  store {rt} %r, ptr %sret\n  ret void");
+        } else if rt == "void" {
+            let _ = writeln!(body, "  call void {callee}({args})\n  ret void");
+        } else {
+            let _ = writeln!(body, "  %r = call {rt} {callee}({args})\n  ret {rt} %r");
+        }
+        let _ = writeln!(
+            self.adapter_fns,
+            "define internal {} {adapter}({}) nounwind {{\nentry:\n{body}}}\n",
+            if sret { "void".to_string() } else { rt },
+            ps.join(", ")
+        );
+        adapter
+    }
+
     /// The callee of a direct call: its symbol, the full function type for
     /// a variadic extern, and whether it uses the C calling convention.
     fn callee(&self, name: &str) -> (String, Option<String>, bool) {
@@ -2340,7 +2414,27 @@ impl<'a> Codegen<'a> {
             let d = dst.expect("memory value without a destination");
             vals.push(format!("ptr {d}"));
         }
-        for a in args {
+        // argument temporaries die when the call returns
+        let mut temps = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            if !c_abi && self.is_mem(&a.ty) {
+                // a local moved into the call is handed over as it is,
+                // unless a later argument could still touch its memory
+                if let K::Use(Place::Local(l), UseKind::Move) = &a.kind {
+                    if !args[k + 1..].iter().any(|b| mentions_local(b, *l)) {
+                        self.set_flag(*l, false);
+                        vals.push(format!("ptr {}", self.local_ptr(*l)));
+                        continue;
+                    }
+                }
+                let t = self.temp(&a.ty);
+                let size = self.layout(&a.ty).0;
+                self.lifetime("start", &t, size);
+                self.expr_into(a, &t);
+                vals.push(format!("ptr {t}"));
+                temps.push((t, size));
+                continue;
+            }
             let v = self.expr(a);
             if !self.is_mem(&a.ty) {
                 vals.push(format!("{} {}", self.llty(&a.ty), v));
@@ -2356,12 +2450,18 @@ impl<'a> Codegen<'a> {
         let vals = vals.join(", ");
         if sret {
             self.ins(&format!("call void {callee}({vals})"));
+            for (t, size) in temps {
+                self.lifetime("end", &t, size);
+            }
             return String::new();
         }
         let rt = self.ret_llty(ret);
         let call_ty = sig.unwrap_or_else(|| rt.clone());
         if rt == "void" {
             self.ins(&format!("call {call_ty} {callee}({vals})"));
+            for (t, size) in temps {
+                self.lifetime("end", &t, size);
+            }
             if ret.is_never() {
                 self.term("unreachable");
                 return "poison".into();
@@ -2370,6 +2470,9 @@ impl<'a> Codegen<'a> {
         }
         let r = self.fresh();
         self.ins(&format!("{r} = call {call_ty} {callee}({vals})"));
+        for (t, size) in temps {
+            self.lifetime("end", &t, size);
+        }
         if let Some(d) = dst {
             // a memory value from a C function
             self.ins(&format!("store {rt} {r}, ptr {d}"));
@@ -3625,6 +3728,30 @@ fn rty_bits(t: &Ty, ptr_bits: u32) -> u32 {
         Ty::Int(it) => it.bits(ptr_bits),
         _ => ptr_bits,
     }
+}
+
+/// `e` (evaluated after a value was taken from local `l`) may use `l`.
+fn mentions_local(e: &Expr, l: LocalId) -> bool {
+    fn root(p: &Place) -> Option<LocalId> {
+        match p {
+            Place::Local(l) => Some(*l),
+            Place::Field(b, _) | Place::Index(b, _) | Place::Slice(b, ..) => root(b),
+            Place::Static(..) | Place::Deref(_) => None,
+        }
+    }
+    let here = match &e.kind {
+        K::Use(p, _)
+        | K::Borrow(p, _)
+        | K::Drop(p)
+        | K::Is(p, _)
+        | K::Match(p, _)
+        | K::Assign(p, _)
+        | K::CompoundAssign(_, p, _) => root(p) == Some(l),
+        _ => false,
+    };
+    let mut found = here;
+    crate::check::xir_children(e, &mut |c| found = found || mentions_local(c, l));
+    found
 }
 
 /// `e` is a constant whose bytes are all zero.
