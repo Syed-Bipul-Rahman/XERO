@@ -1,0 +1,136 @@
+// An early exit (`try`, `return`, `break`, `continue`, `throw`) in the
+// middle of a literal or a call drops the values already built for it.
+
+struct N {
+    s: String
+}
+
+impl N {
+    drop {
+        println("drop {}", self.s)
+    }
+}
+
+fn mkn(s: &str) -> N {
+    N { s: String.from(s) }
+}
+
+fn fail(x: i32) -> Result<N, i32> {
+    Err(x)
+}
+
+fn num(x: i32) -> Result<i32, i32> {
+    if x > 0 {
+        Ok(x)
+    } else {
+        Err(x)
+    }
+}
+
+struct W {
+    a: N
+    b: N
+    c: N
+}
+
+enum E {
+    V(N, N, N)
+}
+
+fn in_struct() -> Result<i32, i32> {
+    let w = W { a: mkn("struct a"), b: try fail(0), c: mkn("struct c") }
+    Ok(1)
+}
+
+fn in_tuple() -> Result<i32, i32> {
+    let t = (mkn("tuple 0"), try fail(1), mkn("tuple 2"))
+    Ok(1)
+}
+
+fn in_array() -> Result<i32, i32> {
+    let a = [mkn("array 0"), try fail(2), mkn("array 2")]
+    Ok(1)
+}
+
+fn in_variant() -> Result<i32, i32> {
+    let e = E.V(mkn("variant 0"), try fail(3), mkn("variant 2"))
+    Ok(1)
+}
+
+fn thrown(n: i32) -> Result<N, i32> {
+    let t = (mkn("thrown 0"), if n > 0 { throw n } else { mkn("thrown 1") })
+    Ok(t.1)
+}
+
+fn returned(b: bool) -> i32 {
+    let w = W { a: mkn("returned a"), b: if b { return 5 } else { mkn("returned b") }, c: mkn("returned c") }
+    0
+}
+
+fn broken() {
+    loop {
+        let a = [mkn("break 0"), mkn("break 1"), if true { break } else { mkn("break 2") }]
+    }
+}
+
+fn continued() {
+    let mut i = 0
+    while i < 2 {
+        i += 1
+        let t = (mkn("continue"), if i == 1 { continue } else { mkn("kept") })
+        println("built {}", i)
+    }
+}
+
+fn two(a: N, b: N) -> i32 {
+    0
+}
+
+fn in_call() -> Result<i32, i32> {
+    Ok(two(mkn("argument 0"), try fail(4)))
+}
+
+// a mutable borrow of the receiver stays in flight (two-phase) while the
+// argument reads it
+fn pushes(v: &mut Vec<i32>) -> Result<i32, i32> {
+    v.push(try num(v.len() as i32 + 1))
+    v.push(try num(v.len() as i32 - 5))
+    Ok(1)
+}
+
+fn main() {
+    println(in_struct().is_err())
+    println(in_tuple().is_err())
+    println(in_array().is_err())
+    println(in_variant().is_err())
+    println(thrown(1).is_err())
+    println(returned(true))
+    broken()
+    continued()
+    println(in_call().is_err())
+    let mut v: Vec<i32> = Vec.new()
+    println("{} {}", pushes(&mut v).is_err(), v.len())
+}
+
+// output:
+// drop struct a
+// true
+// drop tuple 0
+// true
+// drop array 0
+// true
+// drop variant 0
+// true
+// drop thrown 0
+// true
+// drop returned a
+// 5
+// drop break 1
+// drop break 0
+// drop continue
+// built 2
+// drop continue
+// drop kept
+// drop argument 0
+// true
+// true 1

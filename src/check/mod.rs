@@ -12,6 +12,7 @@ mod expr;
 mod format;
 mod pat;
 pub mod record;
+mod spill;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -2721,7 +2722,8 @@ impl Checker {
             match checked {
                 Ok((f, closures)) => {
                     // a function and the closures defined in it
-                    for f in std::iter::once(f).chain(closures) {
+                    for mut f in std::iter::once(f).chain(closures) {
+                        f.body = spill::spill_exits(f.body, &mut f.locals);
                         let mut tys = Vec::new();
                         for l in &f.locals {
                             tys.push(l.ty.clone());

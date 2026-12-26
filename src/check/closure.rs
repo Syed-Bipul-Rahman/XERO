@@ -454,7 +454,7 @@ impl FnCx<'_> {
             .map(|p| locals[*p as usize].ty.clone())
             .collect();
         let frame = self.ck.frame_for(&key, fn_name, out, ptys);
-        let mut locals = locals.to_vec();
+        let locals = locals.to_vec();
         let _ = ctx_id;
         let cx_local = self.async_block_cx.take().unwrap();
         let ready = self.ck.adts[poll_id as usize]
@@ -462,7 +462,6 @@ impl FnCx<'_> {
             .unwrap();
         let bs = body.span;
         let body = x(K::Variant(ready, vec![body]), poll_ty.clone(), bs);
-        let body = super::expr::spill_suspends_pub(body, &mut locals);
         Ok((frame, cx_local, poll_ty, body, locals))
     }
 

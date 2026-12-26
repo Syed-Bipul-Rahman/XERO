@@ -370,8 +370,9 @@ fn check_async_body(
     let body = body?;
     let bs = body.span;
     let body = cx.ready(body, bs);
-    let mut locals = cx.locals;
-    let body = spill_suspends(body, &mut locals);
+    // (operands that live across a suspension are spilled to locals in
+    // `spill`, with those across early exits)
+    let locals = cx.locals;
     let closures = std::mem::take(&mut cx.pending_funcs);
     let overflow_checks = cx.ck.overflow_checks && !cx.ck.modules[cx.module as usize].is_std;
     Ok((
@@ -388,133 +389,6 @@ fn check_async_body(
         },
         closures,
     ))
-}
-
-/// Make values computed before a suspension point survive it: the operands
-/// of an operation, up to one that suspends, are stored in locals first
-/// (locals live in the frame; registers do not survive a suspension).
-pub fn spill_suspends_pub(e: X, locals: &mut Vec<xir::Local>) -> X {
-    spill_suspends(e, locals)
-}
-
-fn spill_suspends(e: X, locals: &mut Vec<xir::Local>) -> X {
-    fn suspends(e: &X) -> bool {
-        let mut found = matches!(e.kind, K::Suspend(..));
-        if !found {
-            super::xir_children(e, &mut |c| {
-                if suspends(c) {
-                    found = true;
-                }
-            });
-        }
-        found
-    }
-    fn spill_list(
-        xs: Vec<X>,
-        locals: &mut Vec<xir::Local>,
-        pre: &mut Vec<xir::Stmt>,
-        scope: &mut Vec<LocalId>,
-    ) -> Vec<X> {
-        let last = xs.iter().rposition(suspends);
-        let mut out = Vec::new();
-        for (i, a) in xs.into_iter().enumerate() {
-            let a = spill_suspends(a, locals);
-            match last {
-                // operands up to the one that suspends are evaluated (and
-                // stored) first; the operation then reads them all afterwards
-                Some(l) if i <= l => {
-                    let id = locals.len() as LocalId;
-                    locals.push(xir::Local {
-                        name: "spill".into(),
-                        ty: a.ty.clone(),
-                        mutable: true,
-                        span: a.span,
-                        synthetic: true,
-                    });
-                    let (ty, sp) = (a.ty.clone(), a.span);
-                    pre.push(xir::Stmt::Let(id, a));
-                    scope.push(id);
-                    out.push(x(K::Use(Place::Local(id), UseKind::Move), ty, sp));
-                }
-                _ => out.push(a),
-            }
-        }
-        out
-    }
-    if !suspends(&e) {
-        return e;
-    }
-    let (ty, span) = (e.ty.clone(), e.span);
-    let mut pre = Vec::new();
-    let mut scope = Vec::new();
-    let kind = match e.kind {
-        K::Binary(op, a, b) => {
-            let mut v = spill_list(vec![*a, *b], locals, &mut pre, &mut scope);
-            let b = v.pop().unwrap();
-            let a = v.pop().unwrap();
-            K::Binary(op, Box::new(a), Box::new(b))
-        }
-        K::Call(n, args) => K::Call(n, spill_list(args, locals, &mut pre, &mut scope)),
-        K::CallPtr(f, args) => {
-            let mut all = vec![*f];
-            all.extend(args);
-            let mut v = spill_list(all, locals, &mut pre, &mut scope);
-            let f = v.remove(0);
-            K::CallPtr(Box::new(f), v)
-        }
-        K::Struct(xs) => K::Struct(spill_list(xs, locals, &mut pre, &mut scope)),
-        K::Tuple(xs) => K::Tuple(spill_list(xs, locals, &mut pre, &mut scope)),
-        K::Array(xs) => K::Array(spill_list(xs, locals, &mut pre, &mut scope)),
-        K::Variant(i, xs) => K::Variant(i, spill_list(xs, locals, &mut pre, &mut scope)),
-        K::Intrinsic(i, xs) => K::Intrinsic(i, spill_list(xs, locals, &mut pre, &mut scope)),
-        K::Block(b) => K::Block(xir::Block {
-            stmts: b
-                .stmts
-                .into_iter()
-                .map(|s| match s {
-                    xir::Stmt::Let(l, v) => xir::Stmt::Let(l, spill_suspends(v, locals)),
-                    xir::Stmt::LetPat(p, v) => xir::Stmt::LetPat(p, spill_suspends(v, locals)),
-                    xir::Stmt::Expr(v) => xir::Stmt::Expr(spill_suspends(v, locals)),
-                })
-                .collect(),
-            tail: b.tail.map(|t| Box::new(spill_suspends(*t, locals))),
-            scope: b.scope,
-        }),
-        K::If(c, t, f) => K::If(
-            Box::new(spill_suspends(*c, locals)),
-            Box::new(spill_suspends(*t, locals)),
-            f.map(|f| Box::new(spill_suspends(*f, locals))),
-        ),
-        K::Loop(b, id) => K::Loop(Box::new(spill_suspends(*b, locals)), id),
-        K::Match(p, arms) => K::Match(
-            p,
-            arms.into_iter()
-                .map(|a| xir::Arm {
-                    body: spill_suspends(a.body, locals),
-                    ..a
-                })
-                .collect(),
-        ),
-        K::Assign(p, v) => K::Assign(p, Box::new(spill_suspends(*v, locals))),
-        K::Return(Some(v)) => K::Return(Some(Box::new(spill_suspends(*v, locals)))),
-        K::Break(id, Some(v)) => K::Break(id, Some(Box::new(spill_suspends(*v, locals)))),
-        K::Cast(a, t) => K::Cast(Box::new(spill_suspends(*a, locals)), t),
-        K::Unary(op, a) => K::Unary(op, Box::new(spill_suspends(*a, locals))),
-        k => k,
-    };
-    let inner = x(kind, ty.clone(), span);
-    if pre.is_empty() {
-        return inner;
-    }
-    x(
-        K::Block(xir::Block {
-            stmts: pre,
-            tail: Some(Box::new(inner)),
-            scope,
-        }),
-        ty,
-        span,
-    )
 }
 
 impl<'a> FnCx<'a> {

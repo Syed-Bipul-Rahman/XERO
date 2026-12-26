@@ -112,7 +112,10 @@ The borrow checker runs per function on XIR, in two passes:
 * **Drop elaboration.** A local whose type needs dropping gets a 1-bit flag.
   Assignment drops the old value. Moves clear the flag. Leaving a scope
   through fall-through, `break`, `continue` or `return` drops the live locals
-  in reverse order. Drop glue is generated once per type: it runs the user's
+  in reverse order. Operands of a call or literal that come before one
+  that can exit early (`try`, `return`, `break`, `continue`) are first
+  stored in synthetic locals (`check/spill.rs`), so the exit drops them.
+  Drop glue is generated once per type: it runs the user's
   `drop` block, then drops the fields (and, for an enum, the payload of the
   active variant).
 * **Safety checks.** Bounds checks, division by zero and `MIN / -1` branch to
@@ -178,7 +181,7 @@ local and their drop flags; calling the function builds one (`MakeFrame`)
 holding the arguments. Codegen turns the function into the frame's `poll`:
 locals are fields of the frame, and the entry dispatches on the saved state to
 the code after each suspension. Since registers do not survive a suspension,
-operands evaluated before one are first stored in locals (`spill_suspends`).
+operands evaluated before one are first stored in locals (`check/spill.rs`).
 Drop glue for a frame drops the locals whose flags are set, which handles a
 future dropped before it finishes.
 
