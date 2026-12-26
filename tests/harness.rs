@@ -215,8 +215,11 @@ fn rejected_programs() {
             ));
             continue;
         }
+        // paths in messages use `\` on Windows and the tests write `/`:
+        // compare both with `/`
+        let stderr = stderr.replace('\\', "/");
         for w in wanted {
-            if !stderr.contains(w) {
+            if !stderr.contains(&w.replace('\\', "/")) {
                 failures.push(format!(
                     "{}: expected error containing `{w}`, got:\n{stderr}",
                     f.display()
@@ -224,7 +227,7 @@ fn rejected_programs() {
             }
         }
         for w in &extra {
-            if !stderr.lines().any(|l| l.starts_with(w.as_str())) {
+            if !stderr.lines().any(|l| l.starts_with(&w.replace('\\', "/"))) {
                 failures.push(format!(
                     "{}: expected a line starting with `{w}`, got:\n{stderr}",
                     f.display()
