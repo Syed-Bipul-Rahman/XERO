@@ -200,6 +200,50 @@ impl Ty {
         }
     }
 
+    /// The generic parameters (`Param(i)`) that occur in this type, outside
+    /// associated types (whose value is not known yet).
+    pub fn params(&self, out: &mut Vec<u32>) {
+        match self {
+            Ty::Param(i) => {
+                if !out.contains(i) {
+                    out.push(*i)
+                }
+            }
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => t.params(out),
+            Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().for_each(|t| t.params(out)),
+            Ty::FnPtr(ps, r) => {
+                ps.iter().for_each(|t| t.params(out));
+                r.params(out);
+            }
+            _ => {}
+        }
+    }
+
+    /// The number of nodes in this type, counting up to `limit` (a type can
+    /// double at each step of a runaway instantiation, so the count stops
+    /// early rather than walking a huge type).
+    pub fn size_up_to(&self, limit: usize) -> usize {
+        fn go(t: &Ty, n: &mut usize, limit: usize) {
+            *n += 1;
+            if *n > limit {
+                return;
+            }
+            match t {
+                Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => go(t, n, limit),
+                Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().for_each(|t| go(t, n, limit)),
+                Ty::FnPtr(ps, r) => {
+                    ps.iter().for_each(|t| go(t, n, limit));
+                    go(r, n, limit);
+                }
+                Ty::Assoc(a) => go(&a.base, n, limit),
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        go(self, &mut n, limit);
+        n
+    }
+
     /// Replace `Param(i)` with `args[i]`.
     pub fn subst(&self, args: &[Ty]) -> Ty {
         match self {

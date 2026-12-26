@@ -1,0 +1,13 @@
+// A type that contains itself with a larger type argument would need
+// infinitely many instances (this used to hang the compiler).
+struct L<T> {
+    v: T
+    next: Option<Box<L<(T, T)>>>
+}
+
+fn main() {
+    let l = L { v: 1, next: None }
+    println(l.v)
+}
+// error: recursive type `L` would need infinitely many instances
+// error: recursive_type_grows.xr:5:11
