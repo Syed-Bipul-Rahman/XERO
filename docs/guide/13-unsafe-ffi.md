@@ -50,8 +50,9 @@ functions with a variable number of arguments are declared with `...`:
 `unsafe fn printf(format: *u8, ...) -> i32`.
 
 The other direction works too: `export fn` gives a function an unmangled
-name and the C calling convention, so C code can call it. `xeroc build --lib --emit obj` builds an object file
-without a `main`, for C programs to link:
+name and the C calling convention, so C code can call it.
+`xeroc build --lib --emit obj` builds an object file without a `main`, for C
+programs to link:
 
 ```xero fragment
 export fn add(a: i32, b: i32) -> i32 {
