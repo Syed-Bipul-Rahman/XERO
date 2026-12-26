@@ -164,6 +164,34 @@ impl Parser {
         }
     }
 
+    /// Tokens `from..to` as source text (spaced as they were written).
+    fn text(&self, from: usize, to: usize) -> String {
+        let mut out = String::new();
+        for i in from..to {
+            let t = &self.toks[i];
+            if i > from && self.toks[i - 1].span.hi < t.span.lo {
+                out.push(' ');
+            }
+            match &t.tok {
+                Tok::Ident(n) => out.push_str(n),
+                Tok::Int(v, sfx) => {
+                    out.push_str(&v.to_string());
+                    out.push_str(sfx.as_deref().unwrap_or(""));
+                }
+                Tok::Float(v, sfx) => {
+                    out.push_str(&format!("{v:?}"));
+                    out.push_str(sfx.as_deref().unwrap_or(""));
+                }
+                Tok::Str(b) => out.push_str(&format!("{:?}", String::from_utf8_lossy(b))),
+                Tok::Char(c) => out.push_str(&format!("'{}'", *c as char)),
+                Tok::Kw(k) => out.push_str(crate::lexer::kw_name(*k)),
+                Tok::Newline | Tok::Eof => {}
+                other => out.push_str(crate::lexer::punct_str(other)),
+            }
+        }
+        out
+    }
+
     /// A reserved word (`extern`, `yield`, `macro`, `union`) where code is.
     fn reserved(&mut self, k: Kw) -> Diagnostic {
         let w = crate::lexer::kw_name(k);
@@ -572,6 +600,46 @@ impl Parser {
         self.expect_kw(Kw::Struct)?;
         let name = self.ident()?;
         let mut generics = self.generics()?;
+        if self.at(&Tok::LParen) {
+            // `struct T(i32, i32)`: no tuple structs
+            let start = self.pos;
+            let mut tys = Vec::new();
+            let _ = self.with_nl(false, |p| {
+                p.bump();
+                while !p.at(&Tok::RParen) {
+                    let a = p.pos;
+                    p.ty()?;
+                    tys.push(p.text(a, p.pos));
+                    if !p.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+            let fields: Vec<String> = tys
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    format!(
+                        "{}: {t}",
+                        ["a", "b", "c", "d", "e", "f"]
+                            .get(i)
+                            .copied()
+                            .unwrap_or("x")
+                    )
+                })
+                .collect();
+            let span = self.toks[start].span;
+            return Err(Diagnostic::new(
+                span,
+                "Xero has no tuple structs: struct fields have names",
+            )
+            .help(format!(
+                "write `struct {} {{ {} }}`",
+                name.name,
+                fields.join(", ")
+            )));
+        }
         self.where_clause(&mut generics)?;
         let mut fields = Vec::new();
         self.brace_list(|p| {
@@ -1090,12 +1158,54 @@ impl Parser {
                         self.toks[save.saturating_sub(1)].span.lo,
                         self.prev_span().hi,
                     );
+                    // the comparisons as written: `a < b`, ..., `c > (d + 1)`
+                    let gt = self.pos - 1;
+                    let mut close = self.pos;
+                    let mut depth = 0;
+                    while close < self.toks.len() {
+                        match self.toks[close].tok {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Tok::Eof => break,
+                            _ => {}
+                        }
+                        close += 1;
+                    }
+                    let mut cuts = vec![save.saturating_sub(1)];
+                    let mut d = 0;
+                    for i in save + 1..gt {
+                        match self.toks[i].tok {
+                            Tok::Lt | Tok::LParen | Tok::LBracket => d += 1,
+                            Tok::Gt | Tok::RParen | Tok::RBracket => d -= 1,
+                            Tok::Comma if d == 0 => cuts.push(i),
+                            _ => {}
+                        }
+                    }
+                    let mut parts = Vec::new();
+                    for (k, &from) in cuts.iter().enumerate() {
+                        let from = if k == 0 { from } else { from + 1 };
+                        let to = cuts.get(k + 1).copied().unwrap_or(close + 1);
+                        let text = self.text(from, to.min(self.toks.len()));
+                        if k == 0 || k == cuts.len() - 1 {
+                            parts.push(format!("({text})"));
+                        } else {
+                            parts.push(text);
+                        }
+                    }
                     self.ambiguous = Some(
                         Diagnostic::new(
                             span,
                             "ambiguous `<` ... `>(`: this reads as generic arguments, but it may be two comparisons",
                         )
-                        .help("put each comparison in parentheses: `(a < b), (c > d)`"),
+                        .help(format!(
+                            "put each comparison in parentheses: `{}`",
+                            parts.join(", ")
+                        )),
                     );
                 }
                 Some(args)
