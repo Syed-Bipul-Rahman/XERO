@@ -73,17 +73,29 @@
 - [x] Piping input to a process, setting environment variables, file modification times
 - [x] One timer thread for every `sleep_async`
 
+## Done in v0.9
+
+- [x] `Send` and `Sync`: thread safety checked for everything that crosses threads; `unsafe impl` for types built on raw pointers
+- [x] `std.net`: TCP and UDP over IPv4 on Linux, macOS and Windows
+- [x] `io.Error` for every operation that asks the operating system; a naming pass over std
+
+## Done in v0.10
+
+- [x] `xeroc lsp`, a language server, and a VS Code extension
+- [x] `xero.lock`, `xeroc update` and `--locked`
+- [x] Async TCP and UDP sockets driven by a reactor thread
+- [x] Large values built in memory: async code with buffers compiles in seconds
+
 ## Next
 
 ### Concurrency
-- Async closures; async I/O in `std.task`.
-- Thread-safety marker traits (the role of Rust's `Send` and `Sync`) for
-  user types with interior mutability built on `unsafe`.
+- Async closures; async file I/O; `select` and timeouts for futures.
+- `dyn Trait + Send`, so boxed closures can cross threads.
 - Thread pools and parallel iterators in the standard library.
 
 ### Standard library
-- Iterating a directory lazily; range queries on `TreeMap`; networking
-  (TCP and UDP sockets).
+- Iterating a directory lazily; range queries on `TreeMap`; IPv6 and host
+  name resolution.
 
 ### Self-contained programs
 - No C runtime on Windows: call `kernel32` directly.
@@ -102,8 +114,7 @@
 - Allocator interface and arena allocators.
 
 ### Tooling
-- A package registry, lock files, and workspaces with several packages.
-- A language server for editors.
+- A package registry and workspaces with several packages.
 - Lexical scopes in debug information (variables shadowed in inner blocks),
   and debugger views of enums with data.
 - Incremental compilation; a self-hosted compiler written in Xero.

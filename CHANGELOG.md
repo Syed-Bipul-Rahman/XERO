@@ -1,4 +1,17 @@
-## Unreleased
+## 0.10.0
+
+* Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.
+* Restricts what a dependency's `xero.toml` may say: dependency names must be plain names, git URLs use only the https, http, ssh, git and file transports and may not look like options, and a git dependency's path dependencies must be inside its repository.
+* Adds async networking to `std.net`: `AsyncTcpListener`, `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, ...) and `AsyncUdpSocket`, driven by a reactor thread, so one thread can serve many connections with `std.task`.
+* Fixes `try` and `throw` inside `async fn`s, which produced invalid code.
+* Fixes `xeroc fmt` refusing a file without a final line break.
+* Adds `xeroc lsp`, a language server: errors as you type (for unsaved text, across a project), go to definition, hover with types and doc comments, completion, document outline and formatting. It never fetches dependencies. `editors/vscode` has a VS Code extension with syntax highlighting.
+* Fixes large programs being rejected as having "too many generic instantiations"; runaway generic recursion is now caught in milliseconds.
+* Changes how large values (more than two pointers) are compiled: they are built in place and passed by pointer instead of as LLVM aggregate values. Async code holding buffers of a few KB now compiles in about a second instead of minutes, and a 64 KB local array no longer crashes LLVM.
+* Changes the main thread's stack on Windows to 8 MB, as on Linux and macOS (it was 1 MB).
+* Adds the license files: Xero is MIT OR Apache-2.0.
+
+## 0.9.0
 
 * Adds the `Send` and `Sync` traits: `spawn` and `thread.start` require what they take (and return) to be thread-safe. The compiler decides both from a type's parts; raw pointers and `dyn` objects are neither, and a type built on them opts in with `unsafe impl Send for T {}` (the only use of `unsafe impl`). `Vec`, `Box`, `VecDeque`, `Mutex`, `Channel` and `Atomic` state their thread safety this way. Errors name the variable and the field that is not thread-safe.
 * Adds `std.net`: `TcpListener` (`bind`, `accept`, `incoming`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `read_to_string`, `shutdown_write`, ...), `UdpSocket` (`bind`, `send_to`, `recv_from`) and `SocketAddr`/`Ipv4Addr`, over IPv4 on Linux (system calls), macOS and Linux with libc, and Windows (Winsock). `localhost` works; other host names are not resolved yet.
@@ -8,15 +21,6 @@
 * Changes the errors for a misplaced `spawn`, `async` or `.await`, which wrongly said those were not implemented.
 * Fixes printing the same `&str` twice with format arguments failing to borrow-check.
 * Fixes several examples in the language reference.
-* Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.
-* Restricts what a dependency's `xero.toml` may say: dependency names must be plain names, git URLs use only the https, http, ssh, git and file transports and may not look like options, and a git dependency's path dependencies must be inside its repository.
-* Adds async networking to `std.net`: `AsyncTcpListener`, `AsyncTcpStream` (`connect`, `read`, `write`, `write_all`, `write_str`, `read_to_end`, ...) and `AsyncUdpSocket`, driven by a reactor thread, so one thread can serve many connections with `std.task`.
-* Fixes `try` and `throw` inside `async fn`s, which produced invalid code.
-* Fixes `xeroc fmt` refusing a file without a final line break.
-* Adds `xeroc lsp`, a language server: errors as you type (for unsaved text, across a project), go to definition, hover with types and doc comments, completion, document outline and formatting. It never fetches dependencies. `editors/vscode` has a VS Code extension with syntax highlighting.
-* Fixes large programs being rejected as having "too many generic instantiations"; runaway generic recursion is now caught in milliseconds.
-* Changes how large values (more than two pointers) are compiled: they are built in place and passed by pointer instead of as LLVM aggregate values. Async code holding buffers of a few KB now compiles in about a second instead of minutes, and a 64 KB local array no longer crashes LLVM.
-* Adds the license files: Xero is MIT OR Apache-2.0.
 
 ## 0.8.0
 

@@ -302,6 +302,8 @@ macOS and Windows.
 | [`examples/ownership.xr`](examples/ownership.xr) | moves, borrows and RAII |
 | [`examples/concurrency.xr`](examples/concurrency.xr) | threads, `Mutex` and `Channel` without data races |
 | [`examples/wc.xr`](examples/wc.xr) | files and command-line arguments: a small `wc` |
+| [`examples/whats_new_0_10.xr`](examples/whats_new_0_10.xr) | async TCP: servers and clients as tasks on one thread |
+| [`examples/whats_new_0_9.xr`](examples/whats_new_0_9.xr) | `Send` and `Sync`, TCP and UDP sockets, `io.Error` |
 | [`examples/sieve.xr`](examples/sieve.xr) | CPU-bound code, within about 10% of C at `-O3` |
 | [`examples/wasm_math.xr`](examples/wasm_math.xr) | a 447-byte WebAssembly module |
 | [`examples/baremetal.xr`](examples/baremetal.xr) | no OS: memory-mapped I/O and inline assembly |
@@ -320,12 +322,11 @@ matches and more.
 
 ## Status
 
-Xero is under active development toward 1.0. The latest release is
-[0.8.0](https://github.com/Syed-Bipul-Rahman/XERO/releases/latest); work
-since then (thread-safety traits, networking, async I/O, the language
-server and lock files) is on `main` and listed under "Unreleased" in the
-[changelog](CHANGELOG.md). Until 1.0, minor releases may change the language
-and the standard library; each change is recorded in the changelog.
+Xero is under active development toward 1.0; the latest release is
+[0.10.0](https://github.com/Syed-Bipul-Rahman/XERO/releases/latest), and the
+[plan to 1.0](docs/V1_PLAN.md) lists what remains. Until 1.0, minor releases
+may change the language and the standard library; every change is recorded in
+the [changelog](CHANGELOG.md).
 
 ## Contributing
 

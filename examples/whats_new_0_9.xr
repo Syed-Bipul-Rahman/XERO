@@ -1,0 +1,68 @@
+// What's new in Xero 0.9: thread safety checked through `Send` and `Sync`,
+// TCP and UDP sockets, one error type for the operating system, and a few
+// std additions.
+//
+//   xeroc run examples/whats_new_0_9.xr
+
+import std.collections.{TreeMap}
+import std.fs
+import std.io.{Error}
+import std.net.{TcpListener, TcpStream, UdpSocket}
+import std.sync.{Channel}
+import std.thread
+import std.time.{Duration}
+
+/// A handle to memory the program manages itself. A raw pointer is neither
+/// `Send` nor `Sync`, so the type says it is safe to move between threads.
+struct Buffer {
+    p: *u8
+    len: usize
+}
+
+unsafe impl Send for Buffer {}
+
+fn echo_once(listener: &TcpListener) -> Result<(), Error> {
+    let (mut conn, _) = try listener.accept()
+    let text = try conn.read_to_string()
+    try conn.write_str(&text.to_upper())
+    Ok(())
+}
+
+fn main() {
+    // `Send`: a value moves to another thread only if that is safe
+    let b = Buffer { p: 0 as *u8, len: 0 }
+    let t = spawn move { b.len }
+    println("moved a Buffer to a thread: {}", t.join())
+
+    // TCP: an echo server on one thread, a client on this one
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+    let server = spawn { echo_once(&listener) }
+    let mut s = TcpStream.connect(addr).unwrap()
+    s.write_str("hello, network").unwrap()
+    s.shutdown_write().unwrap()
+    println(s.read_to_string().unwrap())
+    server.join().unwrap()
+
+    // UDP
+    let a = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let b = UdpSocket.bind("127.0.0.1:0").unwrap()
+    a.send_to("ping".as_bytes(), b.local_addr().unwrap()).unwrap()
+    let mut buf = [0u8; 16]
+    let (n, _) = b.recv_from(&mut buf).unwrap()
+    println("udp: {} bytes", n)
+
+    // one error type for every OS operation
+    match fs.read_to_string("/no/such/file") {
+        Ok(_) => println("?")
+        Err(e) => println("io.Error: {} (not found: {})", e, e.is_not_found())
+    }
+
+    // std additions
+    thread.sleep(Duration.from_millis(1))
+    let mut ages: TreeMap<String, u32> = TreeMap.new()
+    ages.insert(String.from("ada"), 36)
+    println("ada is {}", ages.get("ada").unwrap())     // a &str finds a String key
+    let c: Channel<i32> = Channel.new()
+    println("channel empty: {}", c.is_empty())
+}

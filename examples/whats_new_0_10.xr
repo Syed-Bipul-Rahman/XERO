@@ -1,0 +1,63 @@
+// What's new in Xero 0.10: async networking (one thread serving many
+// connections), and large values that compile fast. Also new, outside the
+// language: `xeroc lsp` for editors (see editors/vscode) and `xero.lock`,
+// which pins the exact commit of every git dependency.
+//
+//   xeroc run examples/whats_new_0_10.xr
+
+import std.io.{Error}
+import std.net.{AsyncTcpListener, AsyncTcpStream, SocketAddr}
+import std.task
+import std.task.{Executor}
+
+/// Answer one connection in capitals. The 4 KB buffer lives in the
+/// future across every `.await`.
+async fn serve(listener: &AsyncTcpListener) -> Result<(), Error> {
+    let (mut conn, _) = try listener.accept().await
+    let mut buf = [0u8; 4096]
+    loop {
+        let n = try conn.read(&mut buf).await
+        if n == 0 {
+            return Ok(())
+        }
+        let text = unsafe { str_from_raw(&buf as *u8, n) }.to_upper()
+        try conn.write_str(&text).await
+    }
+}
+
+async fn ask(addr: SocketAddr, question: &str) {
+    let mut s = AsyncTcpStream.connect(addr).await.unwrap()
+    s.write_str(question).await.unwrap()
+    s.shutdown_write().unwrap()
+    println("{} -> {}", question, s.read_to_string().await.unwrap())
+}
+
+async fn big() -> u64 {
+    let mut table = [0u64; 1024]     // 8 KB, held across an await
+    for i in 0..1024 {
+        table[i] = i as u64
+    }
+    task.yield_now().await
+    table[1023] + table[1]
+}
+
+fn main() {
+    let listener = AsyncTcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+
+    // three servers and three clients, all tasks on this one thread
+    let mut ex = Executor.new()
+    for _ in 0..3 {
+        ex.start(serve(&listener))
+    }
+    ex.start(ask(addr, "one"))
+    ex.start(ask(addr, "two"))
+    ex.start(ask(addr, "three"))
+    ex.run()
+
+    println(task.block_on(big()))
+    // a large local array is fine too (it used to crash LLVM)
+    let mut grid = [0u8; 65536]
+    grid[65535] = 7
+    println(grid[65535])
+}
