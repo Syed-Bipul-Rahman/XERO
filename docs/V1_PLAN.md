@@ -21,12 +21,16 @@ with `--libc`, and under qemu for aarch64 and riscv64; Windows and macOS
 are compile-checked here and run in CI. Changelog entries are under
 "Unreleased".
 
-## v0.10 — tooling
+## v0.10 — tooling (done, not released)
 
-- A language server (diagnostics, go to definition, completion, hover).
-- Lock files for dependencies (`xero.lock`), so builds are reproducible.
-- Async I/O for sockets and files in `std.task` (non-blocking, with an
-  event loop: epoll/kqueue/IOCP or poll).
+Merged on `xeroc-bootstrap`, each part reviewed by the PM agent and its
+findings fixed: `xeroc lsp` and a VS Code extension; `xero.lock`,
+`xeroc update` and `--locked` (with hardening against hostile manifests);
+async TCP and UDP with a reactor thread; large values kept in memory by the
+code generator (fixing very slow builds of async code with buffers and an
+LLVM crash on large arrays). Changelog entries are under "Unreleased".
+Async file I/O was left out: regular files are always ready, so `std.fs`
+calls block (use `spawn` for slow file work).
 
 ## v0.11 — the freeze, then 1.0.0-rc
 
@@ -41,6 +45,12 @@ are compile-checked here and run in CI. Changelog entries are under
   must be done before any multi-threaded executor).
 - Fix: the compiler hangs on a polymorphically recursive type such as
   `struct L<T> { v: T, next: Option<Box<L<(T, T)>>> }` (found in review).
+- Fix: an early exit (`try`, `return`, `break`) in the middle of a struct,
+  array or tuple literal does not drop the fields already built (a leak).
+- Fix: the hint for a generic function used as a value suggests `gen<i32>`,
+  which does not parse there; and `d.s = f(d.s)` is rejected for a struct
+  with a `String` field.
+- `try` inside an `async { }` block (it has no declared return type).
 - Fix: a discarded `async { }` statement is reported at the start of the
   function instead of at the block.
 - Error-message pass over the most common mistakes (borrow errors first).

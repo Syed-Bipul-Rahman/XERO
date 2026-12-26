@@ -15,6 +15,8 @@
 * Fixes `xeroc fmt` refusing a file without a final line break.
 * Adds `xeroc lsp`, a language server: errors as you type (for unsaved text, across a project), go to definition, hover with types and doc comments, completion, document outline and formatting. It never fetches dependencies. `editors/vscode` has a VS Code extension with syntax highlighting.
 * Fixes large programs being rejected as having "too many generic instantiations"; runaway generic recursion is now caught in milliseconds.
+* Changes how large values (more than two pointers) are compiled: they are built in place and passed by pointer instead of as LLVM aggregate values. Async code holding buffers of a few KB now compiles in about a second instead of minutes, and a 64 KB local array no longer crashes LLVM.
+* Adds the license files: Xero is MIT OR Apache-2.0.
 
 ## 0.8.0
 
