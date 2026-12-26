@@ -18,6 +18,9 @@ pub struct Parser {
     nl: Vec<bool>,
     /// Struct literals are not allowed in `if`/`while`/`match`/`for` heads.
     no_struct: bool,
+    /// An ambiguous `a < b, c > (d)` was read as generic arguments: the
+    /// error to report.
+    ambiguous: Option<Diagnostic>,
 }
 
 pub fn parse_module(file: u32, toks: Vec<Token>) -> Result<Module> {
@@ -27,8 +30,13 @@ pub fn parse_module(file: u32, toks: Vec<Token>) -> Result<Module> {
         file,
         nl: vec![true],
         no_struct: false,
+        ambiguous: None,
     };
-    p.module()
+    let m = p.module();
+    if let Some(d) = p.ambiguous.take() {
+        return Err(d);
+    }
+    m
 }
 
 impl Parser {
@@ -1045,6 +1053,51 @@ impl Parser {
                         | Tok::Eof
                 ) || (*self.raw() == Tok::LBrace && !self.no_struct) =>
             {
+                // `f(a < b, c > (d))`: two comparisons, or a call of
+                // `a<b, c>`? Names that look like values make it an error.
+                let in_list = !self.nl.last().copied().unwrap_or(true);
+                let value_like = |t: &TypeExpr| match &t.kind {
+                    TypeKind::Path(segs, targs) => {
+                        segs.len() == 1
+                            && targs.is_empty()
+                            && segs[0].name.starts_with(|c: char| c.is_ascii_lowercase())
+                            && !matches!(
+                                segs[0].name.as_str(),
+                                "i8" | "i16"
+                                    | "i32"
+                                    | "i64"
+                                    | "isize"
+                                    | "u8"
+                                    | "u16"
+                                    | "u32"
+                                    | "u64"
+                                    | "usize"
+                                    | "f32"
+                                    | "f64"
+                                    | "bool"
+                                    | "str"
+                            )
+                    }
+                    _ => false,
+                };
+                if in_list
+                    && *self.raw() == Tok::LParen
+                    && args.len() >= 2
+                    && args.iter().any(value_like)
+                {
+                    let span = Span::new(
+                        self.file,
+                        self.toks[save.saturating_sub(1)].span.lo,
+                        self.prev_span().hi,
+                    );
+                    self.ambiguous = Some(
+                        Diagnostic::new(
+                            span,
+                            "ambiguous `<` ... `>(`: this reads as generic arguments, but it may be two comparisons",
+                        )
+                        .help("put each comparison in parentheses: `(a < b), (c > d)`"),
+                    );
+                }
                 Some(args)
             }
             _ => {

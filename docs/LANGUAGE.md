@@ -85,7 +85,10 @@ type Pair<T> = (T, T)                         // type alias
 
 Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
 the root file, and `import std.x` loads a module of the standard library. Items
-are private by default, and `pub` exports them. Struct fields are private to
+are private by default, and `pub` exports them. A name is looked up among the local
+variables first, then the module's items and imports, then the prelude:
+a local `helper` hides a module `helper` (`helper.f()` is then a method
+call on the variable). Struct fields are private to
 their module unless they are marked `pub`.
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
@@ -443,6 +446,14 @@ impl<T: Print> Print for Stack<T> { ... }
   checked at each call site.
 * Type arguments are inferred from the arguments and the expected type, or
   given explicitly: `size_of<u64>()`, `Vec<i32>.new()`, `mem.alloc<T>(n)`.
+  In an expression, `name<...>` is read as type arguments when what is
+  between `<` and `>` parses as types and the next token is `(`, `.`, `{`,
+  `,`, `)`, `]`, `}`, `;` or the end of the line (so `let f = double<i64>`
+  is a generic function as a value); otherwise `<` is a comparison. Since
+  comparisons cannot be chained, the one ambiguous case is
+  `f(a < b, c > (d))` inside an argument list or array, where a name in
+  the brackets looks like a value (lowercase, not a primitive type): that is
+  an error asking for parentheses around the comparisons.
 * Two implementations of the same trait for the same type are rejected.
 
 ### Generic traits and associated types

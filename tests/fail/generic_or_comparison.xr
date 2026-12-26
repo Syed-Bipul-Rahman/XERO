@@ -1,0 +1,11 @@
+fn two(a: bool, b: bool) -> bool { a && b }
+
+fn main() {
+    let a = 1
+    let b = 2
+    let c = 3
+    let d = 4
+    println(two(a < b, c > (d)))
+}
+// error: ambiguous `<` ... `>(`: this reads as generic arguments, but it may be two comparisons
+// error: put each comparison in parentheses: `(a < b), (c > d)`
