@@ -5,7 +5,7 @@ fn main() {
     let b = 2
     let c = 3
     let d = 4
-    println(two(a < b, c > (d)))
+    println(two(a < b, c > (d + 1)))
 }
 // error: ambiguous `<` ... `>(`: this reads as generic arguments, but it may be two comparisons
-// error: put each comparison in parentheses: `(a < b), (c > d)`
+// error: put each comparison in parentheses: `(a < b), (c > (d + 1))`

@@ -111,9 +111,9 @@ enum Recv {
 }
 
 /// An expression statement that does nothing with its value: an operator's
-/// result, a literal, a reference or a closure. The error explains that a
-/// line starting with an operator is a new statement.
-fn no_effect(e: &ast::Expr) -> Option<Diagnostic> {
+/// result, a literal, a reference or a closure. After another statement,
+/// the error explains that a line starting with an operator is a new one.
+fn no_effect(e: &ast::Expr, after_stmt: bool) -> Option<Diagnostic> {
     let (what, op) = match &e.kind {
         E::Int(..) | E::Float(..) | E::Char(_) | E::Str(_) | E::Bool(_) => {
             ("this literal".to_string(), None)
@@ -140,7 +140,7 @@ fn no_effect(e: &ast::Expr) -> Option<Diagnostic> {
         e.span,
         format!("{what} is never used, so this statement does nothing"),
     );
-    Some(match op {
+    Some(match op.filter(|_| after_stmt) {
         Some(op) => d.help(format!(
             "a line that starts with `{op}` is a new statement; to continue the previous line, end that line with the operator instead"
         )),
@@ -1604,7 +1604,7 @@ impl<'a> FnCx<'a> {
                     // previous one (`let c = a` / `- 2`)
                     let discarded = !(last && !semi) || matches!(expected, Some(t) if t.is_unit());
                     if discarded {
-                        if let Some(d) = no_effect(e) {
+                        if let Some(d) = no_effect(e, i > 0) {
                             return Err(d);
                         }
                     }
