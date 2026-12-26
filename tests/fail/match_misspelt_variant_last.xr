@@ -1,0 +1,16 @@
+// A misspelt variant as the last arm would match everything silently.
+enum Color {
+    Red
+    Green
+    Blue
+}
+
+fn main() {
+    let c = Color.Blue
+    match c {
+        Color.Red => println(1)
+        Gren => println(2)
+    }
+}
+// error: `Gren` matches any value; did you mean the variant `Green`?
+// help: write `_` or a lowercase name to match anything

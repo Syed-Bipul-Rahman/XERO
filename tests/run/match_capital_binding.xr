@@ -1,0 +1,18 @@
+// A capitalized catch-all binding that is not close to a variant's name
+// is allowed as the last arm.
+enum Color {
+    Red
+    Green
+}
+
+fn main() {
+    let c = Color.Green
+    let n = match c {
+        Red => 1
+        Other => 2
+    }
+    println(n)
+}
+
+// output:
+// 2

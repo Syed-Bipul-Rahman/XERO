@@ -697,8 +697,9 @@ automatically.
   means that variant: `Red => ...` matches `Color.Red`. Any other bare name is
   a binding, which matches everything.
 * An arm that can never match, because the arms before it already match
-  every value it would, is an error. This also catches a misspelt variant
-  (`Gren => ...` is a binding), unless it is the last arm.
+  every value it would, is an error. A capitalized binding within two
+  letters of a variant's name (`Gren` for `Green`) is an error too, even as
+  the last arm: write `_` or a lowercase name to match anything.
 
 ### Integer semantics
 

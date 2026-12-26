@@ -6182,6 +6182,37 @@ impl<'a> FnCx<'a> {
                 a.body.ty = ty.clone();
             }
         }
+        // a capitalized catch-all close to a variant's name is a misspelt
+        // variant (there are no warnings to say so more gently)
+        if let Ty::Adt(aid, _) = sty.deref_all() {
+            if self.ck.adts[*aid as usize].is_enum() {
+                let variants = self.ck.adts[*aid as usize].variant_names();
+                for arm in arms {
+                    let ast::PatKind::Bind(id, _) = &arm.pat.kind else {
+                        continue;
+                    };
+                    if !id.name.starts_with(|c: char| c.is_ascii_uppercase())
+                        || variants.contains(&id.name)
+                    {
+                        continue;
+                    }
+                    let close = variants
+                        .iter()
+                        .filter(|v| super::suggest::edit_distance(&id.name, v) <= 2)
+                        .min_by_key(|v| super::suggest::edit_distance(&id.name, v));
+                    if let Some(v) = close {
+                        return Err(Diagnostic::new(
+                            id.span,
+                            format!(
+                                "`{}` matches any value; did you mean the variant `{v}`?",
+                                id.name
+                            ),
+                        )
+                        .help("write `_` or a lowercase name to match anything"));
+                    }
+                }
+            }
+        }
         if let Some(i) = super::exhaust::unreachable_arm(self.ck, &sty, &out) {
             return Err(self.unreachable_arm_error(&sty, arms, i));
         }
