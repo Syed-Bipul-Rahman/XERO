@@ -1,5 +1,7 @@
 ## Unreleased
 
+* Fixes a use-after-free: a reference stored into a `Mutex` with `MutexGuard.set` or `Mutex.with` (also a `Mutex` inside a `Box`, `Vec`, map, struct or trait object) could outlive what it points to. The borrow checker now rejects it.
+
 * Adds "Learn Xero", a tutorial in `docs/guide/` whose every example is compiled and run by the test suite, and `docs/COMPATIBILITY.md`, the stability policy for 1.x.
 * Declares the minimum Rust version for building `xeroc`: 1.82.
 
