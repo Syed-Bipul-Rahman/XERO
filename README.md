@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="docs/guide/README.md">Learn Xero</a> ·
   <a href="docs/LANGUAGE.md">Language reference</a> ·
   <a href="#examples">Examples</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
@@ -138,11 +139,16 @@ error: cannot use `count` because it is mutably borrowed
   |
 6 |     count += 1
   |     ^^^^^^^^^^
-note: mutable borrow created here (and used later)
+note: mutable borrow of `count` created here
   --> race.xr:3:13
   |
 3 |     let t = spawn {
   |             ^
+note: the mutable borrow is used later here, through `t`
+  --> race.xr:7:5
+  |
+7 |     t.join()
+  |     ^
 ```
 
 ### Zero-cost abstractions
@@ -260,7 +266,7 @@ Common options:
 -g                 debug information for gdb and lldb
 --overflow-checks  panic on integer overflow (the default below -O2)
 --target <name>    cross-compile, e.g. aarch64-linux, riscv64-linux, wasm32
---lib              build a library object or wasm module (no `main`)
+--lib              no `main`: a library object (with `--emit obj`) or a wasm module
 --libc, --no-libc  link the C library or not (Linux; automatic by default)
 --locked           fail instead of changing xero.lock (for CI)
 ```
@@ -305,7 +311,7 @@ macOS and Windows.
 | [`examples/whats_new_0_10.xr`](examples/whats_new_0_10.xr) | async TCP: servers and clients as tasks on one thread |
 | [`examples/whats_new_0_9.xr`](examples/whats_new_0_9.xr) | `Send` and `Sync`, TCP and UDP sockets, `io.Error` |
 | [`examples/sieve.xr`](examples/sieve.xr) | CPU-bound code, within about 10% of C at `-O3` |
-| [`examples/wasm_math.xr`](examples/wasm_math.xr) | a 447-byte WebAssembly module |
+| [`examples/wasm_math.xr`](examples/wasm_math.xr) | a 444-byte WebAssembly module |
 | [`examples/baremetal.xr`](examples/baremetal.xr) | no OS: memory-mapped I/O and inline assembly |
 
 The programs in [`tests/run`](tests/run) exercise every feature, and
@@ -315,8 +321,10 @@ matches and more.
 
 ## Documentation
 
+- [Learn Xero](docs/guide/README.md): a tutorial, for programmers new to Xero
 - [Language reference](docs/LANGUAGE.md): the complete language and standard library
 - [Compiler architecture](docs/COMPILER.md): how `xeroc` works
+- [Compatibility policy](docs/COMPATIBILITY.md): what stays stable in 1.x
 - [Roadmap](docs/ROADMAP.md) and [plan to 1.0](docs/V1_PLAN.md)
 - [Changelog](CHANGELOG.md)
 

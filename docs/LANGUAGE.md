@@ -1,9 +1,11 @@
 <img src="assets/xero-mark.png" alt="Xero" width="64" align="right">
 
-# The Xero Language Reference (v0.8)
+# The Xero Language Reference (v0.11)
 
-This document describes the language as implemented by `xeroc` 0.8. Features
-that are reserved but not implemented yet are marked **(reserved)**.
+This document describes the language as implemented by `xeroc` 0.11. Features
+that are reserved but not implemented yet are marked **(reserved)**. It is a
+reference, written to be complete rather than to be read in order; to learn
+the language step by step, start with the guide, [Learn Xero](guide/README.md).
 
 ## 1. Lexical structure
 
@@ -932,7 +934,7 @@ started on first use, wakes every sleeping task at its deadline.
 `std.net` has TCP connections and UDP datagrams over IPv4. Addresses are
 written `IP:PORT`; `"localhost"` means 127.0.0.1, and port 0 lets the system
 pick a free port (`local_addr` says which). Calls block until they are done,
-a socket is closed when it is destroyed, and errors are `fs.Error`s such as
+a socket is closed when it is destroyed, and errors are `io.Error`s such as
 "connection refused".
 
 ```xero
@@ -1259,8 +1261,9 @@ dependencies of dependencies are included.
 
 `xeroc test` builds each `tests/*.xr` and runs each of its `fn test_...()`
 functions in a separate process, with overflow checks on. A test passes when it
-returns, and fails when it panics, which `assert`, `assert_eq` and `assert_ne`
-do with a message showing the values. `xeroc test name` runs only the tests
+returns, and fails when it panics, which `assert_eq(a, b)` and
+`assert_ne(a, b)` do with a message showing both values, and
+`assert(condition, message)` with its message. `xeroc test name` runs only the tests
 whose full name (`file.test_name`, as the report prints it) contains `name`.
 
 ```xero

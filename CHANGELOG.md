@@ -1,5 +1,8 @@
 ## Unreleased
 
+* Adds "Learn Xero", a tutorial in `docs/guide/` whose every example is compiled and run by the test suite, and `docs/COMPATIBILITY.md`, the stability policy for 1.x.
+* Declares the minimum Rust version for building `xeroc`: 1.82.
+
 The syntax freeze before 1.0 (see `docs/proposals/SYNTAX_FREEZE.md`). These changes are breaking:
 
 * Removes `borrow x`/`borrow mut x` (write `&x`/`&mut x`), the `private` keyword (items are private unless `pub`), `~` as a synonym of `!`, and building a struct with named fields positionally (`Point(1, 2)`).
