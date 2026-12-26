@@ -1,7 +1,23 @@
 # Proposal: the syntax freeze before 1.0
 
-**Status:** for decision by the project owner. Nothing here is implemented;
-the language is unchanged.
+**Status:** accepted by the project owner, every recommendation, and
+implemented in v0.11 (see "Unreleased" in the [changelog](../../CHANGELOG.md)).
+The text below is the proposal as it was decided; the implementation differs
+in four places:
+
+* Item 4: `move x` on a copy type is an error in ordinary code, but not in
+  generic code, where `T` may be a copy type for some instantiations.
+* Item 12: generic arguments are accepted at the end of an expression
+  (`let f = id<i32>`), and the error is narrower than proposed: only a call
+  whose arguments can be read as two comparisons (`f(a < b, c > (d))`) is
+  rejected and asks for parentheses.
+* Item 24: no warning for capitalized catch-all bindings. An arm after a
+  misspelt variant is an error (it can never match), and a misspelt variant
+  in the last arm is an error when its name is close to a variant's.
+* Item 25: two modules that are not related to each other still cannot
+  define a method with the same name for the same type, even though each is
+  visible only where its module is imported; that is an error (it used to
+  crash LLVM).
 
 After 1.0, the [compatibility policy](../COMPATIBILITY.md) allows only
 additions. Anything that would make a valid program invalid, or change
