@@ -535,6 +535,16 @@ fn completion_details() {
     for want in ["helper", "count", "io", "main", "println", "let"] {
         assert!(l.iter().any(|x| x == want), "{want} in {l:?}");
     }
+    // the prelude's helpers for compiler-generated code are not offered
+    for hidden in [
+        "fmt__display",
+        "fmt__piece",
+        "write_str",
+        "str_eq",
+        "hash_of",
+    ] {
+        assert!(!l.iter().any(|x| x == hidden), "{hidden} in {l:?}");
+    }
     // a Vec's private fields and helpers are not offered outside std.vec
     // (its method `len` is, though a private field has that name too)
     let text = "fn main() {\n    let v: Vec<i32> = Vec.new()\n    v.\n}\n";

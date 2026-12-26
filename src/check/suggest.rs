@@ -116,7 +116,11 @@ impl Checker {
                 self.modules[p as usize]
                     .scope
                     .iter()
-                    .filter(|(_, b)| b.vis == Vis::Pub && !b.imported)
+                    .filter(|(n, b)| {
+                        b.vis == Vis::Pub
+                            && !b.imported
+                            && (!super::is_internal_name(n) || self.modules[mid as usize].is_std)
+                    })
                     .map(|(n, _)| n.as_str()),
             );
         }

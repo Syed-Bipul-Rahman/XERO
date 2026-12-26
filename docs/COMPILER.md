@@ -62,7 +62,9 @@
   are checked like borrows of any other local.
 * **Desugaring.** `while` and `for` become `loop` plus `if`/`break`. `try`,
   `catch` and `if x is P` become `match`. `throw e` becomes `return Err(e)`.
-  `a == b` on `&str` becomes a call to `str_eq`.
+  `a == b` on `&str` becomes a call to `str_eq`. Such prelude helpers
+  (`str_eq`, `write_str`, `fmt__...`) are hidden from user code
+  (`is_internal_name`); generated code names them with a leading `#`.
 * `pat.rs` lowers patterns with default binding modes. `exhaust.rs` checks
   exhaustiveness with a usefulness algorithm in the style of Maranget.
 

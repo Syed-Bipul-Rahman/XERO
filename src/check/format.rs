@@ -253,7 +253,7 @@ impl FnCx<'_> {
             mk(E::Call(
                 Box::new(mk(E::Name(
                     Ident {
-                        name: "fmt__write".into(),
+                        name: "#fmt__write".into(),
                         span,
                     },
                     Vec::new(),
@@ -329,7 +329,7 @@ impl FnCx<'_> {
             match p {
                 Piece::Text(t) => stmts.push(Stmt::Expr(
                     call(
-                        "fmt__piece",
+                        "#fmt__piece",
                         vec![out_mut(), mk(E::Str(t.clone().into_bytes()))],
                     ),
                     true,
@@ -349,13 +349,13 @@ impl FnCx<'_> {
                     }
                     let write = if s.radix != 0 {
                         call(
-                            "fmt__radix",
+                            "#fmt__radix",
                             vec![a, int(s.radix as u128), mk(E::Bool(s.upper)), out_mut()],
                         )
                     } else if let Some(pr) = s.precision {
-                        call("fmt__float", vec![a, int(pr as u128), out_mut()])
+                        call("#fmt__float", vec![a, int(pr as u128), out_mut()])
                     } else {
-                        call("fmt__display", vec![a, out_mut()])
+                        call("#fmt__display", vec![a, out_mut()])
                     };
                     stmts.push(Stmt::Expr(write, true));
                     if let Some(w) = s.width {
@@ -368,7 +368,7 @@ impl FnCx<'_> {
                         };
                         stmts.push(Stmt::Expr(
                             call(
-                                "fmt__pad_auto",
+                                "#fmt__pad_auto",
                                 vec![
                                     out_mut(),
                                     var("fmt#start"),

@@ -869,12 +869,18 @@ impl Checker {
 
     /// Look up a name visible in module `mid`: own scope, then the prelude.
     pub fn lookup(&self, mid: ModId, name: &str) -> Option<Def> {
+        // a helper named by compiler-generated code
+        if let Some(n) = name.strip_prefix('#') {
+            let p = self.prelude?;
+            return self.modules[p as usize].scope.get(n).map(|b| b.def);
+        }
         if let Some(b) = self.modules[mid as usize].scope.get(name) {
             return Some(b.def);
         }
         if let Some(p) = self.prelude {
             if let Some(b) = self.modules[p as usize].scope.get(name) {
-                if b.vis == Vis::Pub && !b.imported {
+                let hidden = is_internal_name(name) && !self.modules[mid as usize].is_std;
+                if b.vis == Vis::Pub && !b.imported && !hidden {
                     return Some(b.def);
                 }
             }
@@ -897,7 +903,14 @@ impl Checker {
 
     /// Look up `name` inside module `target` from module `from` (respecting `pub`).
     pub fn lookup_in(&self, from: ModId, target: ModId, name: &str, span: Span) -> Result<Def> {
-        match self.modules[target as usize].scope.get(name) {
+        let hidden = Some(target) == self.prelude
+            && is_internal_name(name)
+            && !self.modules[from as usize].is_std;
+        match self.modules[target as usize]
+            .scope
+            .get(name)
+            .filter(|_| !hidden)
+        {
             Some(b) if b.vis == Vis::Pub && !b.imported || from == target => Ok(b.def),
             Some(_) => Err(Diagnostic::new(
                 span,
@@ -4084,9 +4097,12 @@ fn collect_expr_tys(e: &xir::Expr, out: &mut Vec<Ty>) {
 }
 
 /// Visit direct sub-expressions of an XIR expression.
-/// Names of prelude helpers for compiler-generated code (`fmt__display`).
+/// Names of prelude helpers that only the standard library and
+/// compiler-generated code use (`fmt__display`, `str_eq`): user code
+/// cannot name them. Generated code names them with a leading `#`
+/// (`#fmt__display`), which no identifier can have.
 pub fn is_internal_name(name: &str) -> bool {
-    name.starts_with("fmt__")
+    name.starts_with("fmt__") || matches!(name, "write_str" | "str_eq" | "hash_of" | "borrow_as")
 }
 
 pub fn xir_children<'e>(e: &'e xir::Expr, f: &mut dyn FnMut(&'e xir::Expr)) {
