@@ -1,0 +1,7 @@
+fn find() -> Option<i32> { Some(1) }
+
+fn main() {
+    let x: i32 = find()
+}
+// error: mismatched types: expected `i32`, found `Option<i32>`
+// help: it may be `None`

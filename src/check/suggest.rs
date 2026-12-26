@@ -136,6 +136,17 @@ impl Checker {
     ) -> Option<String> {
         let mut cands: Vec<&str> = extra.to_vec();
         cands.extend(self.visible_names(mid));
+        // `North` for `Dir.North`
+        let visible: Vec<&str> = cands.clone();
+        for a in &self.adts {
+            if a.is_enum() && a.variant_index(name).is_some() && visible.contains(&a.name.as_str())
+            {
+                return Some(format!(
+                    "`{name}` is a variant of `{}`: write `{}.{name}`",
+                    a.name, a.name
+                ));
+            }
+        }
         if let Some(s) = similar(name, cands.iter().copied()) {
             return Some(format!("a similar name exists: `{s}`"));
         }

@@ -781,6 +781,53 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    /// "cannot infer generic argument #N": name the parameter and say how to
+    /// give it.
+    fn explain_infer(&self, d: Diagnostic, fid: FnId, n_impl: usize) -> Diagnostic {
+        let Some(i) = d
+            .message
+            .strip_prefix("cannot infer generic argument #")
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .map(|n| n - 1)
+        else {
+            return d;
+        };
+        let f = &self.ck.fns[fid as usize];
+        let fname = &f.decl.name.name;
+        if i < n_impl {
+            let super::FnOwner::Impl(iid) = f.owner else {
+                return d;
+            };
+            let im = &self.ck.impls[iid as usize];
+            let Some(g) = im.generics.get(i) else {
+                return d;
+            };
+            let tname = match &im.self_ty {
+                Ty::Adt(id, _) => self.ck.adts[*id as usize].name.clone(),
+                t => self.ts(t),
+            };
+            Diagnostic::new(
+                d.span,
+                format!("cannot infer the type `{}` of `{tname}` in this call to `{fname}`", g.name.name),
+            )
+            .help(format!(
+                "say which type it is, in the call (`{tname}<i32>.{fname}(...)`) or on the variable it goes to (`let x: {tname}<i32> = ...`)"
+            ))
+        } else {
+            let Some(g) = f.decl.generics.params.get(i - n_impl) else {
+                return d;
+            };
+            Diagnostic::new(
+                d.span,
+                format!("cannot infer the type `{}` in this call to `{fname}`", g.name.name),
+            )
+            .help(format!(
+                "say which type it is, in the call (`{fname}<i32>(...)`) or on the variable it goes to"
+            ))
+        }
+    }
+
     /// `function `f` takes 2 arguments, but 1 was given`
     pub fn arg_count_msg(what: &str, want: usize, got: usize) -> String {
         format!(
@@ -1155,7 +1202,36 @@ impl<'a> FnCx<'a> {
         };
         let is_string =
             |t: &Ty| matches!(t, Ty::Adt(id, _) if self.ck.adts[*id as usize].name == "String");
+        let adt_named = |t: &Ty, n: &str| match t {
+            Ty::Adt(id, args) if self.ck.adts[*id as usize].name == n => Some(args.clone()),
+            _ => None,
+        };
         let help = match (found, expected) {
+            (f, _) if f.is_unit() && matches!(&at.kind, K::Block(b) if b.tail.is_none()) => {
+                Some(format!(
+                    "the block has no value at its end; end it with an expression of type `{}`",
+                    self.ts(expected)
+                ))
+            }
+            (f, want) if adt_named(f, "Option").is_some_and(|a| a.first() == Some(want)) => {
+                Some(
+                    "it may be `None`: handle that with `match`, or use `.unwrap_or(default)`, or `.unwrap()` (which panics on `None`)"
+                        .to_string(),
+                )
+            }
+            (f, want) if adt_named(f, "Result").is_some_and(|a| a.first() == Some(want)) => {
+                Some(quote(
+                    &|c| format!("try {c}"),
+                    "it may be an error: pass the error on to the caller with `try`, or handle it with `match` or `.unwrap()`",
+                ))
+            }
+            (Ty::Ref(a, false), Ty::Ref(b, true)) if a == b => Some(quote(
+                &|c| match c.strip_prefix('&') {
+                    Some(rest) => format!("&mut {}", rest.trim_start()),
+                    None => format!("&mut *{c}"),
+                },
+                "a mutable reference is needed; borrow with `&mut` (the borrowed variable must be `let mut`)",
+            )),
             (Ty::Frame(id), want) if self.ck.frames[*id as usize].output == *want => Some(quote(
                 &|c| format!("{}.await", paren(c)),
                 "this is a future, which does nothing until it is awaited; add `.await` to get its result",
@@ -2921,7 +2997,8 @@ impl<'a> FnCx<'a> {
             return self.err(
                 span,
                 format!(
-                    "missing field(s) {} in initializer of `{}`",
+                    "missing field{} {} in initializer of `{}`",
+                    if missing.len() == 1 { "" } else { "s" },
                     missing.join(", "),
                     a.name
                 ),
@@ -3363,16 +3440,18 @@ impl<'a> FnCx<'a> {
             (args, &[][..])
         };
         self.arg_hints = self.fn_bound_hints(fid, &params, n_impl, trait_self.clone());
-        let (mut xs, slots) = self.infer_args(
-            n_impl + n_fn,
-            slots,
-            &params,
-            &ret,
-            pre,
-            fixed_args,
-            expected,
-            span,
-        )?;
+        let (mut xs, slots) = self
+            .infer_args(
+                n_impl + n_fn,
+                slots,
+                &params,
+                &ret,
+                pre,
+                fixed_args,
+                expected,
+                span,
+            )
+            .map_err(|d| self.explain_infer(d, fid, n_impl))?;
         for a in extra {
             let v = self.expr(a, None)?;
             let v = match &v.ty {
