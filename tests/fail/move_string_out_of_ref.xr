@@ -1,0 +1,11 @@
+// Moving a `String` out of a reference: the help suggests `.clone()`,
+// not `copy` (which is only for copy types).
+fn take(s: String) {}
+
+fn main() {
+    let s = String.from("a")
+    let r = &s
+    take(*r)
+}
+// error: cannot move a `String` out of a reference
+// help: borrow it with `&`, or copy it with `.clone()`

@@ -236,7 +236,8 @@ The rules in detail:
   type that has a `drop` block.
 * **Two-phase borrows**: `v.push(v.len())` is allowed. The receiver's `&mut`
   borrow only becomes active when the call starts.
-* `drop x` destroys `x` immediately.
+* `drop x` destroys `x` immediately. A type's destructor is its `drop { }`
+  block; there is no `Drop` trait, and `drop` is not a function.
 * Assigning to a variable that owns a value drops the old value first.
 * **References in values**: a struct, enum, closure or container that holds
   references (`Parser { input: &str }`, `Vec<&str>`, `Option<&T>`) keeps

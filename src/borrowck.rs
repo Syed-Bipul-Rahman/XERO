@@ -736,7 +736,18 @@ impl<'a> Ck<'a> {
                     return;
                 }
                 Place::Deref(_) => {
-                    self.error(span, format!("cannot move a `{}` out of a reference; borrow it or use `copy` on a copyable type", self.ck.ty_str(ty)));
+                    let help = if self.has_clone(ty) {
+                        "borrow it with `&`, or copy it with `.clone()`"
+                    } else {
+                        "borrow it with `&` instead"
+                    };
+                    self.report(
+                        Diagnostic::new(
+                            span,
+                            format!("cannot move a `{}` out of a reference", self.ck.ty_str(ty)),
+                        )
+                        .help(help),
+                    );
                     return;
                 }
                 Place::Static(..) => {
@@ -745,6 +756,20 @@ impl<'a> Ck<'a> {
                 }
             }
         }
+    }
+
+    /// Does `ty`'s type (constructor) implement `Clone`?
+    fn has_clone(&self, ty: &Ty) -> bool {
+        let Some(tid) = self.ck.prelude_trait("Clone") else {
+            return false;
+        };
+        self.ck.impls.iter().any(|im| {
+            im.trait_id == Some(tid)
+                && match (&im.self_ty, ty) {
+                    (Ty::Adt(a, _), Ty::Adt(b, _)) => a == b,
+                    (a, b) => a == b,
+                }
+        })
     }
 
     fn place_ty(&self, p: &Place) -> Option<Ty> {
