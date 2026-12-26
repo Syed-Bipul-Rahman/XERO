@@ -1226,6 +1226,30 @@ impl<'a> Ck<'a> {
                 .flat_map(|(_, l)| l.iter().copied())
                 .collect();
             let deep = self.inner_loans(&others);
+            // a closure (or a closure's environment) stores what its
+            // captures hold; a reference to a captured variable itself only
+            // where a reference into that variable's type fits (not a
+            // `&String` parameter captured by reference into a
+            // `Vec<&String>`)
+            let closure_arg = |t: &Ty| match t {
+                Ty::Closure(_) => true,
+                Ty::Ref(c, _) => matches!(&**c, Ty::Closure(_)),
+                _ => false,
+            };
+            let from_closures: Vec<usize> = per
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i && closure_arg(&args[*j].ty))
+                .flat_map(|(_, l)| l.iter().copied())
+                .collect();
+            others.retain(|l| {
+                if !from_closures.contains(l) {
+                    return true;
+                }
+                let Root::Local(r) = self.loans[*l].root.clone();
+                self.ck
+                    .may_hold_ref_into(inner, &self.f.locals[r as usize].ty)
+            });
             others.extend(deep);
             if others.is_empty() {
                 continue;

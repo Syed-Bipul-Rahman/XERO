@@ -1,0 +1,13 @@
+// A `move` closure that stores a reference to its own capture: the
+// reference would outlive the closure.
+fn fill<F: FnOnce(&mut Vec<&String>)>(v: &mut Vec<&String>, f: F) {
+    f(v)
+}
+
+fn main() {
+    let mut v: Vec<&String> = Vec.new()
+    let s = String.from("owned by the closure")
+    fill(&mut v, move |v| v.push(&s))
+    println(v.len())
+}
+// error: `f` does not live long enough
