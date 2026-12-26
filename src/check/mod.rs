@@ -3034,11 +3034,11 @@ impl Checker {
             self.summaries
                 .insert(f.name.clone(), [(0, true)].into_iter().collect());
         }
+        self.storing = crate::borrowck::storing_fns(&self.out_funcs);
         // a frame keeps the `cx` of the current poll only until it returns
         for f in &self.frames {
             self.storing.remove(&f.name);
         }
-        self.storing = crate::borrowck::storing_fns(&self.out_funcs);
         self.interior_mut = crate::borrowck::interior_mut_adts(&self.out_funcs);
         for i in 0..self.out_funcs.len() {
             if let Err(ds) = crate::borrowck::check(self, &self.out_funcs[i]) {
