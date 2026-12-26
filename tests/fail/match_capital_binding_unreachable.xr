@@ -1,0 +1,17 @@
+// A capitalized binding far from every variant name is allowed, but arms
+// after it can never match.
+enum Color {
+    Red
+    Green
+}
+
+fn main() {
+    let c = Color.Green
+    match c {
+        Anything => println(1)
+        Red => println(2)
+    }
+}
+// error: this arm can never match: the arms before it already match every value it would
+// note: `Anything` is a new variable here, which matches any value
+// help: `Anything` is not a variant of `Color`; a bare name in a pattern is a variant only if the matched type has one by that name

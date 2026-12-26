@@ -453,6 +453,28 @@ fn project_workflow() {
     .unwrap();
     let out = ok(&x(&app, &["run"]), "run");
     assert_eq!(out, "Hello, Xero!\n42\n7\n");
+    // a module declaration names the module as inside its package, in a
+    // dependency as in the project itself
+    let words = tmp.join("mathlib/src/words.xr");
+    let good = std::fs::read_to_string(&words).unwrap();
+    std::fs::write(&words, good.replace("module words", "module mathlib.words")).unwrap();
+    let o = x(&app, &["run"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("this file is imported as `words`, but it declares `module mathlib.words`"),
+        "{err}"
+    );
+    std::fs::write(&words, good).unwrap();
+    let mine = app.join("src/words.xr");
+    let good = std::fs::read_to_string(&mine).unwrap();
+    std::fs::write(&mine, good.replace("module words", "module app.words")).unwrap();
+    let o = x(&app, &["run"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("this file is imported as `words`, but it declares `module app.words`"),
+        "{err}"
+    );
+    std::fs::write(&mine, good).unwrap();
     ok(&x(&app, &["build"]), "build");
     let exe = app
         .join("build/app")

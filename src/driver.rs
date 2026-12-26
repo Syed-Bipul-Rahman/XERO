@@ -593,20 +593,27 @@ pub fn load_with(
         // `module x` must name the module as it is imported (inside a
         // package, without the package's name)
         if let Some(decl) = &ast.name {
+            // a package's modules are imported as `pkg.inner` from outside,
+            // but named as inside the package (`inner`), the same as in the
+            // package's own build
             let first = name.split('.').next().unwrap_or("");
-            let in_package = opts.packages.iter().any(|(n, _)| n == first)
-                && name.len() > first.len()
-                && decl.name == name[first.len() + 1..];
-            if !is_std && decl.name != name && !in_package {
+            let in_package =
+                opts.packages.iter().any(|(n, _)| n == first) && name.len() > first.len();
+            let want = if in_package {
+                &name[first.len() + 1..]
+            } else {
+                name
+            };
+            if !is_std && decl.name != want {
                 return Err(Diagnostic::new(
                     decl.span,
                     format!(
-                        "this file is imported as `{name}`, but it declares `module {}`",
+                        "this file is imported as `{want}`, but it declares `module {}`",
                         decl.name
                     ),
                 )
                 .help(format!(
-                    "write `module {name}`, or leave the declaration out"
+                    "write `module {want}`, or leave the declaration out"
                 )));
             }
         }

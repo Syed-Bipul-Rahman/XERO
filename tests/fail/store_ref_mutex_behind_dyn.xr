@@ -1,0 +1,28 @@
+// A trait object may hand out a `Mutex` it holds: references stored there
+// must outlive the object.
+import std.sync.{Mutex}
+import std.mem.{Box}
+
+trait Holder {
+    fn m(&self) -> &Mutex<Option<&String>>
+}
+
+struct Hs {
+    mm: Mutex<Option<&String>>
+}
+
+impl Holder for Hs {
+    fn m(&self) -> &Mutex<Option<&String>> {
+        &self.mm
+    }
+}
+
+fn main() {
+    let b: Box<dyn Holder> = Box.new(Hs { mm: Mutex.new(None) })
+    {
+        let s = String.from("secret")
+        b.m().lock().set(Some(&s))
+    }
+    println(b.m().lock().get().is_some())
+}
+// error: `s` does not live long enough

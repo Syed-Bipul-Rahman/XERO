@@ -1,0 +1,27 @@
+import std.sync.{Mutex}
+import std.mem.{Box}
+
+trait Holder {
+    fn m(&self) -> &Mutex<Option<&String>>
+}
+
+struct Hs {
+    mm: Mutex<Option<&String>>
+}
+
+impl Holder for Hs {
+    fn m(&self) -> &Mutex<Option<&String>> {
+        &self.mm
+    }
+}
+
+fn main() {
+    let mut v: Vec<Box<dyn Holder>> = Vec.new()
+    v.push(Box.new(Hs { mm: Mutex.new(None) }))
+    {
+        let s = String.from("secret")
+        v[0].m().lock().set(Some(&s))
+    }
+    println(v.len())
+}
+// error: `s` does not live long enough

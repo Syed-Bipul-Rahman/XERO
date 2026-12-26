@@ -1,0 +1,12 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.sync.{Mutex}
+fn main() {
+    let m: Mutex<Option<&String>> = Mutex.new(None)
+    {
+        let s = String.from("s")
+        let mut g = m.lock()
+        g.set(Some(&s))
+    }
+    println(m.lock().get().is_some())
+}
+// error: `s` does not live long enough: it is still borrowed by `m` after its scope ends

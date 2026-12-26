@@ -17,7 +17,6 @@ fn name(c: Color) -> &str {
 fn main() {
     println(name(Color.Blue))
 }
-// error: this arm can never match: the arms before it already match every value it would
-// error: match_misspelt_variant.xr:13:9
-// note: `Gren` is a new variable here, which matches any value
-// help: did you mean the variant `Green`?
+// error: `Gren` matches any value; did you mean the variant `Green`?
+// error: match_misspelt_variant.xr:12:9
+// help: write `_` or a lowercase name to match anything

@@ -1,0 +1,13 @@
+// The closure owns `s`; a reference to it stored in the Mutex would
+// outlive the closure. Reported at the call, not inside `Mutex.with`.
+import std.sync.{Mutex}
+
+fn main() {
+    let m: Mutex<Vec<&String>> = Mutex.new(Vec.new())
+    let s = String.from("owned by the closure")
+    m.with(move |v| v.push(&s))
+    println(m.lock().get().len())
+}
+// error: this closure stores a reference to `s`, which it owns: the reference would outlive the closure
+// error: store_ref_into_own_capture_mutex.xr:8:5
+// help: capture it by reference (without `move`), or store a clone

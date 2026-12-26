@@ -1,0 +1,11 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.collections.{TreeMap}
+fn main() {
+    let mut m: TreeMap<i32, &String> = TreeMap.new()
+    {
+        let s = String.from("s")
+        m.insert(1, &s)
+    }
+    println(m.len())
+}
+// error: `s` does not live long enough: the borrow escapes the block that owns it

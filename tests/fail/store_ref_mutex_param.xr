@@ -1,0 +1,11 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.sync.{Mutex}
+fn put(m: &Mutex<Option<&String>>) {
+    let s = String.from("s")
+    m.lock().set(Some(&s))
+}
+fn main() {
+    let m: Mutex<Option<&String>> = Mutex.new(None)
+    put(&m)
+}
+// error: `s` does not live long enough: a reference to it would be stored in memory that outlives this function

@@ -1177,6 +1177,17 @@ impl<'a> Ck<'a> {
     /// `storing`: the callee writes through raw pointers, so it can also
     /// store into values reached by shared references (`ch.send(&x)`).
     fn flow_into_mut_args(&mut self, args: &[Expr], per: &[Loans], span: Span, storing: bool) {
+        // a closure argument that is given a `&mut` to something holding
+        // references can store its captured references there (`m.with(|o|
+        // *o = Some(&s))`): the call is as good as a storing one
+        let storing = storing
+            || args.iter().any(|a| match &a.ty {
+                Ty::Closure(id) => self.ck.closures[*id as usize]
+                    .params
+                    .iter()
+                    .any(|p| matches!(p, Ty::Ref(t, true) if self.ck.has_refs(t))),
+                _ => false,
+            });
         for (i, a) in args.iter().enumerate() {
             let Ty::Ref(inner, m) = &a.ty else {
                 continue;
@@ -1215,6 +1226,30 @@ impl<'a> Ck<'a> {
                 .flat_map(|(_, l)| l.iter().copied())
                 .collect();
             let deep = self.inner_loans(&others);
+            // a closure (or a closure's environment) stores what its
+            // captures hold; a reference to a captured variable itself only
+            // where a reference into that variable's type fits (not a
+            // `&String` parameter captured by reference into a
+            // `Vec<&String>`)
+            let closure_arg = |t: &Ty| match t {
+                Ty::Closure(_) => true,
+                Ty::Ref(c, _) => matches!(&**c, Ty::Closure(_)),
+                _ => false,
+            };
+            let from_closures: Vec<usize> = per
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i && closure_arg(&args[*j].ty))
+                .flat_map(|(_, l)| l.iter().copied())
+                .collect();
+            others.retain(|l| {
+                if !from_closures.contains(l) {
+                    return true;
+                }
+                let Root::Local(r) = self.loans[*l].root.clone();
+                self.ck
+                    .may_hold_ref_into(inner, &self.f.locals[r as usize].ty)
+            });
             others.extend(deep);
             if others.is_empty() {
                 continue;
@@ -1237,7 +1272,40 @@ impl<'a> Ck<'a> {
                     .copied()
                     .filter(|o| self.loans[*o].root != loan.root)
                     .collect();
-                self.st.holders.entry(root).or_default().extend(add);
+                self.st.holders.entry(root).or_default().extend(add.clone());
+                // a value that reaches other memory through a raw pointer (a
+                // `MutexGuard` writing into its `Mutex`) stores there too:
+                // into what it borrows
+                if self.ck.mutable_behind_shared(inner) {
+                    let held: Loans = self.st.holders.get(&root).cloned().unwrap_or_default();
+                    let mut through = self.inner_loans(&held);
+                    through.extend(held.iter().copied());
+                    for h in through {
+                        let hl = self.loans[h].clone();
+                        if hl.root == loan.root || add.contains(&h) {
+                            continue;
+                        }
+                        // only into borrowed memory that can be changed
+                        // through a shared reference (the guard's `Mutex`),
+                        // not into what an owning container's elements borrow
+                        let Root::Local(hr) = hl.root.clone();
+                        let rt = self.f.locals[hr as usize].ty.deref_all().clone();
+                        if !self.ck.interior_target(&rt) {
+                            continue;
+                        }
+                        if hl.via_deref() {
+                            outside = true;
+                            continue;
+                        }
+                        let Root::Local(r2) = hl.root.clone();
+                        let add2: Vec<usize> = add
+                            .iter()
+                            .copied()
+                            .filter(|o| self.loans[*o].root != hl.root)
+                            .collect();
+                        self.st.holders.entry(r2).or_default().extend(add2);
+                    }
+                }
             }
             if outside {
                 self.check_store_behind_ref(&others, span);
@@ -1254,6 +1322,31 @@ impl<'a> Ck<'a> {
             let loan = self.loans[*id].clone();
             if !loan.via_deref() {
                 let Root::Local(l) = loan.root.clone();
+                // a closure's environment: the closure stores a reference to
+                // a value it owns
+                if let Ty::Closure(cid) = self.f.locals[l as usize].ty.deref_all() {
+                    let c = &self.ck.closures[*cid as usize];
+                    let owned: Vec<String> = c
+                        .names
+                        .iter()
+                        .zip(&c.fields)
+                        .filter(|(_, t)| !matches!(t, Ty::Ref(..)))
+                        .map(|(n, _)| format!("`{n}`"))
+                        .collect();
+                    let what = if owned.is_empty() {
+                        "a value it captured".to_string()
+                    } else {
+                        owned.join(", ")
+                    };
+                    self.report(
+                        Diagnostic::new(
+                            span,
+                            format!("this closure stores a reference to {what}, which it owns: the reference would outlive the closure"),
+                        )
+                        .help("capture it by reference (without `move`), or store a clone"),
+                    );
+                    continue;
+                }
                 let msg = format!("{} does not live long enough: a reference to it would be stored in memory that outlives this function", self.name(l));
                 self.error_note(span, msg, loan.span, "borrowed here");
             }
@@ -1988,6 +2081,37 @@ fn place_through_raw(p: &Place) -> bool {
 /// Functions that write through raw pointers, directly or through a call:
 /// they can store an argument somewhere reachable from another argument
 /// even through a shared reference (interior mutability: `Channel.send`).
+/// Types whose fields a `&self` method changes through a raw pointer made
+/// from a shared reference (`&self.data as *T`): interior mutability, as in
+/// `Mutex` and `Atomic`.
+pub fn interior_mut_adts(funcs: &[Func]) -> HashSet<crate::types::AdtId> {
+    fn scan(f: &Func, e: &Expr, out: &mut HashSet<crate::types::AdtId>) {
+        if let K::Cast(inner, Ty::Ptr(_)) = &e.kind {
+            if let K::Borrow(p, _) = &inner.kind {
+                let mut cur = p;
+                while let Place::Field(b, _) = cur {
+                    cur = b;
+                }
+                if let Place::Deref(r) = cur {
+                    if let K::Use(Place::Local(l), _) = &r.kind {
+                        if let Ty::Ref(t, false) = &f.locals[*l as usize].ty {
+                            if let Ty::Adt(id, _) = &**t {
+                                out.insert(*id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::check::xir_children(e, &mut |c| scan(f, c, out));
+    }
+    let mut out = HashSet::new();
+    for f in funcs {
+        scan(f, &f.body, &mut out);
+    }
+    out
+}
+
 pub fn storing_fns(funcs: &[Func]) -> HashSet<String> {
     fn scan(e: &Expr, direct: &mut bool, calls: &mut Vec<String>) {
         match &e.kind {

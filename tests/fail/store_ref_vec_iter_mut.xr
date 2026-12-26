@@ -1,0 +1,14 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+fn main() {
+    let t = String.from("t")
+    let mut v: Vec<&String> = Vec.new()
+    v.push(&t)
+    {
+        let s = String.from("s")
+        for slot in v.iter_mut() {
+            *slot = &s
+        }
+    }
+    println(v.len())
+}
+// error: `s` does not live long enough: a reference to it would be stored in memory that outlives this function

@@ -88,7 +88,8 @@ type Pair<T> = (T, T)                         // type alias
 Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
 the root file, and `import std.x` loads a module of the standard library. A
 file may start with `module a.b`, which must then match the path it is
-imported by (in a package, the path inside the package). Items
+imported by within its own project or package: a library's `src/util.xr` is
+`module util`, also when another project imports it as `lib.util`. Items
 are private by default, and `pub` exports them. A name is looked up among the local
 variables first, then the module's items and imports, then the prelude:
 a local `helper` hides a module `helper` (`helper.f()` is then a method
@@ -699,8 +700,11 @@ automatically.
   means that variant: `Red => ...` matches `Color.Red`. Any other bare name is
   a binding, which matches everything.
 * An arm that can never match, because the arms before it already match
-  every value it would, is an error. This also catches a misspelt variant
-  (`Gren => ...` is a binding), unless it is the last arm.
+  every value it would, is an error. A capitalized binding that is likely a
+  misspelt variant of the enum matched at its position (one edit away, or
+  two for names over four letters, and no more than half its letters:
+  `Gren` for `Green`, `Some(Bleu)`) is an error too, even as the last arm:
+  write `_` or a lowercase name to match anything.
 
 ### Integer semantics
 

@@ -377,6 +377,10 @@ pub struct Checker {
     pub summaries: HashMap<String, BTreeSet<(usize, bool)>>,
     /// Functions that write through raw pointers (see `borrowck::storing_fns`).
     pub storing: HashSet<String>,
+    /// Types with interior mutability (see `borrowck::interior_mut_adts`).
+    pub interior_mut: HashSet<AdtId>,
+    /// The first call from user code of each function instance.
+    pub call_sites: HashMap<String, Span>,
     /// Names, types and members for editors (`xeroc lsp`); `None` normally.
     pub recorder: Option<std::rc::Rc<std::cell::RefCell<record::Recorder>>>,
 }
@@ -448,6 +452,8 @@ impl Checker {
             closure_ids: HashMap::new(),
             summaries: HashMap::new(),
             storing: HashSet::new(),
+            interior_mut: HashSet::new(),
+            call_sites: HashMap::new(),
             recorder: None,
         }
     }
@@ -2155,6 +2161,48 @@ impl Checker {
     /// by writing through a raw pointer it reaches (interior mutability, as
     /// in `Channel`). False for plain data and plain references, such as a
     /// `&str`: what they point to cannot be written through them.
+    /// Does a value of type `t` contain, inline or in memory it owns
+    /// through raw pointers (a `Vec`'s buffer, a `Box`), a value of a type
+    /// with interior mutability, which a shared borrow lets others change?
+    pub fn interior_target(&self, t: &Ty) -> bool {
+        self.interior_in(t, 0, &mut Vec::new())
+    }
+
+    fn interior_in(&self, t: &Ty, depth: u32, seen: &mut Vec<Ty>) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        match t {
+            Ty::Adt(id, args) => {
+                if self.interior_mut.contains(id) {
+                    return true;
+                }
+                if seen.contains(t) {
+                    return false;
+                }
+                seen.push(t.clone());
+                let a = &self.adts[*id as usize];
+                let r = a
+                    .fields
+                    .iter()
+                    .chain(a.variants.iter().flatten())
+                    .any(|f| self.interior_in(&f.subst(args), depth + 1, seen));
+                seen.pop();
+                r
+            }
+            // a trait object may be anything (its methods may hand out a
+            // `&Mutex` it holds)
+            Ty::Dyn(_) => true,
+            Ty::Ptr(e) | Ty::Array(e, _) | Ty::Slice(e) => self.interior_in(e, depth + 1, seen),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.interior_in(t, depth + 1, seen)),
+            Ty::Closure(id) => self.closures[*id as usize]
+                .fields
+                .iter()
+                .any(|t| self.interior_in(t, depth + 1, seen)),
+            _ => false,
+        }
+    }
+
     pub fn mutable_behind_shared(&self, t: &Ty) -> bool {
         self.mutable_behind_in(t, 0, &mut Vec::new())
     }
@@ -2179,6 +2227,10 @@ impl Checker {
                 .iter()
                 .any(|t| self.mutable_behind_in(t, depth + 1, seen)),
             Ty::Adt(id, args) => {
+                // a `&self` method changes it through a raw pointer
+                if self.interior_mut.contains(id) {
+                    return true;
+                }
                 if seen.contains(t) {
                     return false;
                 }
@@ -2999,14 +3051,30 @@ impl Checker {
             self.summaries
                 .insert(f.name.clone(), [(0, true)].into_iter().collect());
         }
+        self.storing = crate::borrowck::storing_fns(&self.out_funcs);
         // a frame keeps the `cx` of the current poll only until it returns
         for f in &self.frames {
             self.storing.remove(&f.name);
         }
-        self.storing = crate::borrowck::storing_fns(&self.out_funcs);
+        self.interior_mut = crate::borrowck::interior_mut_adts(&self.out_funcs);
         for i in 0..self.out_funcs.len() {
             if let Err(ds) = crate::borrowck::check(self, &self.out_funcs[i]) {
-                self.diags.extend(ds);
+                // a problem found inside a standard library function, caused
+                // by what the user passed it: at the user's call
+                let site = self.call_sites.get(&self.out_funcs[i].name).copied();
+                for mut d in ds {
+                    let in_std = self
+                        .modules
+                        .iter()
+                        .any(|m| m.is_std && m.file == d.span.file);
+                    if let (true, Some(site)) = (in_std, site) {
+                        d.span = site;
+                        d.notes.retain(|(sp, _)| {
+                            !self.modules.iter().any(|m| m.is_std && m.file == sp.file)
+                        });
+                    }
+                    self.diags.push(d);
+                }
             }
         }
     }

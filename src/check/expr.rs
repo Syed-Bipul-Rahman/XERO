@@ -3893,6 +3893,11 @@ impl<'a> FnCx<'a> {
             self_ty,
         };
         let name = self.ck.instance(key.clone());
+        // where user code first calls a standard library instance (its
+        // borrow errors are reported there)
+        if !self.ck.modules[self.module as usize].is_std {
+            self.ck.call_sites.entry(name.clone()).or_insert(span);
+        }
         if self.ck.fns[fid as usize].decl.is_async {
             let ptys: Vec<Ty> = xs.iter().map(|a| a.ty.clone()).collect();
             let frame = self.ck.frame_for(&key, &name, ret, ptys);

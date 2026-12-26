@@ -1,0 +1,16 @@
+// A misspelt variant inside a pattern is caught too.
+enum C {
+    Red
+    Green
+    Blue
+}
+
+fn main() {
+    let o: Option<C> = Some(C.Blue)
+    match o {
+        Some(C.Red) => println(1)
+        Some(Bleu) => println(2)
+        None => println(3)
+    }
+}
+// error: `Bleu` matches any value; did you mean the variant `Blue`?
