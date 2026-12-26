@@ -1810,7 +1810,9 @@ impl Checker {
                 let a = &self.adts[*id as usize];
                 !a.is_enum() && a.drop_impl.is_none()
             }
-            Ty::Tuple(_) => true,
+            // a `move` closure called once owns its captures: moving one
+            // out leaves the others (`f(captured_vec, captured_int)`)
+            Ty::Tuple(_) | Ty::Closure(_) => true,
             _ => false,
         }
     }
