@@ -1,4 +1,4 @@
-## Unreleased
+## 0.9.0
 
 * Adds the `Send` and `Sync` traits: `spawn` and `thread.start` require what they take (and return) to be thread-safe. The compiler decides both from a type's parts; raw pointers and `dyn` objects are neither, and a type built on them opts in with `unsafe impl Send for T {}` (the only use of `unsafe impl`). `Vec`, `Box`, `VecDeque`, `Mutex`, `Channel` and `Atomic` state their thread safety this way. Errors name the variable and the field that is not thread-safe.
 * Adds `std.net`: `TcpListener` (`bind`, `accept`, `incoming`), `TcpStream` (`connect`, `read`, `write`, `write_all`, `read_to_string`, `shutdown_write`, ...), `UdpSocket` (`bind`, `send_to`, `recv_from`) and `SocketAddr`/`Ipv4Addr`, over IPv4 on Linux (system calls), macOS and Linux with libc, and Windows (Winsock). `localhost` works; other host names are not resolved yet.

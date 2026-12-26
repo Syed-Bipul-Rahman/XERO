@@ -205,6 +205,7 @@ xeroc targets                       list supported targets
 | [`examples/ownership.xr`](examples/ownership.xr) | moves, borrows, RAII |
 | [`examples/concurrency.xr`](examples/concurrency.xr) | threads, `Mutex`, `Channel`, no data races |
 | [`examples/wc.xr`](examples/wc.xr) | files and command-line arguments: a small `wc` |
+| [`examples/whats_new_0_9.xr`](examples/whats_new_0_9.xr) | `Send` and `Sync`, TCP and UDP sockets, `io.Error` |
 | [`examples/whats_new_0_5.xr`](examples/whats_new_0_5.xr) | generic traits, indexing, iterators, `impl Trait`, `dyn Trait`, `async fn` |
 | [`examples/sieve.xr`](examples/sieve.xr) | CPU-bound code (within about 10% of C at `-O3`) |
 | [`examples/wasm_math.xr`](examples/wasm_math.xr) | a 447-byte WebAssembly module |
@@ -223,7 +224,7 @@ on `static mut`, non-exhaustive matches and more.
 
 ## Status
 
-Xero 0.8 is a working compiler. Language features:
+Xero 0.9 is a working compiler. Language features:
 
 * **Types:** structs and enums (which can hold references), enums with data,
   closures (`Fn`, `FnMut`, `FnOnce`), and function pointers.

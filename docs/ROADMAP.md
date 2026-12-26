@@ -73,6 +73,12 @@
 - [x] Piping input to a process, setting environment variables, file modification times
 - [x] One timer thread for every `sleep_async`
 
+## Done in v0.9
+
+- [x] `Send` and `Sync`: thread safety checked for everything that crosses threads; `unsafe impl` for types built on raw pointers
+- [x] `std.net`: TCP and UDP over IPv4 on Linux, macOS and Windows
+- [x] `io.Error` for every operation that asks the operating system; a naming pass over std
+
 ## Next
 
 ### Concurrency
