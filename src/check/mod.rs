@@ -378,6 +378,8 @@ pub struct Checker {
     pub storing: HashSet<String>,
     /// Types with interior mutability (see `borrowck::interior_mut_adts`).
     pub interior_mut: HashSet<AdtId>,
+    /// The first call from user code of each function instance.
+    pub call_sites: HashMap<String, Span>,
     /// Names, types and members for editors (`xeroc lsp`); `None` normally.
     pub recorder: Option<std::rc::Rc<std::cell::RefCell<record::Recorder>>>,
 }
@@ -450,6 +452,7 @@ impl Checker {
             summaries: HashMap::new(),
             storing: HashSet::new(),
             interior_mut: HashSet::new(),
+            call_sites: HashMap::new(),
             recorder: None,
         }
     }
@@ -2176,6 +2179,9 @@ impl Checker {
                 seen.pop();
                 r
             }
+            // a trait object may be anything (its methods may hand out a
+            // `&Mutex` it holds)
+            Ty::Dyn(_) => true,
             Ty::Ptr(e) | Ty::Array(e, _) | Ty::Slice(e) => self.interior_in(e, depth + 1, seen),
             Ty::Tuple(ts) => ts.iter().any(|t| self.interior_in(t, depth + 1, seen)),
             Ty::Closure(id) => self.closures[*id as usize]
@@ -3042,7 +3048,22 @@ impl Checker {
         self.interior_mut = crate::borrowck::interior_mut_adts(&self.out_funcs);
         for i in 0..self.out_funcs.len() {
             if let Err(ds) = crate::borrowck::check(self, &self.out_funcs[i]) {
-                self.diags.extend(ds);
+                // a problem found inside a standard library function, caused
+                // by what the user passed it: at the user's call
+                let site = self.call_sites.get(&self.out_funcs[i].name).copied();
+                for mut d in ds {
+                    let in_std = self
+                        .modules
+                        .iter()
+                        .any(|m| m.is_std && m.file == d.span.file);
+                    if let (true, Some(site)) = (in_std, site) {
+                        d.span = site;
+                        d.notes.retain(|(sp, _)| {
+                            !self.modules.iter().any(|m| m.is_std && m.file == sp.file)
+                        });
+                    }
+                    self.diags.push(d);
+                }
             }
         }
     }

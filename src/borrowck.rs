@@ -1322,6 +1322,31 @@ impl<'a> Ck<'a> {
             let loan = self.loans[*id].clone();
             if !loan.via_deref() {
                 let Root::Local(l) = loan.root.clone();
+                // a closure's environment: the closure stores a reference to
+                // a value it owns
+                if let Ty::Closure(cid) = self.f.locals[l as usize].ty.deref_all() {
+                    let c = &self.ck.closures[*cid as usize];
+                    let owned: Vec<String> = c
+                        .names
+                        .iter()
+                        .zip(&c.fields)
+                        .filter(|(_, t)| !matches!(t, Ty::Ref(..)))
+                        .map(|(n, _)| format!("`{n}`"))
+                        .collect();
+                    let what = if owned.is_empty() {
+                        "a value it captured".to_string()
+                    } else {
+                        owned.join(", ")
+                    };
+                    self.report(
+                        Diagnostic::new(
+                            span,
+                            format!("this closure stores a reference to {what}, which it owns: the reference would outlive the closure"),
+                        )
+                        .help("capture it by reference (without `move`), or store a clone"),
+                    );
+                    continue;
+                }
                 let msg = format!("{} does not live long enough: a reference to it would be stored in memory that outlives this function", self.name(l));
                 self.error_note(span, msg, loan.span, "borrowed here");
             }
