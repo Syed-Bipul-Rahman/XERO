@@ -1,0 +1,102 @@
+// Closures as trait objects: `&dyn Fn(i32) -> i32`, `Box<dyn FnMut(i32)>`,
+// `Box<dyn FnOnce() -> T>` (calling it consumes the box).
+
+struct Loud {
+    n: i32
+}
+
+impl Loud {
+    drop { println("drop loud {}", self.n) }
+}
+
+struct Button {
+    on_click: Box<dyn FnMut(i32)>
+    label: Box<dyn Fn() -> String>
+}
+
+struct Queue<T> {
+    jobs: Vec<Box<dyn FnOnce(T) -> T>>
+}
+
+impl<T> Queue<T> {
+    fn run(self, start: T) -> T {
+        let mut v = start
+        for j in self.jobs {
+            v = j(v)
+        }
+        v
+    }
+}
+
+fn apply(f: &dyn Fn(i32) -> i32, x: i32) -> i32 { f(x) }
+
+fn twice<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 { f(f(x)) }
+
+fn run<F: FnOnce() -> i32>(f: F) -> i32 { f() }
+
+fn main() {
+    let k = 10
+    let add = |x: i32| x + k
+    println(apply(&add, 5))
+    let b: Box<dyn Fn(i32) -> i32> = Box.new(|x| x * 2)
+    println(b(21))
+    println(apply(b.get(), 4))
+    let mut total = 0
+    {
+        let mut acc: Box<dyn FnMut(i32)> = Box.new(|x| total += x)
+        acc(1)
+        acc(2)
+    }
+    println(total)
+    let l = Loud { n: 1 }
+    let once: Box<dyn FnOnce() -> i32> = Box.new(move || {
+        let m = l
+        m.n + 100
+    })
+    println(once())
+    let l2 = Loud { n: 2 }
+    let never: Box<dyn FnOnce()> = Box.new(move || { let m = l2 })
+    let s = String.from("hello")
+    let f2: Box<dyn FnOnce() -> String> = Box.new(move || s)
+    println(f2())
+    let mut v: Vec<Box<dyn Fn(i32, i32) -> i32>> = Vec.new()
+    v.push(Box.new(|a, b| a + b))
+    v.push(Box.new(|a, b| a * b))
+    for f in &v { println(f(3, 4)) }
+    let mut n = 0
+    {
+        let mut btn = Button { on_click: Box.new(|x| n += x), label: Box.new(|| String.from("ok")) }
+        btn.on_click(5)
+        btn.on_click(6)
+        println(btn.label())
+    }
+    println(n)
+    let d: Box<dyn Fn(i32) -> i32> = Box.new(|x| x + 1)
+    println(twice(d, 1))
+    let o: Box<dyn FnOnce() -> i32> = Box.new(|| 9)
+    println(run(o))
+    let suffix = String.from("!")
+    let mut q: Queue<String> = Queue { jobs: Vec.new() }
+    q.jobs.push(Box.new(|s| format("{}-a", s)))
+    q.jobs.push(Box.new(move |s| format("{}{}", s, suffix)))
+    println(q.run(String.from("q")))
+    println("end")
+}
+
+// output:
+// 15
+// 42
+// 8
+// 3
+// drop loud 1
+// 101
+// hello
+// 7
+// 12
+// ok
+// 11
+// 3
+// 9
+// q-a!
+// end
+// drop loud 2

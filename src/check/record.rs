@@ -213,7 +213,7 @@ impl Checker {
     }
 
     /// Fields, methods and variants of `t` (no references).
-    fn members_of(&self, t: &Ty) -> Vec<Member> {
+    pub(crate) fn members_of(&self, t: &Ty) -> Vec<Member> {
         let mut out: Vec<Member> = Vec::new();
         if let Ty::Adt(id, args) = t {
             let a = &self.adts[*id as usize];
@@ -272,8 +272,11 @@ impl Checker {
             });
         };
         let mut traits = Vec::new();
-        if let Ty::Dyn(tid) = t {
-            traits.push(*tid);
+        if let Some(tid) = match t {
+            Ty::Dyn(d) => d.trait_id(),
+            _ => None,
+        } {
+            traits.push(tid);
         }
         for im in &self.impls {
             if matches!(im.self_ty, Ty::Param(_)) {

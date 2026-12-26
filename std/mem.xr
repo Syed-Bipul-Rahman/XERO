@@ -103,6 +103,15 @@ impl<T> Box<T> {
     }
 }
 
+/// Free a box whose value has been moved out (the compiler calls this
+/// after calling a `Box<dyn FnOnce()>`, whose call moves the closure out).
+fn free_moved_box<T>(b: Box<T>) {
+    unsafe {
+        sys.heap_free(b.ptr as *u8)
+        forget(b)
+    }
+}
+
 impl<T> Deref for Box<T> {
     type Target = T
     fn deref(&self) -> &T {

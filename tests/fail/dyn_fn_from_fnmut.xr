@@ -1,0 +1,5 @@
+fn main() {
+    let mut n = 0
+    let f: Box<dyn Fn()> = Box.new(|| n += 1)
+}
+// error: this closure changes what it captures (it is `FnMut`), so it cannot become `Box<dyn Fn()>`

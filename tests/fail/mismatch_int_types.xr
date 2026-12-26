@@ -1,0 +1,8 @@
+fn wide(x: i64) {}
+
+fn main() {
+    let a: i32 = 1
+    wide(a)
+}
+// error: mismatched types: expected `i64`, found `i32`
+// help: convert it with `as`: `a as i64`

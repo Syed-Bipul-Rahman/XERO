@@ -1,0 +1,5 @@
+fn main() {
+    let s: String = "abc"
+}
+// error: mismatched types: expected `String`, found `&str`
+// help: make an owned `String` from it: `String.from("abc")`

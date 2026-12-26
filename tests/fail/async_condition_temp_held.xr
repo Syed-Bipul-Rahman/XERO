@@ -1,0 +1,21 @@
+// A temporary made in an `if` condition lives to the end of the enclosing
+// block, so the guard here is still held during the `.await`.
+
+import std.sync.{Mutex}
+import std.task
+
+async fn y() -> i32 {
+    task.yield_now().await
+    1
+}
+
+async fn go(m: &Mutex<i32>) -> i32 {
+    if *m.lock().get() > 0 { y().await } else { 0 }
+}
+
+fn main() {
+    let m = Mutex.new(1)
+    let fut = go(&m)
+    let t = spawn move { task.block_on(fut) }
+}
+// error: the future keeps a value of type `MutexGuard<i32>` across an `.await`

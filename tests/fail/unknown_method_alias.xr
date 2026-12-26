@@ -1,0 +1,6 @@
+fn main() {
+    let v: Vec<i32> = Vec.new()
+    println(v.length())
+}
+// error: no method named `length` found for type `Vec<i32>`
+// help: a method with a similar name exists: `len`

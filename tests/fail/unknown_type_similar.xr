@@ -1,0 +1,9 @@
+struct Point {
+    x: i32
+}
+
+fn main() {
+    let p: Pointt = Point { x: 1 }
+}
+// error: cannot find `Pointt` in this scope
+// help: a similar name exists: `Point`

@@ -4,4 +4,5 @@ fn get() -> &i32 {
     &v[0]
 }
 fn main() { println(*get()) }
-// error: `v` does not live long enough: the borrow escapes the block that owns it
+// error: function returns a reference to `v`, which is destroyed when the function returns
+// note: `v` is a local variable of this function

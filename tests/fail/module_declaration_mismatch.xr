@@ -1,0 +1,8 @@
+// A file's `module` declaration must match the path it is imported by.
+import module_decl.helper
+
+fn main() {
+    println(helper.one())
+}
+// error: this file is imported as `module_decl.helper`, but it declares `module wrongname`
+// help: write `module module_decl.helper`, or leave the declaration out

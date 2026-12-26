@@ -55,7 +55,7 @@ impl Describe for bool {
     fn describe(&self) -> &str { "a bool" }
 }
 
-fn show<T>(value: T) where T: Describe + Print {
+fn show<T>(value: T) where T: Describe + Display {
     print(value)
     print(" is ")
     println(value.describe())
@@ -86,7 +86,7 @@ fn main() {
 
     let p = Point { x: 1, y: 2 }.swap()
     println(p.x)
-    let q = Point(1.5, 2.5).swap()
+    let q = Point { x: 1.5, y: 2.5 }.swap()
     println(q.y)
 
     show(42)

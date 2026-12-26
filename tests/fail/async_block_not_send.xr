@@ -1,0 +1,14 @@
+import std.sync
+import std.task
+import std.thread
+
+fn main() {
+    let m = sync.Mutex.new(1)
+    let b = async {
+        let g = m.lock()
+        task.yield_now().await
+        *g.get()
+    }
+    let t = thread.start(move || task.block_on(b))
+}
+// error: the future keeps `g` (type `MutexGuard<i32>`) across an `.await`

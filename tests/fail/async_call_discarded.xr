@@ -1,0 +1,9 @@
+// A future discarded in the middle of a function is an error too.
+async fn work() -> i32 { 1 }
+
+fn main() {
+    work()
+    println("never ran")
+}
+// error: this future is dropped without running
+// error: async_call_discarded.xr:5:5

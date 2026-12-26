@@ -51,6 +51,9 @@ pub struct Codegen<'a> {
     func: Option<&'a Func>,
     /// `async fn` instances by frame id (their locals give the frame layout).
     frames: HashMap<u32, &'a Func>,
+    /// Per frame: the fields of its locals that are moved out one at a
+    /// time (local, field), whose "moved out" flags live in the frame.
+    frame_moves: RefCell<HashMap<u32, Vec<(LocalId, u32)>>>,
     body: String,
     allocas: String,
     tmp: u32,
@@ -61,6 +64,12 @@ pub struct Codegen<'a> {
     /// Debug information (`-g`), and the debug type of each type described.
     dbg: Option<DebugInfo<'a>>,
     dbg_types: HashMap<Ty, u32>,
+    /// Lexical blocks of the current function: of each block (by address),
+    /// of the statement of a block where a shadowing `let` starts a new one,
+    /// and of each local.
+    dbg_blocks: HashMap<usize, u32>,
+    dbg_splits: HashMap<(usize, usize), u32>,
+    dbg_local_scope: HashMap<LocalId, u32>,
     /// The current function returns a memory value through `%sret`.
     sret: bool,
 }
@@ -101,6 +110,9 @@ pub fn generate<'a>(
         field_moved: HashMap::new(),
         dbg: debug.map(|d| DebugInfo::new(d.sm, d.root_file, d.codeview, d.optimized)),
         dbg_types: HashMap::new(),
+        dbg_blocks: HashMap::new(),
+        dbg_splits: HashMap::new(),
+        dbg_local_scope: HashMap::new(),
         glue_queue: Vec::new(),
         intrinsics: BTreeSet::new(),
         externs: prog
@@ -121,6 +133,7 @@ pub fn generate<'a>(
             .collect(),
         layouts: RefCell::new(HashMap::new()),
         func: None,
+        frame_moves: RefCell::new(HashMap::new()),
         frames: prog
             .funcs
             .iter()
@@ -851,6 +864,36 @@ impl<'a> Codegen<'a> {
         self.term("unreachable");
     }
 
+    /// Is byte offset `idx` of the UTF-8 text at `data` (of `len` bytes,
+    /// `idx <= len`) the start of a character or the end? (An i1.)
+    fn char_boundary(&mut self, data: &str, idx: &str, len: &str) -> String {
+        let us = self.usize_ty();
+        let at_end = self.fresh();
+        self.ins(&format!("{at_end} = icmp eq {us} {idx}, {len}"));
+        let slot = self.alloca("i1");
+        self.ins(&format!("store i1 true, ptr {slot}"));
+        let read = self.new_label("cb_read");
+        let done = self.new_label("cb_done");
+        self.term(&format!("br i1 {at_end}, label %{done}, label %{read}"));
+        self.start(&read);
+        let p = self.fresh();
+        self.ins(&format!(
+            "{p} = getelementptr inbounds i8, ptr {data}, {us} {idx}"
+        ));
+        let byte = self.fresh();
+        self.ins(&format!("{byte} = load i8, ptr {p}"));
+        let top = self.fresh();
+        self.ins(&format!("{top} = and i8 {byte}, -64"));
+        let starts = self.fresh();
+        self.ins(&format!("{starts} = icmp ne i8 {top}, -128"));
+        self.ins(&format!("store i1 {starts}, ptr {slot}"));
+        self.br(&done);
+        self.start(&done);
+        let r = self.fresh();
+        self.ins(&format!("{r} = load i1, ptr {slot}"));
+        r
+    }
+
     /// Branch to a trap if `cond` (i1) is false.
     /// Branch to a panic with `msg` if `cond` (i1) is false.
     fn check_msg(&mut self, cond: &str, msg: &str) {
@@ -889,6 +932,12 @@ impl<'a> Codegen<'a> {
     fn function(&mut self, f: &'a Func) {
         self.func = Some(f);
         let sp = self.dbg.as_mut().map(|d| d.subprogram(&f.name, f.span));
+        self.dbg_blocks.clear();
+        self.dbg_splits.clear();
+        self.dbg_local_scope.clear();
+        if let Some(sp) = sp {
+            self.dbg_scopes(f, sp);
+        }
         self.body.clear();
         self.allocas.clear();
         self.field_moved.clear();
@@ -939,6 +988,16 @@ impl<'a> Codegen<'a> {
                     );
                     self.require_glue(&l.ty);
                 }
+            }
+            // fields moved out one at a time: their flags are in the frame too
+            for (l, j) in self.frame_moves(id) {
+                let fi = self.frame_move_index(id, l, j).unwrap();
+                let n = format!("%fm{l}.{j}");
+                let _ = writeln!(
+                    self.allocas,
+                    "  {n} = getelementptr inbounds {ft}, ptr %frame, i32 0, i32 {fi}"
+                );
+                self.field_moved.insert((l, j), n);
             }
         }
         for (i, &p) in f.params.iter().enumerate() {
@@ -1092,14 +1151,16 @@ impl<'a> Codegen<'a> {
             .iter()
             .position(|p| *p as usize == i)
             .map(|k| k + 1);
+        let scope = self.dbg_local_scope.get(&(i as LocalId)).copied();
         let Some(d) = self.dbg.as_mut() else { return };
-        let Some(var) = d.variable(&l.name, l.span, arg, ty) else {
+        let Some(var) = d.variable(&l.name, l.span, arg, ty, scope) else {
             return;
         };
-        let saved = d.span;
+        let saved = (d.span, d.scope);
         d.span = l.span;
+        d.scope = scope;
         let loc = d.loc();
-        d.span = saved;
+        (d.span, d.scope) = saved;
         let Some(loc) = loc else { return };
         self.intrinsics.insert(
             "declare void @llvm.dbg.declare(metadata, metadata, metadata) nounwind readnone".into(),
@@ -1108,6 +1169,78 @@ impl<'a> Codegen<'a> {
             self.allocas,
             "  call void @llvm.dbg.declare(metadata ptr %l{i}, metadata !{var}, metadata !DIExpression()), !dbg !{loc}"
         );
+    }
+
+    /// Lexical blocks for the blocks of `f` (its body is the subprogram
+    /// itself), so that a debugger shows the variable a name means at each
+    /// point: an inner block's `x`, not the outer one it shadows.
+    fn dbg_scopes(&mut self, f: &Func, sp: u32) {
+        fn bind(p: &Pat, scope: u32, out: &mut HashMap<LocalId, u32>) {
+            match p {
+                Pat::Bind(l, _) => {
+                    out.insert(*l, scope);
+                }
+                Pat::Tuple(ps) | Pat::Variant(_, ps) | Pat::Or(ps) => {
+                    ps.iter().for_each(|q| bind(q, scope, out))
+                }
+                Pat::Deref(q) => bind(q, scope, out),
+                _ => {}
+            }
+        }
+        fn walk(cg: &mut Codegen, f: &Func, e: &Expr, scope: u32, body: bool) {
+            match &e.kind {
+                K::Block(b) => {
+                    let key = b as *const xir::Block as usize;
+                    let mut cur = if body || e.span.hi == 0 {
+                        scope
+                    } else {
+                        cg.dbg.as_mut().unwrap().lexical_block(scope, e.span)
+                    };
+                    cg.dbg_blocks.insert(key, cur);
+                    let mut names: HashSet<&str> = HashSet::new();
+                    for (i, st) in b.stmts.iter().enumerate() {
+                        match st {
+                            Stmt::Let(l, v) => {
+                                walk(cg, f, v, cur, false);
+                                let loc = &f.locals[*l as usize];
+                                if !names.insert(loc.name.as_str()) && loc.span.hi > 0 {
+                                    // `let x` again: a new scope for the rest of the block
+                                    cur = cg.dbg.as_mut().unwrap().lexical_block(cur, loc.span);
+                                    cg.dbg_splits.insert((key, i), cur);
+                                }
+                                cg.dbg_local_scope.insert(*l, cur);
+                            }
+                            Stmt::LetPat(p, v) => {
+                                walk(cg, f, v, cur, false);
+                                bind(p, cur, &mut cg.dbg_local_scope);
+                            }
+                            Stmt::Expr(v) => walk(cg, f, v, cur, false),
+                        }
+                    }
+                    if let Some(t) = &b.tail {
+                        walk(cg, f, t, cur, false);
+                    }
+                }
+                K::Match(_, arms) => {
+                    let mut kids = Vec::new();
+                    crate::check::xir_children(e, &mut |c| kids.push(c));
+                    for a in arms {
+                        bind(&a.pat, scope, &mut cg.dbg_local_scope);
+                    }
+                    for k in kids {
+                        walk(cg, f, k, scope, false);
+                    }
+                }
+                _ => {
+                    let mut kids = Vec::new();
+                    crate::check::xir_children(e, &mut |c| kids.push(c));
+                    for k in kids {
+                        walk(cg, f, k, scope, false);
+                    }
+                }
+            }
+        }
+        walk(self, f, &f.body, sp, true);
     }
 
     /// The debug description of `t` (made once per type).
@@ -1201,6 +1334,9 @@ impl<'a> Codegen<'a> {
                 let els: Vec<String> = els.iter().map(|e| format!("!{e}")).collect();
                 format!("distinct !DICompositeType(tag: DW_TAG_enumeration_type, name: \"{name}\", baseType: !{tag}, size: {bits}, align: {abits}, elements: !{{{}}})", els.join(", "))
             }
+            Ty::Adt(id, args) if self.ck.adts[*id as usize].is_enum() => {
+                self.dbg_enum(t, n, *id, &args.clone(), &name, bits, abits)
+            }
             Ty::Adt(id, _) if !self.ck.adts[*id as usize].is_enum() => {
                 let names = self.ck.adts[*id as usize].field_names();
                 let fields = self.ck.fields_of(t).unwrap_or_default();
@@ -1230,6 +1366,141 @@ impl<'a> Codegen<'a> {
         };
         self.dbg.as_mut().unwrap().define(n, body);
         n
+    }
+
+    /// An enum with data, as DWARF describes a tagged union (and rustc
+    /// emits Rust's enums): a variant part whose discriminator is the tag,
+    /// with one member per variant, a struct of that variant's fields, so a
+    /// debugger shows the active variant and its fields by name. An enum
+    /// stored as a pointer (`Option<&T>`) has the pointer as discriminator:
+    /// null is the fieldless variant, anything else the other one.
+    #[allow(clippy::too_many_arguments)]
+    fn dbg_enum(
+        &mut self,
+        t: &Ty,
+        n: u32,
+        id: u32,
+        args: &[Ty],
+        name: &str,
+        bits: u64,
+        abits: u64,
+    ) -> String {
+        let a = &self.ck.adts[id as usize];
+        let vnames = a.variant_names();
+        let discs = a.discriminants.clone();
+        let variants = self.ck.enum_variants(id, args);
+        let niche = self.niche(t);
+        // the discriminator and where the fields start
+        let (disc_bits, disc_ty, payload_off) = match &niche {
+            Some(_) => (self.ptr_bits as u64, None, 0u64),
+            None => {
+                let (tag, payload) = self.enum_layout(t);
+                let tb: u64 = tag[1..].parse().unwrap();
+                let unit = payload
+                    .map(|(_, u)| u[1..].parse::<u64>().unwrap() / 8)
+                    .unwrap_or(1);
+                (tb, Some(tag), (tb / 8).div_ceil(unit) * unit)
+            }
+        };
+        let dt = self.dbg_type(&Ty::Int(match disc_bits {
+            8 => IntTy::I8,
+            16 => IntTy::I16,
+            32 => IntTy::I32,
+            _ => IntTy::U64,
+        }));
+        // the tag shows the variant's name
+        let dt = if niche.is_none() {
+            let d = self.dbg.as_mut().unwrap();
+            let els: Vec<String> = vnames
+                .iter()
+                .zip(&discs)
+                .map(|(vn, v)| {
+                    format!(
+                        "!{}",
+                        d.node(format!("!DIEnumerator(name: \"{}\", value: {v})", esc(vn)))
+                    )
+                })
+                .collect();
+            d.node(format!(
+                "!DICompositeType(tag: DW_TAG_enumeration_type, name: \"{name}.tag\", baseType: !{dt}, size: {disc_bits}, align: {disc_bits}, elements: !{{{}}})",
+                els.join(", ")
+            ))
+        } else {
+            dt
+        };
+        let d = self.dbg.as_mut().unwrap();
+        let discr = d.node(format!(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"tag\", scope: !{n}, baseType: !{dt}, size: {disc_bits}, offset: 0, flags: DIFlagArtificial)"
+        ));
+        let vp = d.reserve();
+        let mut members = Vec::new();
+        for (vi, fields) in variants.iter().enumerate() {
+            let vn = vnames.get(vi).cloned().unwrap_or_default();
+            let vs = self.dbg.as_mut().unwrap().reserve();
+            // the fields, at their offsets in the whole enum
+            let mut off = payload_off;
+            let mut els = Vec::new();
+            for (fi, ft) in fields.iter().enumerate() {
+                let (fs, fa) = self.layout(ft);
+                off = off.div_ceil(fa.max(1)) * fa.max(1);
+                let base = self.dbg_type(ft);
+                let m = self.dbg.as_mut().unwrap().node(format!(
+                    "!DIDerivedType(tag: DW_TAG_member, name: \"__{fi}\", scope: !{vs}, baseType: !{base}, size: {}, offset: {})",
+                    fs * 8,
+                    off * 8
+                ));
+                els.push(format!("!{m}"));
+                off += fs;
+            }
+            let d = self.dbg.as_mut().unwrap();
+            d.define(
+                vs,
+                format!(
+                    "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", scope: !{n}, size: {bits}, align: {abits}, elements: !{{{}}})",
+                    esc(&vn),
+                    els.join(", ")
+                ),
+            );
+            let value = match (&niche, &disc_ty) {
+                _ if d.codeview() => String::new(),
+                (Some((empty, _, _)), _) if *empty as usize == vi => {
+                    ", extraData: i64 0".to_string()
+                }
+                (Some(_), _) => String::new(),
+                (None, Some(tag)) => format!(", extraData: {tag} {}", discs[vi]),
+                (None, None) => String::new(),
+            };
+            members.push(format!(
+                "!{}",
+                d.node(format!(
+                    "!DIDerivedType(tag: DW_TAG_member, name: \"{}\", scope: !{vp}, baseType: !{vs}, size: {bits}, align: {abits}, offset: 0{value})",
+                    esc(&vn)
+                ))
+            ));
+        }
+        let d = self.dbg.as_mut().unwrap();
+        if d.codeview() {
+            // CodeView has no variant parts: the tag, and a union of the variants
+            d.define(
+                vp,
+                format!(
+                    "distinct !DICompositeType(tag: DW_TAG_union_type, scope: !{n}, size: {bits}, align: {abits}, elements: !{{{}}})",
+                    members.join(", ")
+                ),
+            );
+            let u = d.node(format!(
+                "!DIDerivedType(tag: DW_TAG_member, name: \"variants\", scope: !{n}, baseType: !{vp}, size: {bits}, offset: 0)"
+            ));
+            return format!("distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {bits}, align: {abits}, elements: !{{!{discr}, !{u}}})");
+        }
+        d.define(
+            vp,
+            format!(
+                "distinct !DICompositeType(tag: DW_TAG_variant_part, scope: !{n}, size: {bits}, align: {abits}, elements: !{{{}}}, discriminator: !{discr})",
+                members.join(", ")
+            ),
+        );
+        format!("distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {bits}, align: {abits}, elements: !{{!{vp}}})")
     }
 
     /// Member nodes of a struct or tuple (C layout), as `!a, !b, ...`.
@@ -1275,7 +1546,55 @@ impl<'a> Codegen<'a> {
                 ts.push(Ty::Bool);
             }
         }
+        for _ in self.frame_moves(id) {
+            ts.push(Ty::Bool);
+        }
         Ty::Tuple(ts)
+    }
+
+    /// The fields that frame `id`'s function moves out of its locals one at
+    /// a time (as `partial_local` allows), in a fixed order.
+    fn frame_moves(&self, id: u32) -> Vec<(LocalId, u32)> {
+        if let Some(v) = self.frame_moves.borrow().get(&id) {
+            return v.clone();
+        }
+        let Some(f) = self.frames.get(&id).copied() else {
+            return Vec::new();
+        };
+        fn walk(e: &Expr, out: &mut Vec<(LocalId, u32)>) {
+            if let K::Use(p, UseKind::Move) = &e.kind {
+                let mut p = p;
+                let mut first = None;
+                while let Place::Field(b, i) = p {
+                    first = Some(*i);
+                    p = b;
+                }
+                if let (Place::Local(l), Some(i)) = (p, first) {
+                    if !out.contains(&(*l, i)) {
+                        out.push((*l, i));
+                    }
+                }
+            }
+            crate::check::xir_children(e, &mut |c| walk(c, out));
+        }
+        let mut all = Vec::new();
+        walk(&f.body, &mut all);
+        let mut v: Vec<(LocalId, u32)> = all
+            .into_iter()
+            .filter(|(l, _)| self.ck.partial_move_ok(&f.locals[*l as usize].ty))
+            .collect();
+        v.sort();
+        self.frame_moves.borrow_mut().insert(id, v.clone());
+        v
+    }
+
+    /// Field index of the "moved out" flag of field `i` of local `l` in
+    /// frame `id`.
+    fn frame_move_index(&self, id: u32, l: LocalId, i: u32) -> Option<usize> {
+        let f = self.frames.get(&id)?;
+        let k = self.frame_moves(id).iter().position(|x| *x == (l, i))?;
+        let flags = f.locals.iter().filter(|x| self.needs_drop(&x.ty)).count();
+        Some(1 + f.locals.len() + flags + k)
     }
 
     /// Field index of local `l`'s drop flag in frame `id`.
@@ -1344,8 +1663,14 @@ impl<'a> Codegen<'a> {
     fn partial_local(&self, p: &Place) -> Option<LocalId> {
         let Place::Local(l) = p else { return None };
         let f = self.func?;
-        if f.async_frame.is_some() || !self.ck.partial_move_ok(&self.local_ty(*l)) {
+        if !self.ck.partial_move_ok(&self.local_ty(*l)) {
             return None;
+        }
+        // in an async fn, only the fields whose flags the frame has
+        if let Some((id, _)) = f.async_frame {
+            if !self.frame_moves(id).iter().any(|(x, _)| x == l) {
+                return None;
+            }
         }
         Some(*l)
     }
@@ -1532,7 +1857,48 @@ impl<'a> Codegen<'a> {
                             i + 1
                         ));
                         let lt = l.ty.clone();
-                        self.drop_at(&lp, &lt);
+                        let moved: Vec<(u32, usize)> = self
+                            .frame_moves(id)
+                            .iter()
+                            .filter(|(x, _)| *x as usize == i)
+                            .map(|&(x, j)| (j, self.frame_move_index(id, x, j).unwrap()))
+                            .collect();
+                        if moved.is_empty() {
+                            self.drop_at(&lp, &lt);
+                        } else {
+                            // some fields were moved out: drop the others
+                            let sty = self.llty(&lt);
+                            let fields = self.ck.fields_of(&lt).unwrap_or_default();
+                            for (j, fty) in fields.iter().enumerate() {
+                                if !self.needs_drop(fty) {
+                                    continue;
+                                }
+                                let fp = self.fresh();
+                                self.ins(&format!(
+                                    "{fp} = getelementptr inbounds {sty}, ptr {lp}, i32 0, i32 {j}"
+                                ));
+                                match moved.iter().find(|(x, _)| *x == j as u32) {
+                                    Some(&(_, mi)) => {
+                                        let mp = self.fresh();
+                                        self.ins(&format!(
+                                            "{mp} = getelementptr inbounds {ft}, ptr %p, i32 0, i32 {mi}"
+                                        ));
+                                        let m = self.fresh();
+                                        self.ins(&format!("{m} = load i1, ptr {mp}"));
+                                        let dropf = self.new_label("dropfield");
+                                        let skip = self.new_label("keptfield");
+                                        self.term(&format!(
+                                            "br i1 {m}, label %{skip}, label %{dropf}"
+                                        ));
+                                        self.start(&dropf);
+                                        self.drop_at(&fp, fty);
+                                        self.br(&skip);
+                                        self.start(&skip);
+                                    }
+                                    None => self.drop_at(&fp, fty),
+                                }
+                            }
+                        }
                         self.br(&no);
                         self.start(&no);
                     }
@@ -1741,6 +2107,17 @@ impl<'a> Codegen<'a> {
                 let ok = self.fresh();
                 self.ins(&format!("{ok} = and i1 {a}, {c}"));
                 self.check_msg(&ok, "slice range out of bounds");
+                if bt == Ty::Str {
+                    // a `&str` stays UTF-8: both ends on character boundaries
+                    let a = self.char_boundary(&data, &lo, &len);
+                    let b = self.char_boundary(&data, &hi, &len);
+                    let ok = self.fresh();
+                    self.ins(&format!("{ok} = and i1 {a}, {b}"));
+                    self.check_msg(
+                        &ok,
+                        "string slice range is not on a character boundary (inside a multi-byte UTF-8 character)",
+                    );
+                }
                 let ptr = self.fresh();
                 self.ins(&format!(
                     "{ptr} = getelementptr inbounds {elem}, ptr {data}, {us} {lo}"
@@ -2014,6 +2391,14 @@ impl<'a> Codegen<'a> {
                 self.ins(&format!("store i1 {live}, ptr {fp}"));
             }
         }
+        for (l, j) in self.frame_moves(id) {
+            let fi = self.frame_move_index(id, l, j).unwrap();
+            let fp = self.fresh();
+            self.ins(&format!(
+                "{fp} = getelementptr inbounds {ft}, ptr {dst}, i32 0, i32 {fi}"
+            ));
+            self.ins(&format!("store i1 false, ptr {fp}"));
+        }
     }
 
     fn expr_inner(&mut self, e: &Expr) -> String {
@@ -2215,6 +2600,26 @@ impl<'a> Codegen<'a> {
                         self.drop_local(*l);
                     }
                     self.local_ptr(*l)
+                } else if let Some((l, i)) = match p {
+                    Place::Field(b, i) => self.partial_local(b).map(|l| (l, *i)),
+                    _ => None,
+                } {
+                    // the field may have been moved out: drop the old value
+                    // only if it is still there, and mark it there again
+                    let ptr = self.thin(p);
+                    if self.needs_drop(&ty) {
+                        let flag = self.field_flag(l, i);
+                        let m = self.fresh();
+                        self.ins(&format!("{m} = load i1, ptr {flag}"));
+                        let dropf = self.new_label("dropold");
+                        let skip = self.new_label("reinit");
+                        self.term(&format!("br i1 {m}, label %{skip}, label %{dropf}"));
+                        self.start(&dropf);
+                        self.drop_at(&ptr, &ty);
+                        self.start(&skip);
+                        self.ins(&format!("store i1 false, ptr {flag}"));
+                    }
+                    ptr
                 } else {
                     let ptr = self.thin(p);
                     if self.needs_drop(&ty) {
@@ -2575,7 +2980,15 @@ impl<'a> Codegen<'a> {
         dst: Option<&str>,
     ) -> String {
         self.scopes.push(b.scope.clone());
-        for s in &b.stmts {
+        let key = b as *const xir::Block as usize;
+        let saved_scope = self.dbg.as_ref().map(|d| d.scope);
+        if let (Some(d), Some(&sc)) = (self.dbg.as_mut(), self.dbg_blocks.get(&key)) {
+            d.scope = Some(sc);
+        }
+        for (i, s) in b.stmts.iter().enumerate() {
+            if let (Some(d), Some(&sc)) = (self.dbg.as_mut(), self.dbg_splits.get(&(key, i))) {
+                d.scope = Some(sc);
+            }
             // a statement's instructions (the store of a `let` too) are on its line
             match s {
                 Stmt::Let(_, v) | Stmt::LetPat(_, v) | Stmt::Expr(v) => self.at(v.span),
@@ -2644,6 +3057,9 @@ impl<'a> Codegen<'a> {
             self.exit_scopes(depth);
         }
         self.scopes.pop();
+        if let (Some(d), Some(s)) = (self.dbg.as_mut(), saved_scope) {
+            d.scope = s;
+        }
         v
     }
 

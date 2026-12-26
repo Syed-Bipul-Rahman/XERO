@@ -1,0 +1,149 @@
+// The right side of `&&` and `||` runs only when needed, also when it can
+// exit early or suspend; and a mutable borrow of an indexed receiver stays
+// two-phase when an argument can exit early.
+
+import std.io
+import std.io.{Error}
+import std.task
+
+fn side(tag: &str, v: bool) -> bool {
+    println("eval {}", tag)
+    v
+}
+
+fn f(k: i32) -> i32 {
+    if side("a", k > 0) && return 10 {
+        return 1
+    }
+    if side("b", k > 1) || return 20 {
+        return 2
+    }
+    3
+}
+
+fn g(k: i32) -> i32 {
+    let mut i = 0
+    loop {
+        i += 1
+        let stop = side("c", i >= k) && { break }
+        if i > 5 {
+            return -1
+        }
+    }
+    i
+}
+
+fn check(k: i32) -> Result<i32, Error> {
+    let ok = k > 0 || throw io.error_from(22)
+    Ok(k)
+}
+
+fn first_neg(v: &Vec<i32>) -> i32 {
+    for x in v.iter() {
+        let _ = *x >= 0 || { return *x }
+    }
+    0
+}
+
+fn opt(o: Option<i32>, k: i32) -> Option<i32> {
+    let v = k < 0 || {
+        let a = try o
+        a > 0
+    }
+    Some(if v { 1 } else { 2 })
+}
+
+async fn aside(tag: &str, v: bool) -> bool {
+    println("eval {}", tag)
+    v
+}
+
+async fn lazy() -> i32 {
+    let a = side("left-false", false) && aside("right1", true).await
+    let b = side("left-true", true) || aside("right2", true).await
+    if a || b { 1 } else { 0 }
+}
+
+fn num(n: usize) -> Result<usize, Error> {
+    if n < 100 {
+        Ok(n)
+    } else {
+        Err(io.error_from(2))
+    }
+}
+
+struct H {
+    items: Vec<Vec<usize>>
+    n: usize
+}
+
+impl H {
+    fn calc(&self) -> Result<usize, Error> {
+        num(self.n)
+    }
+
+    fn add(&mut self, i: usize) -> Result<(), Error> {
+        self.items[i].push(try num(self.items.len()))
+        self.items[i + 1].push(try num(self.items.len()))
+        self.items[i].push(try self.calc())
+        Ok(())
+    }
+}
+
+fn pushes(v: &mut Vec<usize>, w: &mut Vec<Vec<usize>>, i: usize) -> Result<(), Error> {
+    v.push(try num(v.len()))
+    w[i].push(try num(w.len()))
+    Ok(())
+}
+
+async fn ident(x: usize) -> usize {
+    x
+}
+
+async fn apush(w: &mut Vec<Vec<usize>>, i: usize) -> usize {
+    w[i + 1].push(ident(w.len()).await)
+    w[1].len()
+}
+
+fn main() {
+    println("{} {} {}", f(0), f(1), f(2))
+    println("{}", g(3))
+    println("{}", check(5).is_ok())
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    v.push(-3)
+    v.push(4)
+    println("{}", first_neg(&v))
+    println("{}", opt(None, -1).is_some())
+    println("{}", task.block_on(lazy()))
+    let mut h = H { items: Vec.new(), n: 3 }
+    h.items.push(Vec.new())
+    h.items.push(Vec.new())
+    println("{} {} {}", h.add(0).is_ok(), h.items[0].len(), h.items[1].len())
+    let mut u: Vec<usize> = Vec.new()
+    let mut w: Vec<Vec<usize>> = Vec.new()
+    w.push(Vec.new())
+    w.push(Vec.new())
+    println("{} {} {}", pushes(&mut u, &mut w, 0).is_ok(), u.len(), w[0].len())
+    println("{}", task.block_on(apush(&mut w, 0)))
+}
+
+// output:
+// eval a
+// eval b
+// eval a
+// eval a
+// 20 10 10
+// eval c
+// eval c
+// eval c
+// 3
+// true
+// -3
+// true
+// eval left-false
+// eval left-true
+// 1
+// true 2 1
+// true 1 1
+// 1

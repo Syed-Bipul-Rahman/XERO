@@ -1,0 +1,15 @@
+struct Counter {
+    n: i32
+}
+
+impl Counter {
+    fn add(&mut self, k: i32) {
+        self.n += k
+    }
+}
+
+fn main() {
+    let mut c = Counter { n: 0 }
+    c.add(1, 2)
+}
+// error: method `add` takes 1 argument, but 2 were given

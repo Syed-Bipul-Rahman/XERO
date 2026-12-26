@@ -1,0 +1,12 @@
+struct Point {
+    x: i32
+    y: i32
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    println(p.z)
+    println(p.yy)
+}
+// error: struct `Point` has no field `z`
+// help: the fields of `Point` are `x`, `y`

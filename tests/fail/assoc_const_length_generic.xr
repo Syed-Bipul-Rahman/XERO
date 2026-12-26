@@ -1,0 +1,12 @@
+trait HasN {
+    const N: usize
+}
+
+struct A {}
+
+impl HasN for A { const N: usize = 5 }
+
+fn f<T: HasN>() -> [u8; T.N] { [0; T.N] }
+
+fn main() { println(f<A>().len()) }
+// error: `T.N` depends on a generic parameter, so it is not known here (an array length in a generic signature must be a constant)

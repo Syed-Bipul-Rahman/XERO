@@ -1,0 +1,11 @@
+fn consume(v: Vec<i32>) {}
+
+fn main() {
+    let v: Vec<i32> = Vec.new()
+    consume(v)
+    println(v.len())
+}
+// error: use of moved value `v`
+// note: value moved here
+// note: `v` has type `Vec<i32>`, which is moved rather than copied
+// help: to keep using `v`, borrow it where it is moved (`&v`), if that accepts a reference, or move a copy: `v.clone()`

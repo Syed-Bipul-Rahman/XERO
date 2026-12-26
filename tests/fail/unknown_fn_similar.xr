@@ -1,0 +1,7 @@
+fn compute() -> i32 { 1 }
+
+fn main() {
+    println(compte())
+}
+// error: cannot find function `compte` in this scope
+// help: a similar name exists: `compute`

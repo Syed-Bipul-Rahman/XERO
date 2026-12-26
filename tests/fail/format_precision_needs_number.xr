@@ -1,0 +1,5 @@
+fn main() {
+    println("{:.2}", "text")
+}
+// error: a precision (`{:.2}`) is for numbers, but this argument is `&str`
+// error: format_precision_needs_number.xr:2:5

@@ -1,0 +1,8 @@
+fn main() {
+    let a = 5
+    let c = a
+        - 2
+    println(c)
+}
+// error: the result of this `-` is never used, so this statement does nothing
+// error: a line that starts with `-` is a new statement; to continue the previous line, end that line with the operator instead

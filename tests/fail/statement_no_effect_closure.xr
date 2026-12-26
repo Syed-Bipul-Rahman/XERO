@@ -1,0 +1,9 @@
+fn main() {
+    let p = true
+    let q = false
+    let d = p
+        || q
+    println(d)
+}
+// error: this closure is never used, so this statement does nothing
+// error: a line that starts with `||` is a new statement

@@ -1,0 +1,5 @@
+private fn f() {}
+
+fn main() {}
+// error: `private` was removed: items are private unless marked `pub`
+// error: remove `private`

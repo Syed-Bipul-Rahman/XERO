@@ -137,6 +137,11 @@ impl<T> Vec<T> {
         self.as_slice().iter()
     }
 
+    /// Is an element equal to `x`?
+    pub fn contains(&self, x: &T) -> bool {
+        self.as_slice().contains(x)
+    }
+
     /// Iterate by mutable reference (what `for x in &mut v` does).
     pub fn iter_mut(&mut self) -> SliceIterMut<T> {
         self.as_mut_slice().iter_mut()

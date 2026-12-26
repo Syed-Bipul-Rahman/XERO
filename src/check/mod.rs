@@ -12,13 +12,22 @@ mod expr;
 mod format;
 mod pat;
 pub mod record;
+mod spill;
+mod suggest;
+mod suspend;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{self, FnDecl, GenericParam, Ident, ItemKind, SelfKind, TypeExpr, TypeKind, Vis};
 use crate::diag::{Diagnostic, Result, Span};
-use crate::types::{match_template, AdtId, FloatTy, IntTy, Ty, TyFmt};
+use crate::types::{match_template, AdtId, DynBase, DynTy, FloatTy, IntTy, Ty, TyFmt};
 use crate::xir;
+
+/// The most nodes a type argument of a function instance may have: more only
+/// comes from runaway instantiation (`f((x, x))` in `f<T>`).
+const MAX_TYPE_SIZE: usize = 5000;
+/// The deepest nesting of such a type argument (real types stay far below).
+const MAX_TYPE_DEPTH: usize = 400;
 
 pub use consteval::ConstValue;
 
@@ -126,6 +135,8 @@ pub struct ModuleDef {
     pub file: u32,
     pub scope: HashMap<String, Binding>,
     pub is_std: bool,
+    /// The modules this one imports (for extension methods).
+    pub imports: Vec<ModId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +280,9 @@ pub struct FrameDef {
     pub name: String,
     pub output: Ty,
     pub params: Vec<Ty>,
+    /// What the future keeps across its `.await`s (name, type), once its
+    /// body has been checked: decides whether it is `Send` and `Sync`.
+    pub held: Option<Vec<(String, Ty)>>,
 }
 
 /// A vtable: drop glue, then the trait's methods, for one concrete type.
@@ -315,6 +329,9 @@ pub struct Checker {
     pub prelude: Option<ModId>,
     pub target: Target,
     pub diags: Vec<Diagnostic>,
+    /// The text of each source file (by `Span::file`), for quoting code in
+    /// suggestions; may be empty.
+    pub sources: Vec<String>,
 
     instances: HashMap<FnKey, String>,
     /// Run-time checks report failures with `panic` (not on bare metal or
@@ -325,6 +342,8 @@ pub struct Checker {
     /// `Send`/`Sync` answers, and the questions being answered (for cycles).
     auto_cache: HashMap<(Ty, bool), bool>,
     auto_stack: Vec<(Ty, bool)>,
+    /// Associated constants being evaluated at compile time (`[u8; Self.N]`).
+    const_stack: Vec<(FnId, Ty)>,
     /// The symbol of the prelude's `panic`, for run-time checks that fail.
     pub panic_fn: Option<String>,
     queue: VecDeque<(FnKey, String)>,
@@ -343,6 +362,8 @@ pub struct Checker {
     /// Return types of `-> impl Trait` instances, found by checking them early.
     pub opaque: HashMap<FnKey, Ty>,
     opaque_busy: HashSet<FnKey>,
+    /// Frames whose bodies are being checked (their `held` is not known yet).
+    pub frame_busy: HashSet<u32>,
     /// Instances checked early (for `impl Trait`); `None` if checking failed.
     prechecked: HashMap<FnKey, Option<(xir::Func, Vec<xir::Func>)>>,
     /// Closure types, indexed by `Ty::Closure(id)`.
@@ -397,12 +418,14 @@ impl Checker {
             consts: Vec::new(),
             statics: Vec::new(),
             prelude: None,
+            sources: Vec::new(),
             target,
             diags: Vec::new(),
             instances: HashMap::new(),
             panic_fn: None,
             auto_cache: HashMap::new(),
             auto_stack: Vec::new(),
+            const_stack: Vec::new(),
             overflow_checks: false,
             panic_on_checks: true,
             queue: VecDeque::new(),
@@ -418,6 +441,7 @@ impl Checker {
             vtable_index: HashMap::new(),
             opaque: HashMap::new(),
             opaque_busy: HashSet::new(),
+            frame_busy: HashSet::new(),
             prechecked: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
@@ -452,6 +476,7 @@ impl Checker {
                 file: pm.ast.file,
                 scope: HashMap::new(),
                 is_std: pm.is_std,
+                imports: Vec::new(),
             });
             for item in pm.ast.items {
                 self.collect_item(mid, item, &mut impl_decls, &mut imports);
@@ -460,11 +485,13 @@ impl Checker {
         for (mid, vis, imp, span) in imports {
             self.resolve_import(mid, vis, &imp, span);
         }
-        self.resolve_adts();
+        // impls first: a field's array length may name an associated
+        // constant (`[u8; Buf.SIZE]`)
         self.resolve_traits();
         for (mid, decl) in impl_decls {
             self.collect_impl(mid, decl);
         }
+        self.resolve_adts();
         self.validate_impls();
         self.record_scopes();
         if !self.diags.is_empty() {
@@ -771,6 +798,9 @@ impl Checker {
             self.error(Diagnostic::new(span, format!("module `{full}` not found")));
             return;
         };
+        if !self.modules[mid as usize].imports.contains(&target) {
+            self.modules[mid as usize].imports.push(target);
+        }
         if let Some(last) = imp.path.last() {
             self.record_def(last.span, Def::Module(target));
         }
@@ -839,12 +869,18 @@ impl Checker {
 
     /// Look up a name visible in module `mid`: own scope, then the prelude.
     pub fn lookup(&self, mid: ModId, name: &str) -> Option<Def> {
+        // a helper named by compiler-generated code
+        if let Some(n) = name.strip_prefix('#') {
+            let p = self.prelude?;
+            return self.modules[p as usize].scope.get(n).map(|b| b.def);
+        }
         if let Some(b) = self.modules[mid as usize].scope.get(name) {
             return Some(b.def);
         }
         if let Some(p) = self.prelude {
             if let Some(b) = self.modules[p as usize].scope.get(name) {
-                if b.vis == Vis::Pub && !b.imported {
+                let hidden = is_internal_name(name) && !self.modules[mid as usize].is_std;
+                if b.vis == Vis::Pub && !b.imported && !hidden {
                     return Some(b.def);
                 }
             }
@@ -867,7 +903,14 @@ impl Checker {
 
     /// Look up `name` inside module `target` from module `from` (respecting `pub`).
     pub fn lookup_in(&self, from: ModId, target: ModId, name: &str, span: Span) -> Result<Def> {
-        match self.modules[target as usize].scope.get(name) {
+        let hidden = Some(target) == self.prelude
+            && is_internal_name(name)
+            && !self.modules[from as usize].is_std;
+        match self.modules[target as usize]
+            .scope
+            .get(name)
+            .filter(|_| !hidden)
+        {
             Some(b) if b.vis == Vis::Pub && !b.imported || from == target => Ok(b.def),
             Some(_) => Err(Diagnostic::new(
                 span,
@@ -979,6 +1022,108 @@ impl Checker {
                 let name = self.adts[id].name.clone();
                 self.error(Diagnostic::new(span, format!("recursive type `{name}` has infinite size; use a raw pointer for indirection")));
             }
+        }
+        self.check_expansive_adts();
+    }
+
+    /// Reject polymorphic recursion in type definitions, such as
+    /// `struct L<T> { next: Option<Box<L<(T, T)>>> }`: `L<i32>` would contain
+    /// `L<(i32, i32)>`, which contains `L<((i32, i32), (i32, i32))>`, and so
+    /// on, so a program using it would never finish instantiating its types
+    /// (drop glue, `Send` checks). The graph has a node per generic parameter
+    /// of each type; a field of `D` mentioning `C<.., A, ..>` adds an edge from
+    /// each parameter `P` of `D` in `A` to that parameter of `C`, an expanding
+    /// edge unless `A` is just `P`. A cycle through an expanding edge means
+    /// infinitely many instances.
+    fn check_expansive_adts(&mut self) {
+        fn walk(t: &Ty, out: &mut Vec<(AdtId, usize, u32, bool)>) {
+            match t {
+                Ty::Adt(c, args) => {
+                    for (j, a) in args.iter().enumerate() {
+                        let mut ps = Vec::new();
+                        a.params(&mut ps);
+                        for p in ps {
+                            out.push((*c, j, p, *a != Ty::Param(p)));
+                        }
+                        walk(a, out);
+                    }
+                }
+                Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => walk(t, out),
+                Ty::Tuple(ts) => ts.iter().for_each(|t| walk(t, out)),
+                Ty::FnPtr(ps, r) => {
+                    ps.iter().for_each(|t| walk(t, out));
+                    walk(r, out);
+                }
+                _ => {}
+            }
+        }
+        // node: (adt, parameter); edges: node -> (node, expanding, field span)
+        type Node = (AdtId, usize);
+        let mut edges: HashMap<Node, Vec<(Node, bool, Span)>> = HashMap::new();
+        for (id, a) in self.adts.iter().enumerate() {
+            if a.generics.is_empty() {
+                continue;
+            }
+            let spans: Vec<Span> = match &a.kind {
+                AdtKind::Struct(fs) => fs.iter().map(|f| f.ty.span).collect(),
+                AdtKind::Enum(vs) => vs
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|t| t.span))
+                    .collect(),
+            };
+            for (f, span) in a
+                .fields
+                .iter()
+                .chain(a.variants.iter().flatten())
+                .zip(spans)
+            {
+                let mut out = Vec::new();
+                walk(f, &mut out);
+                for (c, j, p, expanding) in out {
+                    edges.entry((id as AdtId, p as usize)).or_default().push((
+                        (c, j),
+                        expanding,
+                        span,
+                    ));
+                }
+            }
+        }
+        let reaches = |from: (AdtId, usize), to: (AdtId, usize)| {
+            let mut seen = HashSet::new();
+            let mut work = vec![from];
+            while let Some(n) = work.pop() {
+                if n == to {
+                    return true;
+                }
+                if seen.insert(n) {
+                    if let Some(es) = edges.get(&n) {
+                        work.extend(es.iter().map(|e| e.0));
+                    }
+                }
+            }
+            false
+        };
+        let mut errs = Vec::new();
+        let mut reported = HashSet::new();
+        let mut nodes: Vec<_> = edges.keys().copied().collect();
+        nodes.sort();
+        for from in nodes {
+            for &(to, expanding, span) in &edges[&from] {
+                if expanding && reaches(to, from) && reported.insert(from.0) {
+                    let a = &self.adts[from.0 as usize];
+                    let p = &a.generics[from.1].name.name;
+                    errs.push(Diagnostic::new(
+                        span,
+                        format!(
+                            "recursive type `{}` would need infinitely many instances: it contains itself with `{p}` wrapped in a larger type; recurse with the same type parameters",
+                            a.name
+                        ),
+                    ));
+                }
+            }
+        }
+        for e in errs {
+            self.error(e);
         }
     }
 
@@ -1103,6 +1248,39 @@ impl Checker {
         Ok((tid, out))
     }
 
+    /// Help for a missing `impl Trait for T`: what to write, with the
+    /// trait's required methods, when `T` is the user's own type.
+    pub fn impl_help(&self, d: Diagnostic, t: &Ty, tid: TraitId) -> Diagnostic {
+        let tr = &self.traits[tid as usize];
+        let tys = self.ty_str(t);
+        if tr.name == "Copy" {
+            return d.help(format!(
+                "`{tys}` is moved, not copied; declare it `copy struct` or `copy enum` if all its fields are copy types"
+            ));
+        }
+        let own = match t {
+            Ty::Adt(id, _) => !self.modules[self.adts[*id as usize].module as usize].is_std,
+            _ => false,
+        };
+        if !own {
+            return d;
+        }
+        let required: Vec<String> = tr
+            .decl
+            .methods
+            .iter()
+            .filter(|m| m.body.is_none())
+            .filter_map(|m| self.snippet(Span::new(m.span.file, m.span.lo, m.span.hi)))
+            .map(|sig| format!("{} {{ ... }}", sig.trim()))
+            .collect();
+        let body = if required.is_empty() {
+            "{ ... }".to_string()
+        } else {
+            format!("{{ {} }}", required.join(" "))
+        };
+        d.help(format!("implement it: `impl {} for {tys} {body}`", tr.name))
+    }
+
     /// `Trait<A, B>` for messages.
     pub fn trait_str(&self, tid: TraitId, args: &[Ty]) -> String {
         let name = self.traits[tid as usize].name.clone();
@@ -1117,10 +1295,19 @@ impl Checker {
     fn resolve_path_def(&self, path: &[Ident], module: ModId) -> Result<Def> {
         let first = &path[0];
         let mut def = self.lookup(module, &first.name).ok_or_else(|| {
-            Diagnostic::new(
+            let d = Diagnostic::new(
                 first.span,
                 format!("cannot find `{}` in this scope", first.name),
-            )
+            );
+            let kind = if path.len() > 1 {
+                suggest::StdKind::Value
+            } else {
+                suggest::StdKind::Type
+            };
+            match self.unknown_name_help(&first.name, kind, &[], module) {
+                Some(h) => d.help(h),
+                None => d,
+            }
         })?;
         self.record_def(first.span, def);
         for seg in &path[1..] {
@@ -1284,6 +1471,76 @@ impl Checker {
         });
     }
 
+    /// Can code in module `from` use the methods of inherent impl `iid`? An
+    /// extension (an impl outside the module of the type it is for, or a
+    /// user module's impl of a built-in type) is visible only in its own
+    /// module and in the modules that import it. The standard library's
+    /// impls are visible everywhere.
+    pub fn impl_visible(&self, iid: usize, from: ModId) -> bool {
+        let im = &self.impls[iid];
+        let m = im.module;
+        if im.trait_id.is_some() || self.modules[m as usize].is_std || m == from {
+            return true;
+        }
+        if let Ty::Adt(id, _) = &im.self_ty {
+            if self.adts[*id as usize].module == m {
+                return true;
+            }
+        }
+        self.modules[from as usize].imports.contains(&m)
+    }
+
+    /// Two inherent impls (in any modules) for types that overlap must not
+    /// define a method of the same name: both would be `Type.name`.
+    fn check_duplicate_methods(&mut self, iid: usize) {
+        for other in 0..iid {
+            if self.impls[other].trait_id.is_some()
+                || !templates_unify(
+                    std::slice::from_ref(&self.impls[other].self_ty),
+                    std::slice::from_ref(&self.impls[iid].self_ty),
+                )
+            {
+                continue;
+            }
+            let mut names: Vec<(&String, &FnId)> = self.impls[iid].methods.iter().collect();
+            names.sort();
+            let mut errs = Vec::new();
+            for (name, &fid) in names {
+                if let Some(&prev) = self.impls[other].methods.get(name) {
+                    // reported at the one outside the standard library
+                    let std_of =
+                        |f: FnId| self.modules[self.fns[f as usize].module as usize].is_std;
+                    let (here, there) = if std_of(fid) {
+                        (prev, fid)
+                    } else {
+                        (fid, prev)
+                    };
+                    let ty = match &self.impls[iid].self_ty {
+                        Ty::Adt(id, _) => self.adts[*id as usize].name.clone(),
+                        t => self.ty_str(t),
+                    };
+                    let span = self.fns[here as usize].decl.name.span;
+                    errs.push(if std_of(there) {
+                        Diagnostic::new(
+                            span,
+                            format!("`{ty}` already has a method `{name}`; an extension method cannot replace it"),
+                        )
+                        .help("give the method another name")
+                    } else {
+                        Diagnostic::new(
+                            span,
+                            format!("duplicate definitions of method `{name}` for `{ty}`"),
+                        )
+                        .note(self.fns[there as usize].decl.name.span, "first defined here")
+                    });
+                }
+            }
+            for e in errs {
+                self.error(e);
+            }
+        }
+    }
+
     fn validate_impls(&mut self) {
         let send = self.prelude_trait("Send");
         let sync = self.prelude_trait("Sync");
@@ -1304,6 +1561,7 @@ impl Checker {
                 continue;
             }
             let Some(tid) = self.impls[iid].trait_id else {
+                self.check_duplicate_methods(iid);
                 continue;
             };
             let span = self.impls[iid].span;
@@ -1436,17 +1694,40 @@ impl Checker {
 
     // ----------------------------------------------------------------- types
 
+    /// The source text of `span`, if it is known and on one line.
+    pub fn snippet(&self, span: Span) -> Option<&str> {
+        let t = self.sources.get(span.file as usize)?;
+        let s = t.get(span.lo as usize..span.hi as usize)?;
+        (!s.is_empty() && !s.contains('\n')).then_some(s)
+    }
+
+    /// A type as the user writes it. Compiler-made types are shown by what
+    /// they are: a future as `impl Future<Output = T>`, a closure by its
+    /// signature (`|i32| -> i32`), a type not inferred yet as `_`.
     pub fn ty_str(&self, t: &Ty) -> String {
         let adt_name = |id: AdtId| self.adts[id as usize].name.clone();
-        let param_name = |i: u32| format!("T{i}");
-        let trait_name = |i: u32| self.traits[i as usize].name.clone();
-        let frame_name = |i: u32| {
-            let k = &self.frames[i as usize].key;
-            if k.fid == u32::MAX {
-                format!("async#{i}")
+        let param_name = |i: u32| {
+            if i >= u32::MAX - 1 {
+                "_".to_string()
             } else {
-                format!("async fn {}#{i}", self.fns[k.fid as usize].decl.name.name)
+                format!("T{i}")
             }
+        };
+        let trait_name = |i: u32| self.traits[i as usize].name.clone();
+        let frame_name = |i: u32| match self.frames.get(i as usize) {
+            Some(fr) => format!("impl Future<Output = {}>", self.ty_str(&fr.output)),
+            None => "impl Future".to_string(),
+        };
+        let closure_name = |i: u32| match self.closures.get(i as usize) {
+            Some(c) => {
+                let ps: Vec<String> = c.params.iter().map(|p| self.ty_str(p)).collect();
+                if c.ret.is_unit() {
+                    format!("|{}|", ps.join(", "))
+                } else {
+                    format!("|{}| -> {}", ps.join(", "), self.ty_str(&c.ret))
+                }
+            }
+            None => "closure".to_string(),
         };
         TyFmt {
             ty: t,
@@ -1454,6 +1735,7 @@ impl Checker {
             param_name: &param_name,
             trait_name: &trait_name,
             frame_name: &frame_name,
+            closure_name: &closure_name,
         }
         .to_string()
     }
@@ -1474,12 +1756,14 @@ impl Checker {
                 format!("async fn {}#{i}", self.fns[k.fid as usize].decl.name.name)
             }
         };
+        let closure_name = |i: u32| format!("closure#{i}");
         TyFmt {
             ty: t,
             adt_name: &adt_name,
             param_name: &param_name,
             trait_name: &trait_name,
             frame_name: &frame_name,
+            closure_name: &closure_name,
         }
         .to_string()
     }
@@ -1493,7 +1777,7 @@ impl Checker {
             TypeKind::Slice(inner) => Ty::Slice(Box::new(self.resolve_type(inner, module, env)?)),
             TypeKind::Array(inner, len) => {
                 let elem = self.resolve_type(inner, module, env)?;
-                let n = self.const_int(len, module)?;
+                let n = self.const_int_in(len, module, env)?;
                 if n < 0 {
                     return Err(Diagnostic::new(
                         len.span,
@@ -1521,11 +1805,7 @@ impl Checker {
                     "`Name = Type` is only allowed in a trait bound, e.g. `I: Iterator<Item = i32>`",
                 ))
             }
-            TypeKind::Dyn(tr) => {
-                let tid = self.resolve_trait_ref(tr, module)?;
-                self.check_object_safe(tid, tr.span)?;
-                Ty::Dyn(tid)
-            }
+            TypeKind::Dyn(bounds) => self.resolve_dyn(bounds, module, env)?,
             TypeKind::Impl(_) => {
                 return Err(Diagnostic::new(
                     t.span,
@@ -1535,7 +1815,7 @@ impl Checker {
             TypeKind::FnTrait(..) => {
                 return Err(Diagnostic::new(
                     t.span,
-                    "`Fn(...)` is a bound for generic parameters (`F: Fn(i32) -> i32`); for a value type use a function pointer `fn(i32) -> i32`",
+                    "`Fn(...)` is a bound for generic parameters (`F: Fn(i32) -> i32`); for a value use `Box<dyn Fn(i32) -> i32>`, or a function pointer `fn(i32) -> i32`",
                 ))
             }
             TypeKind::Infer => {
@@ -1704,7 +1984,9 @@ impl Checker {
                 let a = &self.adts[*id as usize];
                 !a.is_enum() && a.drop_impl.is_none()
             }
-            Ty::Tuple(_) => true,
+            // a `move` closure called once owns its captures: moving one
+            // out leaves the others (`f(captured_vec, captured_int)`)
+            Ty::Tuple(_) | Ty::Closure(_) => true,
             _ => false,
         }
     }
@@ -1728,6 +2010,15 @@ impl Checker {
                 Some((c.params.clone(), c.ret.clone(), c.kind))
             }
             Ty::FnPtr(ps, r) => Some((ps.clone(), (**r).clone(), 0)),
+            // `dyn Fn(A) -> R`, and a `Box` of one
+            Ty::Dyn(d) => match &d.base {
+                DynBase::Fn(k, ps, r) => Some((ps.clone(), r.clone(), *k)),
+                DynBase::Trait(_) => None,
+            },
+            Ty::Adt(id, args) if self.adts[*id as usize].name == "Box" => match args.first() {
+                Some(d @ Ty::Dyn(_)) => self.callable_sig(d),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1862,7 +2153,10 @@ impl Checker {
             return true;
         }
         match t {
-            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            // memory reached through a raw pointer matters only if it can
+            // hold a reference (a `String`'s bytes cannot)
+            Ty::Ptr(e) => self.has_refs(e) || self.mutable_behind_in(e, depth + 1, seen),
             Ty::Ref(e, _) | Ty::Array(e, _) | Ty::Slice(e) => {
                 self.mutable_behind_in(e, depth + 1, seen)
             }
@@ -2096,6 +2390,13 @@ impl Checker {
         Some(args)
     }
 
+    /// A prelude helper that only compiler-generated code calls (named
+    /// `fmt__...`); user code cannot name it.
+    pub fn is_internal_fn(&self, fid: FnId) -> bool {
+        let f = &self.fns[fid as usize];
+        Some(f.module) == self.prelude && is_internal_name(&f.decl.name.name)
+    }
+
     /// Why no inherent method `name` applies to `t` when one exists but its
     /// impl's bounds fail: that bound's error.
     pub fn unmet_method_bound(&mut self, t: &Ty, name: &str, span: Span) -> Option<Diagnostic> {
@@ -2148,31 +2449,39 @@ impl Checker {
                         let want = self.fn_bound_str(b, module, &env)?;
                         let have = match self.callable_sig(a) {
                             Some((ps, r, m)) => format!(
-                                "{}({}) -> {}",
+                                "`{}({}){}`",
                                 kind_name(m),
                                 ps.iter()
                                     .map(|t| self.ty_str(t))
                                     .collect::<Vec<_>>()
                                     .join(", "),
-                                self.ty_str(&r)
+                                if r.is_unit() {
+                                    String::new()
+                                } else {
+                                    format!(" -> {}", self.ty_str(&r))
+                                }
                             ),
                             None => format!("`{}`, which is not callable", self.ty_str(a)),
                         };
                         let have_kind = self.callable_sig(a).map(|s| s.2).unwrap_or(0);
-                        let hint = if have_kind > *bound_kind && have_kind == 2 {
-                            "; the closure moves a captured value out, so it can only be called once and the bound must be `FnOnce`"
-                        } else if have_kind > *bound_kind {
-                            "; the closure mutates captured state, so the bound must be `FnMut`"
-                        } else {
-                            ""
-                        };
-                        return Err(Diagnostic::new(
+                        let d = Diagnostic::new(
                             span,
                             format!(
-                                "expected a callable `{}: {want}`, found {have}{hint}",
+                                "expected a callable `{}: {want}`, found {have}",
                                 g.name.name
                             ),
-                        ));
+                        )
+                        .note(
+                            b.span,
+                            format!("required by this bound on `{}`", g.name.name),
+                        );
+                        return Err(if have_kind > *bound_kind && have_kind == 2 {
+                            d.help("the closure moves a captured value out, which makes it `FnOnce`: it can be called only once; require `FnOnce` in the bound, or clone the value inside the closure")
+                        } else if have_kind > *bound_kind {
+                            d.help("the closure changes a variable it captures, which makes it `FnMut`; require `FnMut` in the bound (and call it through a `mut` binding)")
+                        } else {
+                            d
+                        });
                     }
                     continue;
                 }
@@ -2206,9 +2515,20 @@ impl Checker {
                         } else {
                             format!(" (`{tname}` is required by `{}: {tname}`)", g.name.name)
                         };
-                        return Err(Diagnostic::new(span, format!("{what}: {why}{tail}")));
+                        // the way out, `unsafe impl`, is help
+                        let (why, help) = match why.find("; if `") {
+                            Some(i) => (why[..i].to_string(), Some(why[i + 2..].to_string())),
+                            None => (why, None),
+                        };
+                        let d = Diagnostic::new(span, format!("{what}: {why}{tail}"));
+                        return Err(match help {
+                            Some(h) => d.help(h),
+                            None => d,
+                        });
                     }
-                    return Err(Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name)));
+                    let d = Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name))
+                        .note(b.span, format!("required by this bound on `{}`", g.name.name));
+                    return Err(self.impl_help(d, a, tid));
                 }
                 if let Some((name, want, have)) =
                     self.assoc_mismatch(b, tid, &targs, module, &env, a, span)?
@@ -2498,11 +2818,12 @@ impl Checker {
             }
             None => "()".into(),
         };
-        Ok(format!(
-            "{}({}) -> {r}",
-            kind_name(*bound_kind),
-            ps.join(", ")
-        ))
+        let r = if r == "()" {
+            String::new()
+        } else {
+            format!(" -> {r}")
+        };
+        Ok(format!("{}({}){r}", kind_name(*bound_kind), ps.join(", ")))
     }
 
     // ------------------------------------------------------------- instances
@@ -2588,13 +2909,13 @@ impl Checker {
         while let Some((key, name)) = self.queue.pop_front() {
             let count = per_fn.entry(key.fid).or_insert(0);
             *count += 1;
-            // a type nested this deeply only comes from instantiating
-            // without end (each step wrapping the last type)
-            let too_deep = key
-                .targs
-                .iter()
-                .chain(key.self_ty.iter())
-                .any(|t| t.depth() > 100);
+            // a type nested this deeply, or this large, only comes from
+            // instantiating without end (each step wrapping the last type,
+            // or doubling it: `f((x, x))`)
+            let too_deep =
+                key.targs.iter().chain(key.self_ty.iter()).any(|t| {
+                    t.depth() > MAX_TYPE_DEPTH || t.size_up_to(MAX_TYPE_SIZE) > MAX_TYPE_SIZE
+                });
             if *count > 5000 || too_deep {
                 let span = self.fns[key.fid as usize].decl.name.span;
                 self.error(Diagnostic::new(
@@ -2612,7 +2933,8 @@ impl Checker {
             match checked {
                 Ok((f, closures)) => {
                     // a function and the closures defined in it
-                    for f in std::iter::once(f).chain(closures) {
+                    for mut f in std::iter::once(f).chain(closures) {
+                        f.body = spill::spill_exits(f.body, &mut f.locals);
                         let mut tys = Vec::new();
                         for l in &f.locals {
                             tys.push(l.ty.clone());
@@ -2719,9 +3041,70 @@ impl Checker {
             name: name.to_string(),
             output,
             params,
+            held: None,
         });
         self.frame_index.insert(key.clone(), id);
         id
+    }
+
+    /// Record what frame `id` keeps across its `.await`s, from its finished
+    /// `poll` function.
+    pub fn set_frame_held(&mut self, id: u32, f: &xir::Func) {
+        let (_, cx) = f.async_frame.unwrap();
+        let held = suspend::held_across_suspends(&f.body, &f.params, cx);
+        let mut v: Vec<(String, Ty)> = Vec::new();
+        for &l in f.params.iter().chain(held.iter()) {
+            let local = &f.locals[l as usize];
+            let name = if local.synthetic || local.name.contains('#') {
+                String::new()
+            } else {
+                local.name.clone()
+            };
+            if !v.iter().any(|(n, t)| *n == name && *t == local.ty) {
+                v.push((name, local.ty.clone()));
+            }
+        }
+        self.frames[id as usize].held = Some(v);
+    }
+
+    /// What frame `id` holds (see `FrameDef::held`). An `async fn`'s body is
+    /// checked now if it has not been yet; until it is known (while it is
+    /// being checked), only the arguments.
+    fn frame_held(&mut self, id: u32) -> Vec<(String, Ty)> {
+        if let Some(h) = &self.frames[id as usize].held {
+            return h.clone();
+        }
+        let key = self.frames[id as usize].key.clone();
+        let args = |ck: &Checker| -> Vec<(String, Ty)> {
+            ck.frames[id as usize]
+                .params
+                .iter()
+                .map(|t| (String::new(), t.clone()))
+                .collect()
+        };
+        if key.fid == u32::MAX
+            || self.frame_busy.contains(&id)
+            || self.prechecked.contains_key(&key)
+        {
+            return args(self);
+        }
+        let name = self.frames[id as usize].name.clone();
+        self.frame_busy.insert(id);
+        let r = expr::check_fn(self, &key, name);
+        self.frame_busy.remove(&id);
+        match r {
+            Ok((f, closures)) => {
+                self.prechecked.insert(key, Some((f, closures)));
+            }
+            Err(d) => {
+                self.error(d);
+                self.prechecked.insert(key, None);
+            }
+        }
+        match &self.frames[id as usize].held {
+            Some(h) => h.clone(),
+            None => args(self),
+        }
     }
 
     /// Does `t` contain frame `target` by value (through other frames' locals)?
@@ -2909,7 +3292,10 @@ impl Checker {
         seen.push(key);
         match t {
             Ty::Ptr(_) => format!("`{ts}` is a raw pointer, which the compiler cannot check"),
-            Ty::Dyn(_) => format!("`{ts}` is a trait object, which may hold anything"),
+            Ty::Dyn(d) => {
+                let fix = self.dyn_with(d, send);
+                format!("`{ts}` is a trait object, which may hold anything (`{fix}` would only hold `{tr}` values)")
+            }
             Ty::Ref(inner, m) => {
                 let inner_send = send && *m;
                 let is = if inner_send { "Send" } else { "Sync" };
@@ -2960,11 +3346,13 @@ impl Checker {
                 format!("a closure it uses is not `{tr}`")
             }
             Ty::Frame(id) => {
-                let block = self.frames[*id as usize].key.fid == u32::MAX;
-                let ps = self.frames[*id as usize].params.clone();
-                for p in ps {
-                    if !self.auto_trait(&p, send) {
-                        let why = self.auto_why_in(&p, send, seen);
+                let id = *id;
+                let block = self.frames[id as usize].key.fid == u32::MAX;
+                let ps = self.frames[id as usize].params.clone();
+                // the arguments (or the block's environment) first
+                for p in &ps {
+                    if !self.auto_trait(p, send) {
+                        let why = self.auto_why_in(p, send, seen);
                         let holds = if block {
                             "an `async` block's future holds what the block uses"
                         } else {
@@ -2972,6 +3360,21 @@ impl Checker {
                         };
                         return format!("{holds}, and {why}");
                     }
+                }
+                for (n, t) in self.frame_held(id) {
+                    if self.auto_trait(&t, send) {
+                        continue;
+                    }
+                    let why = self.auto_why_in(&t, send, seen);
+                    let what = match (n.is_empty(), &t) {
+                        (true, Ty::Closure(_) | Ty::Frame(_)) => self.describe_ty(&t),
+                        (true, _) => format!("a value of type `{}`", self.ty_str(&t)),
+                        (false, Ty::Closure(_) | Ty::Frame(_)) => {
+                            format!("`{n}` ({})", self.describe_ty(&t))
+                        }
+                        (false, _) => format!("`{n}` (type `{}`)", self.ty_str(&t)),
+                    };
+                    return format!("the future keeps {what} across an `.await`, and {why}");
                 }
                 format!("this future is not `{tr}`")
             }
@@ -2990,6 +3393,45 @@ impl Checker {
                 let is_std = self.modules[a.module as usize].is_std;
                 if is_std && name == "MutexGuard" && send {
                     return format!("a `MutexGuard` must be dropped, which unlocks its mutex, by the thread that locked it");
+                }
+                // an `unsafe impl` whose bounds fail: the argument that
+                // misses its bound (`Channel<T>` is `Sync` when `T: Send`)
+                if let Some(tid) = self.prelude_trait(tr) {
+                    for iid in 0..self.impls.len() {
+                        if self.impls[iid].trait_id != Some(tid) {
+                            continue;
+                        }
+                        let mut slots = Vec::new();
+                        if !match_template(&self.impls[iid].self_ty, t, &mut slots) {
+                            continue;
+                        }
+                        let generics = self.impls[iid].generics.clone();
+                        let module = self.impls[iid].module;
+                        for (g, a) in generics.iter().zip(slots.iter()) {
+                            let Some(a) = a else { continue };
+                            for b in &g.bounds {
+                                let Ok(btid) = self.resolve_trait_ref(b, module) else {
+                                    continue;
+                                };
+                                let need_send = if Some(btid) == self.prelude_trait("Send") {
+                                    true
+                                } else if Some(btid) == self.prelude_trait("Sync") {
+                                    false
+                                } else {
+                                    continue;
+                                };
+                                // (the same trait: "holds" below says it)
+                                if need_send != send && !self.auto_trait(a, need_send) {
+                                    let why = self.auto_why_in(a, need_send, seen);
+                                    let need = if need_send { "Send" } else { "Sync" };
+                                    return format!(
+                                        "`{ts}` is `{tr}` only when `{}` is `{need}`, and {why}",
+                                        self.ty_str(a)
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 // a generic argument first (`Vec<Shared>`: the `Shared`)
                 for g in args.clone() {
@@ -3064,6 +3506,13 @@ impl Checker {
                             self.ty_str(&f)
                         );
                     }
+                    if let Ty::Dyn(d) = &f {
+                        let fix = self.dyn_with(d, send);
+                        return format!(
+                            "`{name}` has the {what}, a trait object `{}`, which may hold anything; to hold only `{tr}` values, make it `{fix}`",
+                            self.ty_str(&f)
+                        );
+                    }
                     // with generics, the impl needs them to be thread-safe too
                     let (generics, for_generics) = if args.is_empty() {
                         (String::new(), String::new())
@@ -3091,6 +3540,17 @@ impl Checker {
         }
     }
 
+    /// `dyn T` with `+ Send` (`send`) or `+ Sync` added, as text.
+    fn dyn_with(&self, d: &DynTy, send: bool) -> String {
+        let mut d = d.clone();
+        if send {
+            d.send = true;
+        } else {
+            d.sync = true;
+        }
+        self.ty_str(&Ty::Dyn(Box::new(d)))
+    }
+
     fn auto_parts(&mut self, t: &Ty, send: bool) -> bool {
         match t {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Never | Ty::Str | Ty::FnPtr(..) => true,
@@ -3103,19 +3563,26 @@ impl Checker {
                     self.auto_trait(inner, false)
                 }
             }
-            Ty::Ptr(_) | Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_) => false,
+            // a trait object is what it promises: `dyn Shape + Send`
+            Ty::Dyn(d) => {
+                if send {
+                    d.send
+                } else {
+                    d.sync
+                }
+            }
+            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) => false,
             Ty::Array(e, _) | Ty::Slice(e) => self.auto_trait(e, send),
             Ty::Tuple(ts) => ts.clone().iter().all(|e| self.auto_trait(e, send)),
             Ty::Closure(id) => {
                 let fs = self.closures[*id as usize].fields.clone();
                 fs.iter().all(|e| self.auto_trait(e, send))
             }
-            // a future is judged by its arguments; values it keeps across an
-            // `.await` are not seen here, which is sound only while no safe
-            // API moves a started future (std's executors poll in place)
+            // a future holds its arguments and whatever it keeps across an
+            // `.await`, and moves to another thread only between polls
             Ty::Frame(id) => {
-                let ps = self.frames[*id as usize].params.clone();
-                ps.iter().all(|e| self.auto_trait(e, send))
+                let held = self.frame_held(*id);
+                held.iter().all(|(_, e)| self.auto_trait(e, send))
             }
             Ty::Adt(id, args) => {
                 let a = &self.adts[*id as usize];
@@ -3150,6 +3617,55 @@ impl Checker {
             stack.extend(self.traits[t as usize].supertraits.iter().rev());
         }
         out
+    }
+
+    /// `dyn Trait + Send + Sync`, `dyn FnOnce(A) -> R + Send`: the trait (or
+    /// closure signature) first, then the auto traits it promises.
+    fn resolve_dyn(&mut self, bounds: &[TypeExpr], module: ModId, env: &Env) -> Result<Ty> {
+        let first = &bounds[0];
+        let base = match &first.kind {
+            TypeKind::FnTrait(kind, ps, r) => {
+                let ps = ps
+                    .iter()
+                    .map(|t| self.resolve_type(t, module, env))
+                    .collect::<Result<Vec<_>>>()?;
+                let r = match r {
+                    Some(r) => self.resolve_type(r, module, env)?,
+                    None => Ty::unit(),
+                };
+                DynBase::Fn(*kind, ps, r)
+            }
+            _ => {
+                let tid = self.resolve_trait_ref(first, module)?;
+                self.check_object_safe(tid, first.span)?;
+                DynBase::Trait(tid)
+            }
+        };
+        let (send, sync) = (self.prelude_trait("Send"), self.prelude_trait("Sync"));
+        let mut d = DynTy {
+            base,
+            send: false,
+            sync: false,
+        };
+        for b in &bounds[1..] {
+            let tid = match &b.kind {
+                TypeKind::Path(_, args) if args.is_empty() => {
+                    self.resolve_trait_ref(b, module).ok()
+                }
+                _ => None,
+            };
+            match tid {
+                Some(t) if Some(t) == send => d.send = true,
+                Some(t) if Some(t) == sync => d.sync = true,
+                _ => {
+                    return Err(Diagnostic::new(
+                        b.span,
+                        "only `Send` and `Sync` can be added to a `dyn` type (`dyn Shape + Send`)",
+                    ))
+                }
+            }
+        }
+        Ok(Ty::Dyn(Box::new(d)))
     }
 
     /// `dyn T` needs every method to be callable through a pointer.
@@ -3247,6 +3763,111 @@ impl Checker {
             methods: names,
         });
         Ok(name)
+    }
+
+    /// The vtable of closure `cid` as a `dyn Fn` (`kind` 0), `dyn FnMut` (1)
+    /// or `dyn FnOnce` (2): its drop glue and a call shim
+    /// `(data: *Closure, args...) -> R`. The `FnOnce` shim moves the closure
+    /// out of `data` (the caller frees the box without dropping it).
+    pub fn closure_vtable(&mut self, cid: u32, kind: u8, span: Span) -> String {
+        let t = Ty::Closure(cid);
+        let key = (t.clone(), u32::MAX - kind as u32);
+        if let Some(i) = self.vtable_index.get(&key) {
+            return self.vtables[*i].name.clone();
+        }
+        let c = self.closures[cid as usize].clone();
+        let shim = format!("{}.dyn{}", c.fn_name, kind);
+        let local = |name: &str, ty: Ty| xir::Local {
+            name: name.to_string(),
+            ty,
+            mutable: false,
+            span,
+            synthetic: true,
+        };
+        let ex = |kind: xir::ExprKind, ty: Ty| xir::Expr { kind, ty, span };
+        let data_ty = Ty::Ptr(Box::new(t.clone()));
+        let mut locals = vec![local("data", data_ty.clone())];
+        let mut params = vec![0];
+        for (i, p) in c.params.iter().enumerate() {
+            locals.push(local(&format!("a{i}"), p.clone()));
+            params.push(i as xir::LocalId + 1);
+        }
+        let data = ex(
+            xir::ExprKind::Use(xir::Place::Local(0), xir::UseKind::Copy),
+            data_ty.clone(),
+        );
+        let mut stmts = Vec::new();
+        let mut scope = Vec::new();
+        let mut args = Vec::new();
+        if !c.fields.is_empty() {
+            let env = if kind == 2 {
+                // take the closure out of the box
+                let l = locals.len() as xir::LocalId;
+                locals.push(local("env", t.clone()));
+                stmts.push(xir::Stmt::Let(
+                    l,
+                    ex(
+                        xir::ExprKind::Intrinsic(xir::Intrinsic::PtrRead, vec![data]),
+                        t.clone(),
+                    ),
+                ));
+                scope.push(l);
+                xir::Place::Local(l)
+            } else {
+                xir::Place::Deref(Box::new(data))
+            };
+            args.push(match c.kind {
+                2 => ex(xir::ExprKind::Use(env, xir::UseKind::Move), t.clone()),
+                k => ex(
+                    xir::ExprKind::Borrow(env, k == 1),
+                    Ty::reference(t.clone(), k == 1),
+                ),
+            });
+        }
+        for (i, p) in c.params.iter().enumerate() {
+            let k = if self.is_copy(p) {
+                xir::UseKind::Copy
+            } else {
+                xir::UseKind::Move
+            };
+            args.push(ex(
+                xir::ExprKind::Use(xir::Place::Local(i as xir::LocalId + 1), k),
+                p.clone(),
+            ));
+        }
+        let call = ex(xir::ExprKind::Call(c.fn_name.clone(), args), c.ret.clone());
+        let body = ex(
+            xir::ExprKind::Block(xir::Block {
+                stmts,
+                tail: Some(Box::new(call)),
+                scope,
+            }),
+            c.ret.clone(),
+        );
+        self.ensure_drop(&t);
+        self.out_funcs.push(xir::Func {
+            name: shim.clone(),
+            params,
+            ret: c.ret.clone(),
+            locals,
+            body,
+            export: false,
+            span,
+            async_frame: None,
+            overflow_checks: false,
+        });
+        let name = format!(
+            "vtable.<{} as {}>",
+            self.ty_mangle(&t),
+            ["Fn", "FnMut", "FnOnce"][kind as usize]
+        );
+        self.vtable_index.insert(key, self.vtables.len());
+        self.vtables.push(Vtable {
+            name: name.clone(),
+            ty: t,
+            methods: vec![shim],
+        });
+        name
     }
 
     pub fn declare_extern(&mut self, fid: FnId) -> Result<String> {
@@ -3476,9 +4097,17 @@ fn collect_expr_tys(e: &xir::Expr, out: &mut Vec<Ty>) {
 }
 
 /// Visit direct sub-expressions of an XIR expression.
-pub fn xir_children(e: &xir::Expr, f: &mut dyn FnMut(&xir::Expr)) {
+/// Names of prelude helpers that only the standard library and
+/// compiler-generated code use (`fmt__display`, `str_eq`): user code
+/// cannot name them. Generated code names them with a leading `#`
+/// (`#fmt__display`), which no identifier can have.
+pub fn is_internal_name(name: &str) -> bool {
+    name.starts_with("fmt__") || matches!(name, "write_str" | "str_eq" | "hash_of" | "borrow_as")
+}
+
+pub fn xir_children<'e>(e: &'e xir::Expr, f: &mut dyn FnMut(&'e xir::Expr)) {
     use xir::ExprKind as K;
-    fn place(p: &xir::Place, f: &mut dyn FnMut(&xir::Expr)) {
+    fn place<'e>(p: &'e xir::Place, f: &mut dyn FnMut(&'e xir::Expr)) {
         match p {
             xir::Place::Field(b, _) => place(b, f),
             xir::Place::Index(b, i) => {

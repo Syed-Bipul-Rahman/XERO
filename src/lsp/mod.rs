@@ -441,7 +441,7 @@ impl Server {
         };
         for d in &a.diags {
             let (target, range, message) = match (a.real_path(d.span.file), a.range(d.span)) {
-                (Some(p), Some(r)) => (open_uri(&p), r, d.message.clone()),
+                (Some(p), Some(r)) => (open_uri(&p), r, d.message_with_help()),
                 _ => {
                     let where_ = a
                         .file(d.span.file)
@@ -454,7 +454,11 @@ impl Server {
                     (
                         uri.to_string(),
                         ((0, 0), (0, 0)),
-                        format!("{}{where_}", d.message),
+                        format!(
+                            "{}{where_}{}",
+                            d.message,
+                            &d.message_with_help()[d.message.len()..]
+                        ),
                     )
                 }
             };

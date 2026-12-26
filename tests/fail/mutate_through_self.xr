@@ -1,0 +1,13 @@
+struct Counter {
+    n: i32
+}
+
+impl Counter {
+    fn bump(&self) {
+        self.n += 1
+    }
+}
+
+fn main() {}
+// error: cannot mutate through a `&` reference
+// help: take `&mut self` instead of `&self` in this method

@@ -1,0 +1,8 @@
+trait Shape { fn area(&self) -> f64 }
+struct Sq { s: f64 }
+impl Shape for Sq { fn area(&self) -> f64 { self.s } }
+fn main() {
+    let b: Box<dyn Shape> = Box.new(Sq { s: 1.0 })
+    let t = spawn move { b.area() }
+}
+// error: it takes `b` (type `Box<dyn Shape>`), and `Box<dyn Shape>` holds `dyn Shape`, and `dyn Shape` is a trait object, which may hold anything (`dyn Shape + Send` would only hold `Send` values)

@@ -18,6 +18,9 @@ pub struct Parser {
     nl: Vec<bool>,
     /// Struct literals are not allowed in `if`/`while`/`match`/`for` heads.
     no_struct: bool,
+    /// An ambiguous `a < b, c > (d)` was read as generic arguments: the
+    /// error to report.
+    ambiguous: Option<Diagnostic>,
 }
 
 pub fn parse_module(file: u32, toks: Vec<Token>) -> Result<Module> {
@@ -27,8 +30,13 @@ pub fn parse_module(file: u32, toks: Vec<Token>) -> Result<Module> {
         file,
         nl: vec![true],
         no_struct: false,
+        ambiguous: None,
     };
-    p.module()
+    let m = p.module();
+    if let Some(d) = p.ambiguous.take() {
+        return Err(d);
+    }
+    m
 }
 
 impl Parser {
@@ -139,7 +147,61 @@ impl Parser {
                 let span = self.bump().span;
                 Ok(Ident { name, span })
             }
+            Tok::Kw(k) => {
+                let w = crate::lexer::kw_name(k);
+                let d = Diagnostic::new(
+                    self.span(),
+                    if crate::lexer::is_reserved(k) {
+                        format!("`{w}` is a reserved word and cannot be used as a name")
+                    } else {
+                        format!("expected a name, found the keyword `{w}`")
+                    },
+                )
+                .help(format!("`{w}` is a keyword; choose another name"));
+                Err(d)
+            }
             t => self.err(format!("expected identifier, found {}", t.describe())),
+        }
+    }
+
+    /// Tokens `from..to` as source text (spaced as they were written).
+    fn text(&self, from: usize, to: usize) -> String {
+        let mut out = String::new();
+        for i in from..to {
+            let t = &self.toks[i];
+            if i > from && self.toks[i - 1].span.hi < t.span.lo {
+                out.push(' ');
+            }
+            match &t.tok {
+                Tok::Ident(n) => out.push_str(n),
+                Tok::Int(v, sfx) => {
+                    out.push_str(&v.to_string());
+                    out.push_str(sfx.as_deref().unwrap_or(""));
+                }
+                Tok::Float(v, sfx) => {
+                    out.push_str(&format!("{v:?}"));
+                    out.push_str(sfx.as_deref().unwrap_or(""));
+                }
+                Tok::Str(b) => out.push_str(&format!("{:?}", String::from_utf8_lossy(b))),
+                Tok::Char(c) => out.push_str(&format!("'{}'", *c as char)),
+                Tok::Kw(k) => out.push_str(crate::lexer::kw_name(*k)),
+                Tok::Newline | Tok::Eof => {}
+                other => out.push_str(crate::lexer::punct_str(other)),
+            }
+        }
+        out
+    }
+
+    /// A reserved word (`extern`, `yield`, `macro`, `union`) where code is.
+    fn reserved(&mut self, k: Kw) -> Diagnostic {
+        let w = crate::lexer::kw_name(k);
+        let d = Diagnostic::new(
+            self.span(),
+            format!("`{w}` is reserved for a future version of Xero"),
+        );
+        match k {
+            Kw::Extern => d.help("declare a C function as `unsafe fn name(...)` without a body"),
+            _ => d,
         }
     }
 
@@ -245,7 +307,15 @@ impl Parser {
         let vis = if self.eat_kw(Kw::Pub) {
             Vis::Pub
         } else {
-            self.eat_kw(Kw::Private);
+            if matches!(self.peek(), Tok::Ident(w) if w == "private")
+                && matches!(self.peek_at(1), Tok::Kw(_))
+            {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "`private` was removed: items are private unless marked `pub`",
+                )
+                .help("remove `private`"));
+            }
             Vis::Private
         };
         let kind = match self.peek().clone() {
@@ -344,6 +414,7 @@ impl Parser {
                 return self.err("`spawn { ... }` is an expression; use it inside a function body")
             }
             Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
+            Tok::Kw(k) if crate::lexer::is_reserved(k) => return Err(self.reserved(k)),
             t => {
                 return self.err(format!(
                     "expected an item (fn, struct, enum, trait, impl, import, ...), found {}",
@@ -529,6 +600,46 @@ impl Parser {
         self.expect_kw(Kw::Struct)?;
         let name = self.ident()?;
         let mut generics = self.generics()?;
+        if self.at(&Tok::LParen) {
+            // `struct T(i32, i32)`: no tuple structs
+            let start = self.pos;
+            let mut tys = Vec::new();
+            let _ = self.with_nl(false, |p| {
+                p.bump();
+                while !p.at(&Tok::RParen) {
+                    let a = p.pos;
+                    p.ty()?;
+                    tys.push(p.text(a, p.pos));
+                    if !p.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+            let fields: Vec<String> = tys
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    format!(
+                        "{}: {t}",
+                        ["a", "b", "c", "d", "e", "f"]
+                            .get(i)
+                            .copied()
+                            .unwrap_or("x")
+                    )
+                })
+                .collect();
+            let span = self.toks[start].span;
+            return Err(Diagnostic::new(
+                span,
+                "Xero has no tuple structs: struct fields have names",
+            )
+            .help(format!(
+                "write `struct {} {{ {} }}`",
+                name.name,
+                fields.join(", ")
+            )));
+        }
         self.where_clause(&mut generics)?;
         let mut fields = Vec::new();
         self.brace_list(|p| {
@@ -819,9 +930,14 @@ impl Parser {
                 }
                 TypeKind::Impl(bounds)
             }
-            Tok::Ident(name) if name == "dyn" && matches!(self.peek_at(1), Tok::Ident(_)) => {
+            Tok::Kw(Kw::Dyn) => {
                 self.bump();
-                TypeKind::Dyn(Box::new(self.ty()?))
+                // `dyn Shape + Send`: the `+` binds as in `impl A + B`
+                let mut bounds = vec![self.ty()?];
+                while self.eat(&Tok::Plus) {
+                    bounds.push(self.ty()?);
+                }
+                TypeKind::Dyn(bounds)
             }
             Tok::Ident(name)
                 if (name == "Fn" || name == "FnMut" || name == "FnOnce")
@@ -962,7 +1078,9 @@ impl Parser {
     }
 
     /// Speculatively parse `<T, U>` in expression position; only succeeds
-    /// when followed by `(`, `.` or `{`, otherwise rewinds (it was `<`).
+    /// when followed by a token that can follow them (`(`, `.`, `{`, `,`, a
+    /// closing bracket or the end of the statement), otherwise rewinds (it
+    /// was `<`).
     fn try_generic_args(&mut self) -> Option<Vec<TypeExpr>> {
         if !self.at(&Tok::Lt) {
             return None;
@@ -986,13 +1104,110 @@ impl Parser {
         })();
         match res {
             // `f<T>(..)`, `Vec<T>.new()`, `Point<T> { .. }`, and generic
-            // functions used as values: `apply(double<i64>, x)`
+            // functions used as values: `apply(double<i64>, x)`,
+            // `let f = double<i64>`, `[double<i64>]` (as comparisons, `a < b >`
+            // followed by any of these would be an error anyway)
             Ok(args)
                 if matches!(
                     self.raw(),
-                    Tok::LParen | Tok::Dot | Tok::Comma | Tok::RParen
+                    Tok::LParen
+                        | Tok::Dot
+                        | Tok::Comma
+                        | Tok::RParen
+                        | Tok::RBracket
+                        | Tok::RBrace
+                        | Tok::Semi
+                        | Tok::Newline
+                        | Tok::Eof
                 ) || (*self.raw() == Tok::LBrace && !self.no_struct) =>
             {
+                // `f(a < b, c > (d))`: two comparisons, or a call of
+                // `a<b, c>`? Names that look like values make it an error.
+                let in_list = !self.nl.last().copied().unwrap_or(true);
+                let value_like = |t: &TypeExpr| match &t.kind {
+                    TypeKind::Path(segs, targs) => {
+                        segs.len() == 1
+                            && targs.is_empty()
+                            && segs[0].name.starts_with(|c: char| c.is_ascii_lowercase())
+                            && !matches!(
+                                segs[0].name.as_str(),
+                                "i8" | "i16"
+                                    | "i32"
+                                    | "i64"
+                                    | "isize"
+                                    | "u8"
+                                    | "u16"
+                                    | "u32"
+                                    | "u64"
+                                    | "usize"
+                                    | "f32"
+                                    | "f64"
+                                    | "bool"
+                                    | "str"
+                            )
+                    }
+                    _ => false,
+                };
+                if in_list
+                    && *self.raw() == Tok::LParen
+                    && args.len() >= 2
+                    && args.iter().any(value_like)
+                {
+                    let span = Span::new(
+                        self.file,
+                        self.toks[save.saturating_sub(1)].span.lo,
+                        self.prev_span().hi,
+                    );
+                    // the comparisons as written: `a < b`, ..., `c > (d + 1)`
+                    let gt = self.pos - 1;
+                    let mut close = self.pos;
+                    let mut depth = 0;
+                    while close < self.toks.len() {
+                        match self.toks[close].tok {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Tok::Eof => break,
+                            _ => {}
+                        }
+                        close += 1;
+                    }
+                    let mut cuts = vec![save.saturating_sub(1)];
+                    let mut d = 0;
+                    for i in save + 1..gt {
+                        match self.toks[i].tok {
+                            Tok::Lt | Tok::LParen | Tok::LBracket => d += 1,
+                            Tok::Gt | Tok::RParen | Tok::RBracket => d -= 1,
+                            Tok::Comma if d == 0 => cuts.push(i),
+                            _ => {}
+                        }
+                    }
+                    let mut parts = Vec::new();
+                    for (k, &from) in cuts.iter().enumerate() {
+                        let from = if k == 0 { from } else { from + 1 };
+                        let to = cuts.get(k + 1).copied().unwrap_or(close + 1);
+                        let text = self.text(from, to.min(self.toks.len()));
+                        if k == 0 || k == cuts.len() - 1 {
+                            parts.push(format!("({text})"));
+                        } else {
+                            parts.push(text);
+                        }
+                    }
+                    self.ambiguous = Some(
+                        Diagnostic::new(
+                            span,
+                            "ambiguous `<` ... `>(`: this reads as generic arguments, but it may be two comparisons",
+                        )
+                        .help(format!(
+                            "put each comparison in parentheses: `{}`",
+                            parts.join(", ")
+                        )),
+                    );
+                }
                 Some(args)
             }
             _ => {
@@ -1061,14 +1276,7 @@ impl Parser {
         let async_block = matches!(self.peek(), Tok::Kw(Kw::Async))
             && !matches!(self.peek_at(1), Tok::Kw(Kw::Fn));
         if let Tok::Kw(
-            k @ (Kw::Async
-            | Kw::Await
-            | Kw::Own
-            | Kw::Fn
-            | Kw::Struct
-            | Kw::Enum
-            | Kw::Impl
-            | Kw::Trait),
+            k @ (Kw::Async | Kw::Await | Kw::Fn | Kw::Struct | Kw::Enum | Kw::Impl | Kw::Trait),
         ) = self.peek().clone()
         {
             let what = crate::lexer::kw_name(k);
@@ -1080,9 +1288,6 @@ impl Parser {
             return self.err(match k {
                 Kw::Async => "`async fn` items must be declared at module level".to_string(),
                 Kw::Await => AWAIT_IS_POSTFIX.to_string(),
-                Kw::Own => {
-                    "`own` is reserved; ownership is the default for every binding".to_string()
-                }
                 _ => format!("`{what}` items must be declared at module level"),
             });
         }
@@ -1242,7 +1447,7 @@ impl Parser {
                 let e = self.unary()?;
                 Ok(mk(self, ExprKind::Unary(UnOp::Neg, Box::new(e))))
             }
-            Tok::Bang | Tok::Tilde => {
+            Tok::Bang => {
                 self.bump();
                 let e = self.unary()?;
                 Ok(mk(self, ExprKind::Unary(UnOp::Not, Box::new(e))))
@@ -1264,11 +1469,22 @@ impl Parser {
                     inner
                 })
             }
-            Tok::Kw(Kw::Borrow) => {
-                self.bump();
-                let m = self.eat_kw(Kw::Mut);
-                let e = self.unary()?;
-                Ok(mk(self, ExprKind::Ref(m, Box::new(e))))
+            // `borrow x` / `borrow mut x` were spellings of `&x` / `&mut x`
+            Tok::Ident(w)
+                if w == "borrow"
+                    && matches!(
+                        self.peek_at(1),
+                        Tok::Ident(_) | Tok::Kw(Kw::Mut | Kw::SelfValue)
+                    ) =>
+            {
+                let m = matches!(self.peek_at(1), Tok::Kw(Kw::Mut));
+                let (old, new) = if m {
+                    ("borrow mut x", "&mut x")
+                } else {
+                    ("borrow x", "&x")
+                };
+                Err(Diagnostic::new(self.span(), format!("`{old}` was removed"))
+                    .help(format!("write `{new}`")))
             }
             Tok::Kw(Kw::Move) if matches!(self.peek_at(1), Tok::Pipe | Tok::OrOr) => {
                 self.bump();
@@ -1642,14 +1858,20 @@ impl Parser {
                 ExprKind::Spawn(is_move, self.block()?)
             }
             Tok::Kw(Kw::Async) => {
-                // `async { ... }`, `async move { ... }`: a future
+                // `async { ... }`, `async move { ... }`: a future;
+                // `async -> T { ... }` declares its result type
                 self.bump();
                 let is_move = self.eat_kw(Kw::Move);
+                let ret = if self.eat(&Tok::Arrow) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 let b = self.block()?;
                 let bspan = b.span;
                 ExprKind::Closure(Box::new(ClosureExpr {
                     params: Vec::new(),
-                    ret: None,
+                    ret,
                     body: Expr {
                         kind: ExprKind::Block(b),
                         span: bspan,
@@ -1659,6 +1881,7 @@ impl Parser {
                 }))
             }
             Tok::Kw(Kw::Await) => return self.err(AWAIT_IS_POSTFIX),
+            Tok::Kw(k) if crate::lexer::is_reserved(k) => return Err(self.reserved(k)),
             t => return self.err(format!("expected an expression, found {}", t.describe())),
         };
         Ok(Expr {
@@ -1849,6 +2072,16 @@ impl Parser {
                 } else {
                     PatKind::Variant(path, None)
                 }
+            }
+            Tok::Kw(k) if !matches!(k, Kw::True | Kw::False | Kw::Mut | Kw::SelfType) => {
+                let w = crate::lexer::kw_name(k);
+                let msg = if crate::lexer::is_reserved(k) {
+                    format!("`{w}` is a reserved word and cannot be used as a name")
+                } else {
+                    format!("expected a pattern, found the keyword `{w}`")
+                };
+                return Err(Diagnostic::new(self.span(), msg)
+                    .help(format!("`{w}` is a keyword; choose another name")));
             }
             t => return self.err(format!("expected a pattern, found {}", t.describe())),
         };

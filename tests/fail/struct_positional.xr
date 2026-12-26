@@ -1,0 +1,10 @@
+struct User {
+    name: String
+    age: u32
+}
+
+fn main() {
+    let u = User(String.from("Bipul"), 25)
+}
+// error: a struct is not built like a function call: `User` has named fields
+// error: write `User { name: ..., age: ... }`

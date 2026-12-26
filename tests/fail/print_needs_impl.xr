@@ -1,0 +1,13 @@
+// `println(x)` formats `x` with `Display`; the error is about the call,
+// not about a helper inside the prelude.
+struct Point {
+    x: i32
+}
+
+fn main() {
+    let p = Point { x: 1 }
+    println(p)
+}
+// error: the trait `Display` is not implemented for `Point`
+// error: print_needs_impl.xr:9:5
+// help: implement it: `impl Display for Point { fn fmt(&self, out: &mut String) { ... } }`

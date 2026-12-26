@@ -1,0 +1,40 @@
+// `println(x)` is `println("{}", x)`: it borrows `x`, uses `Display` (so a
+// type implementing it prints), and a literal is always a format string.
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+impl Display for Point {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(format("({}, {})", self.x, self.y).as_str())
+    }
+}
+
+fn main() {
+    let name = String.from("Ada")
+    println(name)
+    println(name)
+    let p = Point { x: 1, y: 2 }
+    println(p)
+    print(p)
+    println("")
+    println("{{literal}} and }}")
+    eprintln("to stderr")
+    let s = format("{{}}")
+    println(s.len())
+    let t = format(name)
+    println(t)
+    println(Some(1.5))
+}
+
+// output:
+// Ada
+// Ada
+// (1, 2)
+// (1, 2)
+// {literal} and }
+// 2
+// Ada
+// Some(1.5)

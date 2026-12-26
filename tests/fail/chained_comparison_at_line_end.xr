@@ -1,0 +1,6 @@
+fn main() {
+    let a = 1
+    let b = 2
+    let c = a < b >
+}
+// error: `a` is a variable, so it takes no type arguments

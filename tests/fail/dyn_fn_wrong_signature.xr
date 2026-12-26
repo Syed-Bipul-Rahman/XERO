@@ -1,0 +1,5 @@
+fn main() {
+    let c = |x: i64| x
+    let f: Box<dyn Fn(i32) -> i32> = Box.new(c)
+}
+// error: this closure has the signature `fn(i64) -> i64`, so it cannot become `Box<dyn Fn(i32) -> i32>`

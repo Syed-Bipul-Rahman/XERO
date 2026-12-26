@@ -1,0 +1,51 @@
+// `Display` and `print` for `Result`, `contains` on vectors and slices, and
+// `rev()` on ranges and slice iterators.
+
+fn parse(s: &str) -> Result<i32, String> {
+    if s.len() > 0 {
+        Ok(s.len() as i32)
+    } else {
+        Err(String.from("empty"))
+    }
+}
+
+fn main() {
+    println("{} {}", parse("abc"), parse(""))
+    println(parse("ab"))
+    let r: Result<f64, i32> = Ok(1.5)
+    println("[{}]", r)
+    let mut v: Vec<String> = Vec.new()
+    v.push(String.from("a"))
+    v.push(String.from("b"))
+    println("{} {}", v.contains(&String.from("b")), v.contains(&String.from("z")))
+    let a = [1, 2, 3]
+    println("{} {}", a.contains(&2), a[0..1].contains(&3))
+    for i in (0..4).rev() {
+        print("{} ", i)
+    }
+    println("")
+    for i in (1..=3).rev() {
+        print("{} ", i)
+    }
+    println("")
+    let w: Vec<i32> = (0..5).rev().filter(|x| *x % 2 == 0).collect()
+    println("{} {}", w.len(), w[0])
+    for x in v.iter().rev() {
+        print("{} ", x)
+    }
+    println("")
+    let mut it = (0..6).rev().rev()
+    println(it.next())
+}
+
+// output:
+// Ok(3) Err(empty)
+// Ok(2)
+// [Ok(1.5)]
+// true false
+// true false
+// 3 2 1 0 
+// 3 2 1 
+// 3 4
+// b a 
+// Some(0)

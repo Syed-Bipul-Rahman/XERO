@@ -85,6 +85,8 @@ pub struct Diagnostic {
     pub span: Span,
     pub message: String,
     pub notes: Vec<(Span, String)>,
+    /// Suggestions shown after the notes as `help: ...` (the concrete fix).
+    pub helps: Vec<String>,
 }
 
 impl Diagnostic {
@@ -93,7 +95,24 @@ impl Diagnostic {
             span,
             message: message.into(),
             notes: Vec::new(),
+            helps: Vec::new(),
         }
+    }
+
+    pub fn help(mut self, message: impl Into<String>) -> Diagnostic {
+        self.helps.push(message.into());
+        self
+    }
+
+    /// The message followed by its help lines, for clients (such as the
+    /// language server) that show one block of text.
+    pub fn message_with_help(&self) -> String {
+        let mut m = self.message.clone();
+        for h in &self.helps {
+            m.push_str("\nhelp: ");
+            m.push_str(h);
+        }
+        m
     }
 
     pub fn note(mut self, span: Span, message: impl Into<String>) -> Diagnostic {
@@ -106,6 +125,10 @@ impl Diagnostic {
         render_one(&mut out, sm, "error", self.span, &self.message);
         for (span, note) in &self.notes {
             render_one(&mut out, sm, "note", *span, note);
+        }
+        for h in &self.helps {
+            use fmt::Write;
+            let _ = writeln!(out, "help: {h}");
         }
         out
     }

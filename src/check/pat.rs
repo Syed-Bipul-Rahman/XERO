@@ -177,10 +177,7 @@ impl FnCx<'_> {
                 let mut seen = vec![false; ftys.len()];
                 for (name, sub) in fields {
                     let Some(i) = decls.iter().position(|d| d.name.name == name.name) else {
-                        return self.err(
-                            name.span,
-                            format!("struct `{sname}` has no field `{}`", name.name),
-                        );
+                        return Err(self.no_field(name.span, aid, &name.name));
                     };
                     self.ck.record_ref(name.span, decls[i].name.span);
                     if seen[i] {

@@ -4,4 +4,5 @@ fn dangle() -> &i32 {
 }
 
 fn main() {}
-// error: returns a reference to `x`
+// error: function returns a reference to `x`, which is destroyed when the function returns
+// help: return the value itself (`i32`) instead of a reference to it

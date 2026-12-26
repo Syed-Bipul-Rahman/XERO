@@ -1,0 +1,6 @@
+fn main() {
+    let count = 1
+    println(coutn)
+}
+// error: cannot find value `coutn` in this scope
+// help: a similar name exists: `count`

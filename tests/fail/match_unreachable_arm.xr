@@ -1,0 +1,11 @@
+fn main() {
+    let n = 3
+    let s = match n {
+        0 => "zero"
+        _ => "many"
+        1 => "one"
+    }
+    println(s)
+}
+// error: this arm can never match
+// error: match_unreachable_arm.xr:6:9

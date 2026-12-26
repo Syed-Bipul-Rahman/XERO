@@ -1,0 +1,6 @@
+struct union {
+    x: i32
+}
+
+fn main() {}
+// error: `union` is a reserved word and cannot be used as a name

@@ -1,0 +1,5 @@
+fn main() {
+    let x = ~1
+}
+// error: `~` is not an operator in Xero
+// error: use `!` for bitwise and logical not: `!x`

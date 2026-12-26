@@ -1,3 +1,35 @@
+## Unreleased
+
+The syntax freeze before 1.0 (see `docs/proposals/SYNTAX_FREEZE.md`). These changes are breaking:
+
+* Removes `borrow x`/`borrow mut x` (write `&x`/`&mut x`), the `private` keyword (items are private unless `pub`), `~` as a synonym of `!`, and building a struct with named fields positionally (`Point(1, 2)`).
+* Reserves `dyn` as a keyword and `extern`, `yield`, `macro`, `union`, `#[...]`, `@` and `?` for later; `own` is an ordinary name again.
+* Changes `&str` to always be valid UTF-8: `\x80`-`\xFF` escapes are rejected in string literals, and slicing a `&str` inside a character panics. Line breaks inside string literals are always `\n`.
+* Rejects statements that do nothing (a line starting with `- 2` was silently a separate statement), an `if` without `else` used as a value, and a generic call that can be misread as two comparisons.
+* Changes printing: `println(x)` (and `print`, `eprint`, `eprintln`, `format`) borrows `x` and formats it with `Display`; the `Print` trait is removed (implement `Display`). A literal first argument is always a format string, so `println("{}")` is an error; write `{{` and `}}` for braces.
+* Rejects `move x` on a copy type, a `module` declaration that does not match the file's import path, and a match arm that can never match (including `_` after arms that cover every case, and an arm after a misspelt variant, which is a catch-all binding).
+* Changes extension methods (an `impl` for another module's type or a built-in type): they are visible only where their module is imported, and cannot replace an existing method.
+* Hides the prelude's internal helpers from user code; test names are written `module.test_name`.
+
+* Changes error messages: they point at the right place, add notes (where a value was moved or borrowed, the declared return type) and `help:` lines with the fix (`let mut x`, `&v`, `.clone()`, `Some(x)`, the missing match arms, the import to add), suggest similar names, and no longer show internal names. The language server shows the help too.
+* Adds lexical scopes to debug information (shadowed variables are told apart) and shows enums with their variant and fields in the debugger.
+
+* Fixes leaks when `try`, `return`, `throw`, `break` or `continue` leaves in the middle of a struct, array or tuple literal or a call's arguments: the values already built are dropped.
+* Fixes the compiler hanging on polymorphically recursive types (`struct L<T> { next: Option<Box<L<(T, T)>>> }`); they are now an error.
+* Adds assigning a struct field again after moving it out (`d.s = f(d.s)`), and moving a closure's captures out one at a time.
+* Adds generic functions as values with explicit type arguments at the end of an expression (`let f = id<i32>`), or inferred from the expected function type.
+* Changes float printing: the shortest digits that read back as the same value, in full (`1e20` printed `inf`, `1e-7` printed `0.0`); `{:.N}` rounds the exact value half to even; `math.sqrt` is correctly rounded.
+* Adds `Display` for `Result`, `contains` on `Vec` and slices, and `rev()` on ranges and slice iterators (`DoubleEndedIterator`).
+* Fixes a dependency's own `import` lines resolving in the depending project; files inside a project now use its modules and dependencies, and diagnostics show project-relative paths.
+* Changes two methods with the same name for the same type in different modules from an LLVM crash to an error; a discarded future is now an error where it is discarded; `return 5` in a function without a result type is an error.
+* Fixes type inference for named functions passed as closures, `fold(0, ...)` over `usize`, and array literals passed as slices.
+
+* Adds `dyn Trait + Send` and `+ Sync`, and closures as trait objects (`Box<dyn Fn(i32) -> i32>`, `Box<dyn FnOnce() + Send>`): a job queue of boxed closures can now feed worker threads.
+* Changes how a future is judged `Send`/`Sync`: by everything it keeps across an `.await`, not only by its arguments.
+* Adds `async -> T { ... }` blocks, in which `try`, `throw` and `return` work.
+* Adds moving struct fields one at a time inside `async fn`s.
+* Adds associated constants as array lengths: `[u8; Self.SIZE]`, `[T; Buf.N]`.
+
 ## 0.10.0
 
 * Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.

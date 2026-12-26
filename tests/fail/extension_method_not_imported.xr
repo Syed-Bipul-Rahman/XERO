@@ -1,0 +1,14 @@
+// An extension method is visible only where its module is imported:
+// `user` imports `squares`, this file does not.
+import ext_scope.user
+
+fn main() {
+    println(ext_scope_nine())
+    println(4.squared())
+}
+
+fn ext_scope_nine() -> i32 {
+    user.nine()
+}
+// error: no method named `squared` found for type `i32`
+// help: `squared` is an extension method from module `ext_scope.squares`, which is not imported here: add `import ext_scope.squares`

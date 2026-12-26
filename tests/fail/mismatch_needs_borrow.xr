@@ -1,0 +1,8 @@
+fn total(v: &Vec<i32>) -> i32 { 0 }
+
+fn main() {
+    let v: Vec<i32> = Vec.new()
+    total(v)
+}
+// error: mismatched types: expected `&Vec<i32>`, found `Vec<i32>`
+// help: borrow it instead: `&v`

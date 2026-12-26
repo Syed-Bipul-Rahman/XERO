@@ -1,0 +1,8 @@
+// A future that is the last expression of a `()` function is reported at
+// the future, not at the start of the function.
+fn main() {
+    let s = String.from("a")
+    async { s.len() }
+}
+// error: this future is dropped without running
+// error: async_block_discarded.xr:5:5

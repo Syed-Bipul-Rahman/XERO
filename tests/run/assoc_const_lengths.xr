@@ -1,0 +1,59 @@
+// Associated constants as array lengths: `[u8; Self.SIZE]`, `[T; Foo.N]`,
+// in struct fields, signatures, bodies and generic instances.
+
+const K: usize = 2
+
+struct Buf {
+    data: [u8; Buf.SIZE]
+}
+
+impl Buf {
+    pub const SIZE: usize = 4 * K
+    fn new() -> Buf { Buf { data: [0; Self.SIZE] } }
+    fn twice() -> [u8; Self.SIZE * 2] { [1; Self.SIZE * 2] }
+}
+
+trait HasN {
+    const N: usize
+    const M: usize = Self.N + 1
+}
+
+struct Foo {}
+
+impl HasN for Foo { const N: usize = 3 }
+impl HasN for i32 { const N: usize = 2 }
+
+fn count<T: HasN>() -> usize {
+    let a: [u8; T.N] = [0; T.N]
+    a.len()
+}
+
+struct G<T> { x: T }
+
+impl<T> G<T> {
+    const LEN: usize = 3
+    fn arr(&self) -> [i32; Self.LEN] { [1; Self.LEN] }
+}
+
+fn main() {
+    let b = Buf.new()
+    println(b.data.len())
+    println(Buf.twice().len())
+    let a: [i32; Foo.N] = [7; Foo.N]
+    let c: [i32; Foo.M] = [7; Foo.M]
+    println(a.len() + c.len())
+    println([0u8; u8.BITS].len())
+    println(count<Foo>())
+    println(count<i32>())
+    let g = G { x: 1u8 }
+    println(g.arr().len())
+}
+
+// output:
+// 8
+// 16
+// 7
+// 8
+// 3
+// 2
+// 3

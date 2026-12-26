@@ -1,0 +1,77 @@
+// A field moved out of a struct or tuple can be assigned again; the old
+// value is dropped only if it was still there.
+
+struct N {
+    s: String
+}
+
+impl N {
+    drop {
+        println("drop {}", self.s)
+    }
+}
+
+fn mk(s: &str) -> N {
+    N { s: String.from(s) }
+}
+
+struct D {
+    s: String
+    n: N
+    k: N
+}
+
+fn exclaim(s: String) -> String {
+    let mut t = s
+    t.push_str("!")
+    t
+}
+
+fn eat(n: N) {
+    println("eat {}", n.s)
+}
+
+fn main() {
+    let mut d = D { s: String.from("ab"), n: mk("n1"), k: mk("k1") }
+    d.s = exclaim(d.s)
+    println(&d.s)
+    // not moved: the old value is dropped
+    d.n = mk("n2")
+    eat(d.n)
+    d.n = mk("n3")
+    // moved and put back in each iteration
+    let mut i = 0
+    while i < 2 {
+        eat(d.k)
+        d.k = mk("k2")
+        i += 1
+    }
+    // moved on one path only
+    let c = d.s.len() > 1
+    if c {
+        eat(d.n)
+    }
+    d.n = mk("n4")
+    let mut t = (mk("t0"), 5)
+    eat(t.0)
+    t.0 = mk("t1")
+    println("end {}", t.1)
+}
+
+// output:
+// ab!
+// drop n1
+// eat n2
+// drop n2
+// eat k1
+// drop k1
+// eat k2
+// drop k2
+// eat n3
+// drop n3
+// eat t0
+// drop t0
+// end 5
+// drop t1
+// drop n4
+// drop k2

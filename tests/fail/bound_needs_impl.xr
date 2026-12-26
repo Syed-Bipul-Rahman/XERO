@@ -1,0 +1,16 @@
+trait Shape {
+    fn area(&self) -> f64
+    fn name(&self) -> &str { "shape" }
+}
+
+struct Square {
+    side: f64
+}
+
+fn total<T: Shape>(s: T) -> f64 { s.area() }
+
+fn main() {
+    println(total(Square { side: 2.0 }))
+}
+// error: the trait `Shape` is not implemented for `Square` (required by `T: Shape`)
+// help: implement it: `impl Shape for Square { fn area(&self) -> f64 { ... } }`

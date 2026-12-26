@@ -7,4 +7,6 @@ fn main() {
         x
     }, 1)
 }
-// error: the closure mutates captured state, so the bound must be `FnMut`
+// error: expected a callable `F: Fn(i32) -> i32`, found `FnMut(i32) -> i32`
+// note: required by this bound on `F`
+// help: the closure changes a variable it captures, which makes it `FnMut`

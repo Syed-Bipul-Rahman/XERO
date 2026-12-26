@@ -1,0 +1,5 @@
+// The prelude's helpers for compiler-generated code cannot be named.
+fn main() {
+    write_str(1, "hello\n")
+}
+// error: cannot find function `write_str` in this scope

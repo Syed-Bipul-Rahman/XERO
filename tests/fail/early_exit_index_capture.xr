@@ -1,0 +1,24 @@
+// The same with a closure that captures `j` mutably.
+import std.io
+import std.io.{Error}
+
+fn f(n: usize) -> Result<usize, Error> {
+    Ok(n)
+}
+
+fn h(v: &mut Vec<Vec<usize>>) -> Result<(), Error> {
+    let mut j: usize = 0
+    let mut bump = || -> usize {
+        j = 1
+        7
+    }
+    v[j].push(try f(bump()))
+    Ok(())
+}
+
+fn main() {
+    let mut v: Vec<Vec<usize>> = Vec.new()
+    v.push(Vec.new())
+    let _ = h(&mut v)
+}
+// error: cannot use `j` because it is mutably borrowed

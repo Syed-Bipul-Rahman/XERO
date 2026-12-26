@@ -1,7 +1,8 @@
 //! Runs every program in `tests/run` and compares stdout (and the exit
 //! code) against the `// output:` block at the end of the file, and checks
 //! that every program in `tests/fail` is rejected with the diagnostics listed
-//! in its `// error:` lines.
+//! in its `// error:` lines (and the notes and help in its `// note:` and
+//! `// help:` lines).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -193,6 +194,18 @@ fn rejected_programs() {
             "{} has no `// error:` lines",
             f.display()
         );
+        // `// note:` and `// help:` lines must match the start of a rendered
+        // `note:` / `help:` line
+        let extra: Vec<String> = src
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                ["// note:", "// help:"].iter().find_map(|p| {
+                    l.strip_prefix(p)
+                        .map(|rest| format!("{}: {}", &p[3..p.len() - 1], rest.trim()))
+                })
+            })
+            .collect();
         let out = Command::new(xeroc()).arg("check").arg(&f).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
@@ -210,6 +223,14 @@ fn rejected_programs() {
                 ));
             }
         }
+        for w in &extra {
+            if !stderr.lines().any(|l| l.starts_with(w.as_str())) {
+                failures.push(format!(
+                    "{}: expected a line starting with `{w}`, got:\n{stderr}",
+                    f.display()
+                ));
+            }
+        }
     }
     annotate(&failures);
     if !failures.is_empty() {
@@ -222,7 +243,8 @@ fn rejected_programs() {
 }
 
 /// `-g` puts DWARF into the executable; where gdb is installed, it can stop
-/// in a function and show its arguments and locals.
+/// in a function and show its arguments and locals, the right one of
+/// several variables of the same name, and enums by variant.
 #[test]
 #[cfg(target_os = "linux")]
 fn debug_info() {
@@ -274,6 +296,50 @@ fn debug_info() {
         assert!(out.contains("{x = 3, y = 4}"), "{out}");
         assert!(out.contains("w = 3"), "{out}");
         assert!(out.contains("8\t    let h = p.y as i64"), "{out}");
+    }
+    // a shadowed variable in a block (and after `let x` again) is told
+    // apart; an enum with data shows its variant and the variant's fields
+    std::fs::write(
+        &src,
+        "enum Shape {\n    Circle(f64)\n    Rect(i32, i32)\n}\n\nfn show(n: i32) {\n    println(n)\n}\n\nfn main() {\n    let s = Shape.Rect(3, 4)\n    let o: Option<i64> = Some(5)\n    let x = 1\n    show(x)\n    {\n        let x = 2\n        show(x)\n    }\n    show(x)\n    let x = 3\n    show(x)\n}\n",
+    )
+    .unwrap();
+    let b = Command::new(xeroc())
+        .args(["build", "-g", "-O0"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    if Command::new("gdb").arg("--version").output().is_ok() {
+        let mut args = vec!["-q", "-batch", "-ex", "break show", "-ex", "run"];
+        for i in 0..4 {
+            args.extend(["-ex", "up", "-ex", "print x"]);
+            if i < 3 {
+                args.extend(["-ex", "continue"]);
+            }
+        }
+        args.extend(["-ex", "print s", "-ex", "print o"]);
+        let g = Command::new("gdb").args(&args).arg(&exe).output().unwrap();
+        let out = String::from_utf8_lossy(&g.stdout);
+        let values: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.strip_prefix('$'))
+            .filter_map(|l| l.split_once(" = ").map(|(_, v)| v))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "1",
+                "2",
+                "1",
+                "3",
+                "{tag = Rect, Rect = {__0 = 3, __1 = 4}}",
+                "{tag = Some, Some = {__0 = 5}}"
+            ],
+            "{out}"
+        );
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -353,9 +419,16 @@ fn project_workflow() {
     };
     ok(&x(&tmp, &["new", "app"]), "new app");
     ok(&x(&tmp, &["new", "--lib", "mathlib"]), "new --lib");
+    // the library's own module `words`: found next to it also when the
+    // library is a dependency (the app has a `words` module of its own too)
     std::fs::write(
         tmp.join("mathlib/src/lib.xr"),
-        "module mathlib\n\npub fn triple(x: i32) -> i32 {\n    x * 3\n}\n",
+        "module mathlib\n\nimport words\n\npub fn triple(x: i32) -> i32 {\n    x * words.three()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("mathlib/src/words.xr"),
+        "module words\n\npub fn three() -> i32 {\n    3\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -369,11 +442,16 @@ fn project_workflow() {
     std::fs::write(app.join("xero.toml"), manifest).unwrap();
     std::fs::write(
         app.join("src/main.xr"),
-        "import greeting\nimport mathlib\n\nfn main() {\n    println(greeting.hello(\"Xero\"))\n    println(mathlib.triple(14))\n}\n",
+        "import greeting\nimport mathlib\nimport words\n\nfn main() {\n    println(greeting.hello(\"Xero\"))\n    println(mathlib.triple(14))\n    println(words.app())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/words.xr"),
+        "module words\n\npub fn app() -> i32 {\n    7\n}\n",
     )
     .unwrap();
     let out = ok(&x(&app, &["run"]), "run");
-    assert_eq!(out, "Hello, Xero!\n42\n");
+    assert_eq!(out, "Hello, Xero!\n42\n7\n");
     ok(&x(&app, &["build"]), "build");
     let exe = app
         .join("build/app")
@@ -381,7 +459,7 @@ fn project_workflow() {
     let built = Command::new(&exe).output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&built.stdout).replace("\r\n", "\n"),
-        "Hello, Xero!\n42\n"
+        "Hello, Xero!\n42\n7\n"
     );
     // a new project is formatted; a messy file gets formatted
     ok(&x(&app, &["fmt", "--check"]), "fmt --check");
@@ -397,17 +475,56 @@ fn project_workflow() {
         "module extra\npub fn one() -> i32 { 1 }\n"
     );
     let t = ok(&x(&app, &["test"]), "test");
-    assert!(t.contains("test greeting::test_hello ... ok"), "{t}");
+    assert!(t.contains("test greeting.test_hello ... ok"), "{t}");
     // one test passes, one fails: exit code 1 and the assertion shown
     let lib = x(&tmp.join("mathlib"), &["test"]);
     assert!(!lib.status.success());
     let lt = String::from_utf8_lossy(&lib.stdout);
-    assert!(lt.contains("test basics::test_triple ... ok"), "{lt}");
-    assert!(lt.contains("test basics::test_broken ... FAILED"), "{lt}");
+    assert!(lt.contains("test basics.test_triple ... ok"), "{lt}");
+    assert!(lt.contains("test basics.test_broken ... FAILED"), "{lt}");
     assert!(lt.contains("left: 6"), "{lt}");
     assert!(lt.contains("1 passed, 1 failed"), "{lt}");
     let only = ok(&x(&tmp.join("mathlib"), &["test", "triple"]), "test filter");
     assert!(only.contains("1 passed, 0 failed"), "{only}");
+    // the full name, as printed, works as a filter too
+    let full = ok(
+        &x(&tmp.join("mathlib"), &["test", "basics.test_triple"]),
+        "test filter by full name",
+    );
+    assert!(full.contains("1 passed, 0 failed"), "{full}");
+    // `check` of a library, and of a file in a project (a test file, which
+    // imports the project's modules and has no `main`), also from `src/`
+    ok(&x(&tmp.join("mathlib"), &["check"]), "check a library");
+    ok(
+        &x(&tmp.join("mathlib"), &["check", "tests/basics.xr"]),
+        "check a test file",
+    );
+    ok(
+        &x(&app.join("src"), &["check", "main.xr"]),
+        "check from src/",
+    );
+    // diagnostics show paths relative to the project, in every mode
+    std::fs::write(
+        app.join("src/extra.xr"),
+        "module extra\n\npub fn one() -> i32 {\n    true\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/main.xr"),
+        "import extra\n\nfn main() {\n    println(extra.one())\n}\n",
+    )
+    .unwrap();
+    for (dir, args) in [
+        (&app, &["check"][..]),
+        (&app, &["build"][..]),
+        (&app, &["check", "src/main.xr"][..]),
+        (&app.join("src"), &["run", "main.xr"][..]),
+    ] {
+        let o = x(dir, args);
+        let err = String::from_utf8_lossy(&o.stderr).replace('\\', "/");
+        assert!(!o.status.success(), "{args:?} should fail");
+        assert!(err.contains("--> src/extra.xr:3:"), "{args:?}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -44,6 +44,9 @@ pub struct Options {
     pub root_suffix: Option<String>,
     /// Emit debug information (`-g`).
     pub debug: bool,
+    /// Show the paths of files under this directory (a project's) relative
+    /// to it in diagnostics.
+    pub display_base: Option<PathBuf>,
 }
 
 impl Options {
@@ -362,6 +365,31 @@ impl Frontend {
         ));
         out
     }
+
+    /// `render`, with the paths of files under `base` shown relative to it
+    /// (the files keep those names afterwards).
+    pub fn render_from(&mut self, ds: &[Diagnostic], base: Option<&Path>) -> String {
+        if let Some(base) = base {
+            for f in &mut self.sm.files {
+                if let Ok(r) = Path::new(&f.path).strip_prefix(base) {
+                    f.path = r.display().to_string();
+                }
+            }
+        }
+        let sm = &self.sm;
+        let mut out = String::new();
+        for d in ds {
+            out.push_str(&d.render(sm));
+            out.push('\n');
+        }
+        let n = ds.len();
+        out.push_str(&format!(
+            "error: could not compile due to {} previous error{}\n",
+            n,
+            if n == 1 { "" } else { "s" }
+        ));
+        out
+    }
 }
 
 fn parse_file(
@@ -560,6 +588,26 @@ pub fn load_with(
             (p.display().to_string(), text, false)
         };
         let ast = parse_file(sm, path, text)?;
+        // `module x` must name the module as it is imported (inside a
+        // package, without the package's name)
+        if let Some(decl) = &ast.name {
+            let first = name.split('.').next().unwrap_or("");
+            let in_package = opts.packages.iter().any(|(n, _)| n == first)
+                && name.len() > first.len()
+                && decl.name == name[first.len() + 1..];
+            if !is_std && decl.name != name && !in_package {
+                return Err(Diagnostic::new(
+                    decl.span,
+                    format!(
+                        "this file is imported as `{name}`, but it declares `module {}`",
+                        decl.name
+                    ),
+                )
+                .help(format!(
+                    "write `module {name}`, or leave the declaration out"
+                )));
+            }
+        }
         modules.push(ParsedModule {
             path: name.to_string(),
             ast,
@@ -579,8 +627,41 @@ pub fn load_with(
         want(m, Span::default(), &mut modules, &mut queue, &mut fe.sm)
             .map_err(|d| FrontendError::Diags(vec![d]))?;
     }
+    // the package (dependency) each loaded module belongs to: its own
+    // imports of modules next to it mean those (`import words` in a
+    // library is `<library>.words`)
+    let package_of = |name: &str| {
+        let first = name.split('.').next().unwrap_or("");
+        opts.packages
+            .iter()
+            .any(|(n, _)| n == first)
+            .then(|| first.to_string())
+    };
     loop {
         while let Some(i) = queue.pop_front() {
+            if let Some(pkg) = package_of(&modules[i].path) {
+                for it in modules[i].ast.items.iter_mut() {
+                    let crate::ast::ItemKind::Import(imp) = &mut it.kind else {
+                        continue;
+                    };
+                    let first = imp.path[0].name.as_str();
+                    if first == "std" || package_of(first).is_some() {
+                        continue;
+                    }
+                    let name: Vec<&str> = imp.path.iter().map(|s| s.name.as_str()).collect();
+                    let local = format!("{pkg}.{}", name.join("."));
+                    if find_module(&local, &root_dir, opts).exists() {
+                        let span = imp.path[0].span;
+                        imp.path.insert(
+                            0,
+                            crate::ast::Ident {
+                                name: pkg.clone(),
+                                span: Span::new(span.file, span.lo, span.lo),
+                            },
+                        );
+                    }
+                }
+            }
             let imports: Vec<(String, Span)> = modules[i]
                 .ast
                 .items
@@ -636,6 +717,7 @@ pub fn compile_to_llvm(
     });
     ck.overflow_checks = opts.overflow_checks_on();
     ck.panic_on_checks = opts.target.hosted;
+    ck.sources = fe.sm.files.iter().map(|f| f.text.clone()).collect();
     let (prog, ck) = ck
         .run(modules, root, opts.lib)
         .map_err(FrontendError::Diags)?;
@@ -710,7 +792,9 @@ pub fn build(opts: &Options) -> Result<PathBuf, String> {
     };
     let (ll, xir, libc) = match compile_to_llvm(&mut fe, opts) {
         Ok(r) => r,
-        Err(FrontendError::Diags(ds)) => return Err(fe.render(&ds)),
+        Err(FrontendError::Diags(ds)) => {
+            return Err(fe.render_from(&ds, opts.display_base.as_deref()))
+        }
         Err(FrontendError::Io(e)) => return Err(format!("error: {e}\n")),
     };
     let stem = opts

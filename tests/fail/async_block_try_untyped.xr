@@ -1,0 +1,15 @@
+import std.io.{Error}
+import std.task
+
+fn check(x: i32) -> Result<i32, Error> { Ok(x) }
+
+fn main() {
+    let f = async {
+        let a = try check(1)
+        task.yield_now().await
+        Ok(a)
+    }
+    println(task.block_on(f).unwrap())
+}
+// error: `try` in an `async` block needs the block's result type
+// help: give the block a result type: `async -> Result<i32, Error> { ... }`

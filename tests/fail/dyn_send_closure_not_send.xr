@@ -1,0 +1,6 @@
+struct Handle { p: *u8 }
+fn main() {
+    let h = Handle { p: 0 as *u8 }
+    let job: Box<dyn FnOnce() + Send> = Box.new(move || { let x = h })
+}
+// error: this closure is not `Send`, so it cannot become `Box<dyn FnOnce() + Send>`: it takes `h` (type `Handle`), and `Handle` has the field `p`, a raw pointer `*u8`

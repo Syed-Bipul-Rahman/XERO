@@ -1,0 +1,9 @@
+fn greeting() -> &str {
+    let s = String.from("hello")
+    s.as_str()
+}
+
+fn main() {}
+// error: function returns a reference to `s`, which is destroyed when the function returns
+// note: `s` is a local variable of this function
+// help: return an owned `String` instead of a `&str`

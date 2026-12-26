@@ -1,0 +1,60 @@
+// A closure (or async block) that moves one capture out drops the other
+// captures at the end of its body, not when the first one is moved:
+// called directly, through `Box<dyn FnOnce>`, or as a future.
+
+import std.mem.{Box}
+import std.task
+
+struct N {
+    s: String
+}
+
+impl N {
+    drop {
+        println("drop {}", self.s)
+    }
+}
+
+fn n(t: &str) -> N {
+    N { s: String.from(t) }
+}
+
+fn eat(x: N) -> usize {
+    println("eat {}", x.s)
+    x.s.len()
+}
+
+fn main() {
+    let a = n("aaa")
+    let b = n("bbbb")
+    let g = move || b.s.len() + eat(a)
+    println("plain {}", g())
+    let a2 = n("a2")
+    let b2 = n("b2")
+    let f: Box<dyn FnOnce() -> usize> = Box.new(move || b2.s.len() + eat(a2))
+    println("dyn {}", f())
+    let a3 = n("a3")
+    let b3 = n("b3")
+    let fut = async move {
+        let k = eat(a3)
+        task.yield_now().await
+        println("after await")
+        k + b3.s.len()
+    }
+    println("async {}", task.block_on(fut))
+}
+
+// output:
+// eat aaa
+// drop aaa
+// drop bbbb
+// plain 7
+// eat a2
+// drop a2
+// drop b2
+// dyn 4
+// eat a3
+// drop a3
+// after await
+// drop b3
+// async 4

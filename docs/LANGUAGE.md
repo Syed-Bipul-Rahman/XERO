@@ -13,33 +13,52 @@ the language step by step, start with the guide, [Learn Xero](guide/README.md).
 * Comments: `// line` and `/* block */`. Block comments nest.
 * **Statements end at a newline** or a `;`. Inside `(...)` and `[...]`, newlines
   are ignored. A line may continue after a binary operator, and a method chain
-  may continue on the next line if that line starts with `.`.
+  may continue on the next line if that line starts with `.`. A line that
+  starts with any other operator begins a new statement, so put the operator
+  at the end of the line you continue:
+
+  ```xero
+  let c = a -
+      2           // not `let c = a` and then `- 2`, which is an error
+  ```
 * Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. `_` alone is the wildcard.
 * Integer literals: `42`, `1_000_000`, `0xFF`, `0b1010`, `0o777`, with an
   optional type suffix such as `10u8`, `3i64` or `7usize`.
 * Float literals: `1.5`, `2e10`, `1.0f32`.
-* Character literals `'a'`, `'\n'` and `'\x41'` are bytes (`u8`).
-* String literals `"..."` have type `&str`. Escapes: `\n \t \r \0 \\ \" \' \xNN`.
-  Every literal is also stored with a trailing NUL that `.len()` does not count,
-  so `"text" as *u8` is a valid C string.
+* Character literals `'a'`, `'\n'` and `'\xff'` are bytes (`u8`): any ASCII
+  character or escape, including `\x80`-`\xFF`. This is permanent: there is
+  no `char` type, and a future Unicode character type would get its own
+  literal syntax.
+* String literals `"..."` have type `&str`, which is always valid UTF-8.
+  Escapes: `\n \t \r \0 \\ \" \' \xNN`, where `\xNN` is at most `\x7F`
+  (other characters are written as themselves; raw bytes belong in a `[u8]`).
+  A literal may span lines, and each line break in it is `\n`, whatever line
+  endings the file uses. Every literal is also stored with a trailing NUL that
+  `.len()` does not count, so `"text" as *u8` is a valid C string.
+* Slicing a `&str` (`&s[a..b]`) checks at run time that both ends are on
+  character boundaries; slicing inside a multi-byte character panics.
+* Reserved punctuation: `#` (for attributes, `#[...]`, in a future version),
+  `@` and `?` have no meaning (errors are passed on with `try`, not `?`), and
+  `~` is not an operator (`!` is both logical and bitwise not).
 
 ### Keywords
 
 | Group | Keywords |
 |---|---|
-| Modules | `module` `import` `export` `pub` `private` |
+| Modules | `module` `import` `export` `pub` |
 | Bindings | `let` `mut` `const` `static` |
 | Functions | `fn` `return` |
 | Control flow | `if` `else` `match` `for` `while` `loop` `break` `continue` |
-| Types | `struct` `enum` `trait` `impl` `type` `where` `extends` |
-| Ownership | `own` (reserved) `borrow` `move` `copy` `drop` `unsafe` |
+| Types | `struct` `enum` `trait` `impl` `type` `where` `extends` `dyn` |
+| Ownership | `move` `copy` `drop` `unsafe` |
 | Concurrency | `spawn` `async` `await` (postfix: `future.await`) |
 | Errors | `try` `catch` `throw` |
 | Literals | `true` `false` |
 | Misc | `as` `in` `is` `self` `Self` |
+| Reserved | `extern` `yield` `macro` `union` (for future versions; not usable as names) |
 
-Xero deliberately has no `class`, `new`, `null`, `extends` for classes,
-`implements`, `go` or `chan`. `struct`, `trait` and `impl` cover composition.
+Xero deliberately has no `class`, `new`, `null`, `implements`, `go` or
+`chan` (`extends` is only for supertraits: `trait Solid extends Shape`). `struct`, `trait` and `impl` cover composition.
 Concurrency is `spawn { ... }` plus library types such as `Channel<T>` and `Mutex<T>` (section 11),
 and `async fn`, `async { ... }` and `.await` (section 12).
 
@@ -67,12 +86,17 @@ type Pair<T> = (T, T)                         // type alias
 ### Modules
 
 Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
-the root file, and `import std.x` loads a module of the standard library. Items
-are private by default. `pub` exports them, and `private` states the default
-explicitly. Struct fields are private to their module unless they are marked `pub`.
+the root file, and `import std.x` loads a module of the standard library. A
+file may start with `module a.b`, which must then match the path it is
+imported by (in a package, the path inside the package). Items
+are private by default, and `pub` exports them. A name is looked up among the local
+variables first, then the module's items and imports, then the prelude:
+a local `helper` hides a module `helper` (`helper.f()` is then a method
+call on the variable). Struct fields are private to
+their module unless they are marked `pub`.
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
-`Result`, `Ok`, `Err`, `Print`, `print`, `println`, `eprint`, `eprintln`,
+`Result`, `Ok`, `Err`, `Display`, `print`, `println`, `eprint`, `eprintln`,
 `format`, `panic`, `assert`, `assert_eq`, `assert_ne`, the operator and
 iterator traits, `Vec`, `String`, `Box`, `HashMap`, `HashSet`, `TreeMap` and
 `VecDeque` (section 10).
@@ -106,9 +130,11 @@ struct User {
     pub age: u32
 }
 
-let u = User { name: String.from("Bipul"), age: 25 }   // named fields
-let u = User(String.from("Bipul"), 25)                 // positional
+let u = User { name: String.from("Bipul"), age: 25 }
 ```
+
+A struct is always built with its field names (`User(...)` is an error), so
+reordering a struct's fields never breaks the code that builds it.
 
 Struct layout follows the C layout rules, so a struct can be shared with C as-is.
 
@@ -182,12 +208,13 @@ with null meaning `None`.
 Xero's safety model checks everything at compile time and adds nothing at run time.
 
 1. **Every value has one owner.** Assigning or passing a move-type value moves
-   it, and the source can no longer be used. `move x` spells the move out.
+   it, and the source can no longer be used. `move x` spells the move out; it
+   is an error on a copy type, which would be copied (outside generic code).
 2. **Values are destroyed deterministically.** When the owner goes out of scope,
    the value's `drop` block runs, and then its fields are dropped. Locals are
    dropped in reverse declaration order.
-3. **Borrowing**: `&x` (or `borrow x`) creates a shared reference and `&mut x`
-   (or `borrow mut x`) creates an exclusive one. While a `&mut` borrow is live,
+3. **Borrowing**: `&x` creates a shared reference and `&mut x` creates an
+   exclusive one. While a `&mut` borrow is live,
    nothing else may use the value. While a `&` borrow is live, the value may not
    be mutated or moved. A borrow lasts until the last use of the reference.
 4. **No dangling references.** A reference can't outlive its referent. A
@@ -198,7 +225,11 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
 6. **Fields move one at a time.** Moving a field out of a local struct or tuple
    (`take(out.stdout)`) leaves its other fields usable; they are destroyed with
    it at the end of its scope. The moved field, and the value as a whole, can't
-   be used again (a struct with a `drop` block can't have fields moved out).
+   be used again until the field is assigned a new value
+   (`out.stdout = String.new()`); a struct with a `drop` block can't have
+   fields moved out.
+   This works in `async fn`s too, across `.await`s; a future dropped while
+   suspended destroys only the fields still in place.
 
 ```xero
 struct Resource { id: i32 }
@@ -233,7 +264,8 @@ The rules in detail:
   type that has a `drop` block.
 * **Two-phase borrows**: `v.push(v.len())` is allowed. The receiver's `&mut`
   borrow only becomes active when the call starts.
-* `drop x` destroys `x` immediately.
+* `drop x` destroys `x` immediately. A type's destructor is its `drop { }`
+  block; there is no `Drop` trait, and `drop` is not a function.
 * Assigning to a variable that owns a value drops the old value first.
 * **References in values**: a struct, enum, closure or container that holds
   references (`Parser { input: &str }`, `Vec<&str>`, `Option<&T>`) keeps
@@ -264,8 +296,8 @@ move to another thread, and `Sync` when threads can use it through shared
 references at once (`&T` is `Send` exactly when `T` is `Sync`; `&mut T` when
 `T` is `Send`). The compiler decides both from a type's parts: numbers,
 `bool`, `str`, and structs, enums, tuples, arrays and closures made of `Send`
-(`Sync`) parts are `Send` (`Sync`). Raw pointers and `dyn` objects are
-neither, since the compiler cannot see what they reach.
+(`Sync`) parts are `Send` (`Sync`). Raw pointers and plain `dyn` objects
+are neither, since the compiler cannot see what they reach.
 
 `spawn` (and `thread.start`) requires what the block uses, and what it
 returns, to be `Send`; a generic function can require it too (`T: Send`).
@@ -278,9 +310,44 @@ to one thread at a time. `Atomic<T>` is as thread-safe as the `T` it holds
 thread that locked must unlock. A thread handle can be moved to another
 thread and joined there.
 
-`dyn Trait` objects are neither `Send` nor `Sync`, and there is no
-`dyn Trait + Send` yet, so a boxed closure cannot be sent to another thread
-(a job queue of `Box<dyn FnOnce()>` is not possible yet).
+A future (from an `async fn` or an `async` block) is `Send` (`Sync`) when
+everything it holds is: its arguments (or what the block uses) and every
+value it keeps across an `.await`, that is, each local still alive at a
+suspension point. A value moved away, dropped (`drop x`) or whose block ended
+before the `.await` is not kept:
+
+```xero
+async fn bump(m: &Mutex<i32>) -> i32 {
+    let v = {
+        let g = m.lock()              // a `MutexGuard`, which is not `Send`
+        *g.get() + 1
+    }                                 // unlocked here, before the `.await`
+    task.yield_now().await
+    v
+}
+
+let f = bump(&counter)
+spawn move { task.block_on(f) }       // fine: the guard is not kept
+```
+
+Holding the guard across the `.await` instead makes `spawn` an error that
+names it: "the future keeps `g` (type `MutexGuard<i32>`) across an `.await`".
+
+A plain `dyn Trait` object is neither `Send` nor `Sync`: it may hold any
+type. `dyn Trait + Send` (and `+ Sync`, or both) holds only values that are,
+which the conversion into it checks, and is `Send` (`Sync`) itself:
+
+```xero
+type Job = Box<dyn FnOnce() + Send>
+
+let jobs: Channel<Job> = Channel.new()
+let worker = spawn {
+    while jobs.recv() is Some(job) { job() }
+}
+jobs.send(Box.new(move || println(name)))   // `name` must be `Send`
+```
+
+A `dyn Trait + Send` converts to a plain `dyn Trait` (it promises more).
 
 A type of your own built on raw pointers that you have made thread-safe says
 so with `unsafe impl`, the one place the compiler trusts you instead:
@@ -319,6 +386,11 @@ impl i32 {                                    // extension methods on any type
 Method calls borrow or dereference the receiver automatically (`u.rename("y")`
 borrows `u` mutably). All calls are statically dispatched.
 
+An `impl` for a type of another module, or for a built-in type, adds
+**extension methods**. They can be called only in the module that defines
+them and in the modules that import it, and they cannot replace a method the
+type already has (or one another module adds under the same name).
+
 ### Closures
 
 ```xero
@@ -350,6 +422,9 @@ twice(|x| x - 1, 3)                     // so are closures without captures
   `return` needs a return type: `|x: i32| -> i32 { ... }`.
 * `fn(A) -> R` values are plain function pointers, compatible with C callbacks.
   Only closures without captures convert to them.
+* A generic function used as a value takes its type arguments explicitly
+  (`let f = max<i64>`) or from the function type expected there
+  (`let f: fn(i64, i64) -> i64 = max`, or a `fn(...)` parameter).
 * A field holding a closure is called like a method: `self.on_click(x)`.
 
 ## 6. Traits and generics
@@ -367,11 +442,11 @@ trait Solid extends Shape {                         // supertraits
 impl Shape for Circle { fn area(&self) -> f64 { ... } }
 
 fn total<T: Shape>(items: &[T]) -> f64 { ... }
-fn show<T>(x: T) where T: Shape + Print { ... }
+fn show<T>(x: T) where T: Shape + Display { ... }
 
 struct Stack<T> { items: Vec<T> }
 impl<T> Stack<T> { ... }
-impl<T: Print> Print for Stack<T> { ... }
+impl<T: Display> Display for Stack<T> { ... }
 ```
 
 * Generics are **monomorphized**: each instantiation compiles to specialized
@@ -382,6 +457,14 @@ impl<T: Print> Print for Stack<T> { ... }
   checked at each call site.
 * Type arguments are inferred from the arguments and the expected type, or
   given explicitly: `size_of<u64>()`, `Vec<i32>.new()`, `mem.alloc<T>(n)`.
+  In an expression, `name<...>` is read as type arguments when what is
+  between `<` and `>` parses as types and the next token is `(`, `.`, `{`,
+  `,`, `)`, `]`, `}`, `;` or the end of the line (so `let f = double<i64>`
+  is a generic function as a value); otherwise `<` is a comparison. Since
+  comparisons cannot be chained, the one ambiguous case is
+  `f(a < b, c > (d))` inside an argument list or array, where a name in
+  the brackets looks like a value (lowercase, not a primitive type): that is
+  an error asking for parentheses around the comparisons.
 * Two implementations of the same trait for the same type are rejected.
 
 ### Generic traits and associated types
@@ -442,6 +525,23 @@ println(i32.MAX)                            // also MIN and BITS on every intege
 An associated constant can have any type, structs included, and is written
 `Type.NAME`, `Self.NAME` or `T.NAME` for a generic parameter.
 
+Integer associated constants can be array lengths, in types and in
+`[value; count]`, like module-level constants:
+
+```xero
+struct Buf {
+    data: [u8; Buf.SIZE]
+}
+impl Buf {
+    const SIZE: usize = 64
+    fn halves() -> [[u8; Self.SIZE / 2]; 2] { [[0; Self.SIZE / 2]; 2] }
+}
+```
+
+Inside a generic function's body, `T.N` works too (the body is checked for
+each concrete `T`), but not in its signature: there is no generic array
+length, so `fn f<T: HasN>() -> [u8; T.N]` is an error.
+
 ### Functions returning closures and iterators
 
 `impl Trait` as a return type hides the concrete type, which is still known
@@ -481,12 +581,37 @@ are not generic and do not mention `Self`, and it has no generic parameters or
 associated types. Dynamic dispatch is opt-in: generics stay statically
 dispatched.
 
+Closures are trait objects too: `dyn Fn(A) -> R`, `dyn FnMut(A) -> R` and
+`dyn FnOnce(A) -> R`, behind a reference or in a `Box`. A closure converts
+to one if its signature matches and it is callable that way (one that
+changes its captures is not a `dyn Fn`; one that moves out of them is only a
+`dyn FnOnce`). Calling a `Box<dyn FnOnce()>` consumes the box:
+
+```xero
+let mut handlers: Vec<Box<dyn Fn(i32) -> i32>> = Vec.new()
+handlers.push(Box.new(|x| x + 1))           // parameter types from the `dyn Fn`
+handlers.push(Box.new(move |x| x * k))
+for h in &handlers { println(h(10)) }
+
+let cleanup: Box<dyn FnOnce()> = Box.new(move || println("closing {}", path))
+cleanup()                                   // runs once; the box is gone
+```
+
+`Send` and `Sync` can be added to a trait object's type, after the trait:
+`Box<dyn Shape + Send>`, `&dyn Shape + Sync`, `Box<dyn FnOnce() -> i32 + Send>`.
+The `+` belongs to the `dyn`, as in `impl A + B`: `&dyn Shape + Sync` is a
+reference to a `dyn Shape + Sync`. No other trait can be added (section 4,
+"Send and Sync").
+
 ## 7. Expressions and statements
 
 * `let x = e`, `let mut x: T = e` and `let (a, b) = pair`. Every variable must
   be initialized when it is declared.
 * `if c { a } else { b }` is an expression. `if x is Some(v) { ... }` matches
-  and binds in a single step.
+  and binds in a single step. An `if` without `else` has the value `()`, so
+  using one as a value (`let x = if c { 1 }`) is an error.
+* An expression statement must do something: a value that is computed and
+  thrown away (`x + 1`, `-2`, a literal, `&x`, a closure) is an error.
 * `match value { pattern => expr ... }` must be exhaustive.
 * `while cond { }`, `while x is Some(v) { }`, `loop { ... break value }`.
 * `for i in 0..n`, `for i in a..=b`, `for x in &array`, `for x in slice`,
@@ -570,6 +695,12 @@ automatically.
   `for` and `is` (in the condition of an `if` or `while`, wrap it in
   parentheses: `if p is (Point { x: 0, .. }) { ... }`).
 * Every alternative of `A | B` binds the same names: `Ok(s) | Err(s) => s`.
+* When the matched value is an enum, a bare name that is one of its variants
+  means that variant: `Red => ...` matches `Color.Red`. Any other bare name is
+  a binding, which matches everything.
+* An arm that can never match, because the arms before it already match
+  every value it would, is an error. This also catches a misspelt variant
+  (`Gren => ...` is a binding), unless it is the last arm.
 
 ### Integer semantics
 
@@ -661,10 +792,10 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 
 | Module | Contents |
 |---|---|
-| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`, `Future`, `Poll`, `Context`, `Waker` |
+| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
 | `std.mem` | `Box<T>` (`new get get_mut set into_inner as_ptr`; method calls reach the boxed value), `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
-| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
+| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice contains iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
 | `std.string` | `String`: `from new from_utf8 push_str push_byte push_int as_str as_bytes into_bytes len is_empty truncate equals clear`, `+` and `+=` with a `&str`, every `str` method, and `is_utf8` |
 | `std.collections` | `HashMap<K, V>` (`new with_capacity len is_empty insert get get_mut contains_key remove get_or_insert_with clear iter keys values`, `map[&key]`), `HashSet<T>` (`new len is_empty insert contains remove clear iter`), `TreeMap<K, V>` in key order (`new len is_empty insert get get_mut contains_key remove first last clear iter keys values`), `VecDeque<T>` (`new len is_empty push_back push_front pop_back pop_front front back get get_mut clear iter`, `d[i]`). Map and set lookups take any borrowed form of the key (`&str` for a `String` key) |
 | `std.math` | `min max clamp abs isqrt sqrt pow_int gcd PI E` |
@@ -702,7 +833,11 @@ fn main() {
 
 `format` builds a `String` from a format string and arguments; `print`,
 `println`, `eprint` and `eprintln` take the same arguments. The format string
-must be a literal: it is checked, and turned into code, at compile time.
+must be a literal: it is checked, and turned into code, at compile time. A
+literal first argument is always a format string, so `println("{}")` is an
+error (no argument for `{}`) and `{{` is always `{`. Any other single argument
+`x` means `"{}", x`: `println(name)` prints `name` with `Display`, and, like
+every argument, borrows it (`name` stays usable).
 
 ```xero
 let name = "Ada"
@@ -721,6 +856,10 @@ println("{:08.3} {:x}", 3.14159, 255)          // 0003.142 ff
 | `{:.2}` | 2 digits after the point |
 | `{:x}` `{:X}` `{:b}` `{:o}` | an integer in hex, upper-case hex, binary or octal |
 | `{{` `}}` | a literal brace |
+
+Floats print the shortest digits that read back as the same value, in full
+rather than with an exponent (`0.1`, `1e20` as `100000000000000000000.0`,
+`1e-7` as `0.0000001`); `{:.2}` rounds the exact value half to even.
 
 Every argument must be used, and `{}` needs the `Display` trait. Implement it
 to format your own types:
@@ -979,8 +1118,19 @@ fn main() {
 * An `async fn` cannot call itself (its future would contain itself), and
   `.await` is not allowed in plain closures.
 * `try` and `throw` work in an `async fn` returning a `Result` (or
-  `Option`). In an `async { ... }` block they don't, because the block has
-  no declared return type: use an `async fn`.
+  `Option`). An `async` block that uses them (or `return`) declares its
+  result type, like a closure does its return type:
+
+  ```xero
+  let f = async move -> Result<usize, Error> {
+      let n = try conn.read(&mut buf).await
+      if n == 0 { throw io.error_from(104) }
+      Ok(n)
+  }
+  ```
+
+  Without the type, `try` there is an error that asks for it: the block's
+  type is otherwise known only from its final expression.
 * A future holds the locals that live across an `.await`, and is passed
   around by value. Keep large buffers on the heap (`Vec<u8>`) rather than in
   an array local of an `async fn`: arrays of a few KB there make compiling
@@ -1097,7 +1247,11 @@ textutil = { git = "https://github.com/someone/textutil", rev = "v1.2.0" }
 
 Inside a project, `xeroc build`, `xeroc run`, `xeroc check` and `xeroc test`
 take no file name. `build` writes `build/<name>` (a library builds
-`build/<name>.o`). A dependency is imported by its name, which loads its
+`build/<name>.o`). Given a file of the project (`xeroc check
+tests/parse.xr`), they compile it with the project's modules and
+dependencies; diagnostics show paths relative to the project. Like `xeroc
+build`, this resolves the project's dependencies first, which can fetch git
+dependencies and write `xero.lock` (use `--locked` to refuse changes). A dependency is imported by its name, which loads its
 `src/lib.xr`, or as `geometry.shapes` for its `src/shapes.xr`. Git
 dependencies are fetched into `build/deps` at the given tag, branch or commit,
 and pinned to an exact commit in `xero.lock` (see Lock files below);
@@ -1107,7 +1261,7 @@ dependencies of dependencies are included.
 functions in a separate process, with overflow checks on. A test passes when it
 returns, and fails when it panics, which `assert`, `assert_eq` and `assert_ne`
 do with a message showing the values. `xeroc test name` runs only the tests
-whose name, or file name, contains `name`.
+whose full name (`file.test_name`, as the report prints it) contains `name`.
 
 ```xero
 import greeting
@@ -1119,7 +1273,7 @@ fn test_hello() {
 
 ```console
 $ xeroc test
-test greeting::test_hello ... ok
+test greeting.test_hello ... ok
 
 1 passed, 0 failed
 ```

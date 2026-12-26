@@ -1,0 +1,31 @@
+// Recursive types whose instances stay finite: the same parameters, or the
+// parameters swapped.
+struct P<X, Y> {
+    x: X
+    y: Y
+    swap: Option<Box<P<Y, X>>>
+}
+
+enum List<T> {
+    Nil
+    Cons(T, Box<List<T>>)
+}
+
+fn main() {
+    let p: P<i32, bool> = P { x: 1, y: true, swap: Some(Box.new(P { x: false, y: 2, swap: None })) }
+    println(p.x)
+    match &p.swap {
+        Some(b) => println(b.get().y)
+        None => {}
+    }
+    let l = List.Cons(1, Box.new(List.Cons(2, Box.new(List.Nil))))
+    match l {
+        List.Cons(a, _) => println(a)
+        List.Nil => {}
+    }
+}
+
+// output:
+// 1
+// 2
+// 1

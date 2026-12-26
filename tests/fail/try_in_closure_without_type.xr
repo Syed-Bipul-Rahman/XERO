@@ -1,0 +1,17 @@
+fn num(x: i32) -> Result<i32, i32> {
+    if x > 0 {
+        Ok(x)
+    } else {
+        Err(x)
+    }
+}
+
+fn main() {
+    // no captures: this is not a function returning `impl Trait`
+    let f = || {
+        let a = try num(1)
+        Ok(a)
+    }
+}
+// error: `try` in a closure needs its return type
+// help: give the closure a return type

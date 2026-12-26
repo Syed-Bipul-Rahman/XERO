@@ -143,14 +143,6 @@ impl Display for Ipv4Addr {
     }
 }
 
-impl Print for Ipv4Addr {
-    fn write_to(&self, fd: i32) {
-        let mut s = String.new()
-        self.fmt(&mut s)
-        write_str(fd, s.as_str())
-    }
-}
-
 /// An IPv4 address and a port: "127.0.0.1:8080".
 pub copy struct SocketAddr {
     ip: Ipv4Addr
@@ -224,14 +216,6 @@ impl Display for SocketAddr {
         self.ip.fmt(out)
         out.push_byte(':')
         out.push_int(self.port as i64)
-    }
-}
-
-impl Print for SocketAddr {
-    fn write_to(&self, fd: i32) {
-        let mut s = String.new()
-        self.fmt(&mut s)
-        write_str(fd, s.as_str())
     }
 }
 

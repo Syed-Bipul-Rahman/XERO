@@ -1,0 +1,10 @@
+enum Color {
+    Red
+    Green
+}
+
+fn main() {
+    let c = Red
+}
+// error: cannot find value `Red` in this scope
+// help: `Red` is a variant of `Color`: write `Color.Red`
