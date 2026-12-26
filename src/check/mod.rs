@@ -2097,7 +2097,10 @@ impl Checker {
             return true;
         }
         match t {
-            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            // memory reached through a raw pointer matters only if it can
+            // hold a reference (a `String`'s bytes cannot)
+            Ty::Ptr(e) => self.has_refs(e) || self.mutable_behind_in(e, depth + 1, seen),
             Ty::Ref(e, _) | Ty::Array(e, _) | Ty::Slice(e) => {
                 self.mutable_behind_in(e, depth + 1, seen)
             }
@@ -2329,6 +2332,13 @@ impl Checker {
             }
         }
         Some(args)
+    }
+
+    /// A prelude helper that only compiler-generated code calls (named
+    /// `fmt__...`); user code cannot name it.
+    pub fn is_internal_fn(&self, fid: FnId) -> bool {
+        let f = &self.fns[fid as usize];
+        Some(f.module) == self.prelude && is_internal_name(&f.decl.name.name)
     }
 
     /// Why no inherent method `name` applies to `t` when one exists but its
@@ -4031,6 +4041,11 @@ fn collect_expr_tys(e: &xir::Expr, out: &mut Vec<Ty>) {
 }
 
 /// Visit direct sub-expressions of an XIR expression.
+/// Names of prelude helpers for compiler-generated code (`fmt__display`).
+pub fn is_internal_name(name: &str) -> bool {
+    name.starts_with("fmt__")
+}
+
 pub fn xir_children<'e>(e: &'e xir::Expr, f: &mut dyn FnMut(&'e xir::Expr)) {
     use xir::ExprKind as K;
     fn place<'e>(p: &'e xir::Place, f: &mut dyn FnMut(&'e xir::Expr)) {

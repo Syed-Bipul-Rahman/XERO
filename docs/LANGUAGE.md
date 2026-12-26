@@ -70,7 +70,7 @@ are private by default. `pub` exports them, and `private` states the default
 explicitly. Struct fields are private to their module unless they are marked `pub`.
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
-`Result`, `Ok`, `Err`, `Print`, `print`, `println`, `eprint`, `eprintln`,
+`Result`, `Ok`, `Err`, `Display`, `print`, `println`, `eprint`, `eprintln`,
 `format`, `panic`, `assert`, `assert_eq`, `assert_ne`, the operator and
 iterator traits, `Vec`, `String`, `Box`, `HashMap`, `HashSet`, `TreeMap` and
 `VecDeque` (section 10).
@@ -409,11 +409,11 @@ trait Solid extends Shape {                         // supertraits
 impl Shape for Circle { fn area(&self) -> f64 { ... } }
 
 fn total<T: Shape>(items: &[T]) -> f64 { ... }
-fn show<T>(x: T) where T: Shape + Print { ... }
+fn show<T>(x: T) where T: Shape + Display { ... }
 
 struct Stack<T> { items: Vec<T> }
 impl<T> Stack<T> { ... }
-impl<T: Print> Print for Stack<T> { ... }
+impl<T: Display> Display for Stack<T> { ... }
 ```
 
 * Generics are **monomorphized**: each instantiation compiles to specialized
@@ -742,7 +742,7 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 
 | Module | Contents |
 |---|---|
-| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
+| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
 | `std.mem` | `Box<T>` (`new get get_mut set into_inner as_ptr`; method calls reach the boxed value), `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
 | `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice contains iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
@@ -783,7 +783,11 @@ fn main() {
 
 `format` builds a `String` from a format string and arguments; `print`,
 `println`, `eprint` and `eprintln` take the same arguments. The format string
-must be a literal: it is checked, and turned into code, at compile time.
+must be a literal: it is checked, and turned into code, at compile time. A
+literal first argument is always a format string, so `println("{}")` is an
+error (no argument for `{}`) and `{{` is always `{`. Any other single argument
+`x` means `"{}", x`: `println(name)` prints `name` with `Display`, and, like
+every argument, borrows it (`name` stays usable).
 
 ```xero
 let name = "Ada"

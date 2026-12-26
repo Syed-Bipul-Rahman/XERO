@@ -148,12 +148,6 @@ pub fn is_utf8(b: &[u8]) -> bool {
     true
 }
 
-impl Print for String {
-    fn write_to(&self, fd: i32) {
-        write_str(fd, self.as_str())
-    }
-}
-
 /// `s + "text"`: append, reusing the string's buffer.
 impl Add<&str> for String {
     fn add(mut self, other: &str) -> String {

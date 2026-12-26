@@ -55,7 +55,7 @@ impl Describe for bool {
     fn describe(&self) -> &str { "a bool" }
 }
 
-fn show<T>(value: T) where T: Describe + Print {
+fn show<T>(value: T) where T: Describe + Display {
     print(value)
     print(" is ")
     println(value.describe())

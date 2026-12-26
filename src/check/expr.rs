@@ -3653,10 +3653,28 @@ impl<'a> FnCx<'a> {
                 return Err(d);
             }
         }
-        if let Err(d) =
+        if let Err(mut d) =
             self.ck
                 .check_bounds_in(&fn_generics, &slots[n_impl..], fmodule, span, base.clone())
         {
+            // a bound of a compiler helper (`fmt__display`): about the
+            // user's call, not the helper
+            if self.ck.is_internal_fn(fid) {
+                d.notes.clear();
+                if let Some(i) = d.message.find(" (required by `") {
+                    d.message.truncate(i);
+                }
+                let t = slots.get(n_impl).map(|t| self.ts(t)).unwrap_or_default();
+                match self.ck.fns[fid as usize].decl.name.name.as_str() {
+                    "fmt__float" => {
+                        d = Diagnostic::new(span, format!("a precision (`{{:.2}}`) is for numbers, but this argument is `{t}`"));
+                    }
+                    "fmt__radix" => {
+                        d = Diagnostic::new(span, format!("`{{:x}}`, `{{:X}}`, `{{:b}}` and `{{:o}}` are for integers, but this argument is `{t}`"));
+                    }
+                    _ => {}
+                }
+            }
             // an untyped literal argument (`m.get(&10)`) may just need another
             // numeric type: if one satisfies the bounds, check again with it
             for a in &xs {
