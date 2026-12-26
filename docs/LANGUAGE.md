@@ -197,6 +197,9 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
    (`take(out.stdout)`) leaves its other fields usable; they are destroyed with
    it at the end of its scope. The moved field, and the value as a whole, can't
    be used again (a struct with a `drop` block can't have fields moved out).
+   This works in `async fn`s too, across `.await`s; a future dropped while
+   suspended destroys only the fields still in place. (Captures of closures
+   and `async` blocks still move as a whole.)
 
 ```xero
 struct Resource { id: i32 }

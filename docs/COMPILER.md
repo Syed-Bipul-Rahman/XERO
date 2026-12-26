@@ -180,7 +180,9 @@ locals are fields of the frame, and the entry dispatches on the saved state to
 the code after each suspension. Since registers do not survive a suspension,
 operands evaluated before one are first stored in locals (`spill_suspends`).
 Drop glue for a frame drops the locals whose flags are set, which handles a
-future dropped before it finishes.
+future dropped before it finishes. Fields moved out of a local one at a time
+(`take(o.a)`) have their "moved out" flags in the frame too, after the drop
+flags, so the glue skips them.
 
 ## Trait objects
 
