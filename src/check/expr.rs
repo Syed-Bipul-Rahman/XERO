@@ -59,6 +59,10 @@ pub struct FnCx<'a> {
     pub overrides: HashMap<Span, Ty>,
     /// Locals whose type came from a defaulted literal, with that literal's key.
     pub defaulted: HashMap<LocalId, Span>,
+    /// Types a closure argument's parameters get from generic arguments
+    /// inferred from defaulted literals (`fold(0, |a, b| ...)`), with the
+    /// literal: such a parameter can still retype the literal.
+    pub literal_params: Vec<(Ty, Span)>,
     /// Untyped literals that took the default type (`i32`/`f64`).
     pub default_lits: std::collections::HashSet<Span>,
     /// First defaulted literal found to need a different type.
@@ -212,6 +216,7 @@ fn check_fn_inner(
         unsafe_depth: 0,
         overrides: overrides.clone(),
         defaulted: HashMap::new(),
+        literal_params: Vec::new(),
         default_lits: Default::default(),
         pending: None,
         fn_name: name.clone(),
@@ -715,6 +720,8 @@ impl<'a> FnCx<'a> {
                         ..
                     }),
                 ) if t == l => self.defaulted_expr(inner),
+                // a block (a function body) ending in such a value
+                (_, Some(t)) => self.defaulted_expr(t),
                 _ => None,
             },
             _ => None,
@@ -737,6 +744,19 @@ impl<'a> FnCx<'a> {
 
     /// Remember that the literal `key` should have had type `want`.
     fn want_literal_type(&mut self, key: Span, have: &Ty, want: &Ty) {
+        // `&[1, 2]` / `[1, 2]` for `&[i64]` / `[i64; 2]`: the elements
+        fn elem(t: &Ty) -> &Ty {
+            match t {
+                Ty::Ref(t, _) | Ty::Array(t, _) | Ty::Slice(t) => elem(t),
+                t => t,
+            }
+        }
+        let (have, want) = match (have, want) {
+            (Ty::Ref(..) | Ty::Array(..), Ty::Ref(..) | Ty::Array(..) | Ty::Slice(..)) => {
+                (elem(have), elem(want))
+            }
+            _ => (have, want),
+        };
         let numeric = |t: &Ty| t.is_int() || t.is_float();
         if self.pending.is_none()
             && numeric(have)
@@ -2706,6 +2726,8 @@ impl<'a> FnCx<'a> {
         }
         let offset = out.len();
         let hints = std::mem::take(&mut self.arg_hints);
+        // slots filled from a defaulted literal argument, with its key
+        let mut literal_slots: Vec<(usize, Span)> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let tpl = &param_tpls[offset + i];
             let mut exp = subst_known(&slots, tpl);
@@ -2714,6 +2736,8 @@ impl<'a> FnCx<'a> {
                     exp = self.ck.normalize(t, a.span).ok();
                 }
             }
+            // (the type of a hinted argument still has to fill in `F` itself)
+            let from_hint = exp.is_none();
             if exp.is_none() {
                 // a closure for an `F: Fn(A) -> R` parameter learns `A` from the bound
                 if let Some(Some(h)) = hints.get(offset + i) {
@@ -2723,9 +2747,15 @@ impl<'a> FnCx<'a> {
                         .map(|(j, s)| s.clone().unwrap_or(Ty::Param(j as u32)))
                         .collect();
                     exp = Some(h.subst(&partial));
+                    self.literal_params = literal_slots
+                        .iter()
+                        .filter_map(|&(j, k)| slots[j].clone().map(|t| (t, k)))
+                        .collect();
                 }
             }
-            let v = self.expr(a, exp.as_ref())?;
+            let v = self.expr(a, exp.as_ref());
+            self.literal_params.clear();
+            let v = v?;
             // the closure's actual signature fills in the bound's unknowns
             // (`U` in `map<U, F: Fn(&T) -> U>`)
             if let (Some(Some(h)), Some((ps, r, _))) =
@@ -2736,9 +2766,10 @@ impl<'a> FnCx<'a> {
                     slots = trial;
                 }
             }
-            let exp = if matches!(exp, Some(Ty::FnPtr(..)))
-                && !matches!(v.ty, Ty::FnPtr(..))
-                && tpl.has_params()
+            let exp = if from_hint
+                || (matches!(exp, Some(Ty::FnPtr(..)))
+                    && !matches!(v.ty, Ty::FnPtr(..))
+                    && tpl.has_params())
             {
                 None
             } else {
@@ -2747,6 +2778,11 @@ impl<'a> FnCx<'a> {
             if exp.is_none() {
                 let mut trial = slots.clone();
                 if match_template(tpl, &v.ty, &mut trial) {
+                    if let (Ty::Param(j), Some(k)) = (tpl, self.defaulted_expr(&v)) {
+                        if slots.get(*j as usize).is_some_and(|s| s.is_none()) {
+                            literal_slots.push((*j as usize, k));
+                        }
+                    }
                     slots = trial;
                 } else if let Ty::Ref(inner, m) = &v.ty {
                     // &[T; N] argument for a &[T] parameter

@@ -1,0 +1,66 @@
+// More types inferred: named functions for `F: Fn(..)` parameters, a
+// counter returned as `usize`, `fold(0, ..)` over `usize`, and an array
+// literal variable passed as a slice of another integer type.
+
+fn dbl(x: i32) -> i32 {
+    x * 2
+}
+
+fn same<T>(x: T) -> T {
+    x
+}
+
+fn neg(x: i64) -> i64 {
+    -x
+}
+
+fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 {
+    f(x)
+}
+
+fn total<F: FnMut(i64) -> i64>(v: &Vec<i64>, f: F) -> i64 {
+    let mut f = f
+    let mut t = 0
+    for x in v.iter() {
+        t += f(*x)
+    }
+    t
+}
+
+fn count(v: &Vec<i64>) -> usize {
+    let mut n = 0
+    for x in v.iter() {
+        n += 1
+    }
+    n
+}
+
+fn sum(xs: &[i64]) -> i64 {
+    let mut t = 0
+    for x in xs {
+        t += *x
+    }
+    t
+}
+
+fn main() {
+    println("{} {}", apply(dbl, 4), apply(same, 5))
+    let mut v: Vec<i64> = Vec.new()
+    v.push(2)
+    v.push(3)
+    println("{} {}", total(&v, neg), count(&v))
+    let mut u: Vec<usize> = Vec.new()
+    u.push(1)
+    u.push(2)
+    let s = u.iter().fold(0, |a, b| a + *b)
+    let f = u.iter().fold(0.5, |acc, x| acc + *x as f32)
+    println("{} {}", s, f)
+    let a = [1, 2]
+    println(sum(&a))
+}
+
+// output:
+// 8 5
+// -5 2
+// 3 3.5
+// 3

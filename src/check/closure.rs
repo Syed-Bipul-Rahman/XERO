@@ -497,6 +497,7 @@ impl FnCx<'_> {
             unsafe_depth: 0,
             overrides: self.overrides.clone(),
             defaulted: HashMap::new(),
+            literal_params: Vec::new(),
             default_lits: Default::default(),
             pending: None,
             fn_name: fn_name.to_string(),
@@ -523,6 +524,12 @@ impl FnCx<'_> {
         }
         for (p, t) in c.params.iter().zip(ptys) {
             let id = inner.new_local(&p.name.name, t.clone(), p.mutable, p.name.span, false);
+            // typed by a defaulted literal of the call (`fold(0, |a, b| ..)`)
+            if p.ty.is_none() {
+                if let Some((_, k)) = self.literal_params.iter().find(|(lt, _)| lt == t) {
+                    inner.defaulted.insert(id, *k);
+                }
+            }
             if p.name.name != "_" {
                 inner.declare(&p.name.name, id);
             }
