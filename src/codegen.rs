@@ -43,15 +43,10 @@ pub struct Codegen<'a> {
     glue_queue: Vec<Ty>,
     intrinsics: BTreeSet<String>,
     externs: HashMap<String, (Vec<Ty>, Ty, bool)>,
-    /// `export fn`s (parameter and result types): they keep the C calling
-    /// convention.
-    exports: HashMap<String, (Vec<Ty>, Ty)>,
+    /// `export fn`s: they keep the C calling convention. (Only scalars
+    /// cross it today; `extern` functions may take memory values.)
+    exports: HashSet<String>,
     layouts: RefCell<HashMap<Ty, (u64, u64)>>,
-    /// C-convention functions whose address is taken as a Xero `fn`
-    /// value with memory values in its signature: they are called through
-    /// an adapter (made once, collected in `adapter_fns`).
-    adapters: HashSet<String>,
-    adapter_fns: String,
     // per function
     func: Option<&'a Func>,
     /// `async fn` instances by frame id (their locals give the frame layout).
@@ -122,14 +117,9 @@ pub fn generate<'a>(
             .funcs
             .iter()
             .filter(|f| f.export)
-            .map(|f| {
-                let ps = f.params.iter().map(|p| f.locals[*p as usize].ty.clone());
-                (f.name.clone(), (ps.collect(), f.ret.clone()))
-            })
+            .map(|f| f.name.clone())
             .collect(),
         layouts: RefCell::new(HashMap::new()),
-        adapters: HashSet::new(),
-        adapter_fns: String::new(),
         func: None,
         frames: prog
             .funcs
@@ -363,8 +353,6 @@ impl<'a> Codegen<'a> {
         while let Some(t) = self.glue_queue.pop() {
             self.drop_glue(&t);
         }
-        let adapters = std::mem::take(&mut self.adapter_fns);
-        self.out.push_str(&adapters);
         let ut = self.usize_ty();
         let _ = writeln!(self.globals, "@xero.argc = internal global {ut} 0");
         let _ = writeln!(self.globals, "@xero.argv = internal global ptr null");
@@ -2095,7 +2083,13 @@ impl<'a> Codegen<'a> {
                 self.ins(&format!("{r2} = insertvalue {fty} {r1}, {us} {n}, 1"));
                 r2
             }
-            K::FnRef(name) => self.fn_ref(name),
+            K::FnRef(name) => {
+                if self.is_extern_name(name) {
+                    format!("@{name}")
+                } else {
+                    quote(name)
+                }
+            }
             K::CallPtr(f, args) => {
                 let fp = self.expr(f);
                 self.call(&fp, None, args, &e.ty, false, None)
@@ -2327,63 +2321,6 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    /// A function as a `fn` value. Calls through `fn` values use the Xero
-    /// calling convention, so a C function (`extern`, `export fn`) with
-    /// memory-value parameters or result is reached through an adapter.
-    fn fn_ref(&mut self, name: &str) -> String {
-        let (callee, _, c_abi) = self.callee(name);
-        let sig = match self.externs.get(name) {
-            Some((ps, r, false)) => Some((ps.clone(), r.clone())),
-            Some(_) => None,
-            None => self.exports.get(name).cloned(),
-        };
-        let Some((params, ret)) = sig.filter(|_| c_abi) else {
-            return callee;
-        };
-        if !params.iter().chain([&ret]).any(|t| self.is_mem(t)) {
-            return callee;
-        }
-        let adapter = quote(&format!("xero.adapter.{name}"));
-        if !self.adapters.insert(name.to_string()) {
-            return adapter;
-        }
-        let mut ps = Vec::new();
-        let mut body = String::new();
-        let mut args = Vec::new();
-        let sret = self.is_mem(&ret);
-        if sret {
-            ps.push("ptr noalias %sret".to_string());
-        }
-        for (i, t) in params.iter().enumerate() {
-            let lt = self.llty(t);
-            if self.is_mem(t) {
-                ps.push(format!("ptr %p{i}"));
-                let _ = writeln!(body, "  %v{i} = load {lt}, ptr %p{i}");
-                args.push(format!("{lt} %v{i}"));
-            } else {
-                ps.push(format!("{lt} %p{i}"));
-                args.push(format!("{lt} %p{i}"));
-            }
-        }
-        let rt = self.ret_llty(&ret);
-        let args = args.join(", ");
-        if sret {
-            let _ = writeln!(body, "  %r = call {rt} {callee}({args})");
-            let _ = writeln!(body, "  store {rt} %r, ptr %sret\n  ret void");
-        } else if rt == "void" {
-            let _ = writeln!(body, "  call void {callee}({args})\n  ret void");
-        } else {
-            let _ = writeln!(body, "  %r = call {rt} {callee}({args})\n  ret {rt} %r");
-        }
-        let _ = writeln!(
-            self.adapter_fns,
-            "define internal {} {adapter}({}) nounwind {{\nentry:\n{body}}}\n",
-            if sret { "void".to_string() } else { rt },
-            ps.join(", ")
-        );
-        adapter
-    }
-
     /// The callee of a direct call: its symbol, the full function type for
     /// a variadic extern, and whether it uses the C calling convention.
     fn callee(&self, name: &str) -> (String, Option<String>, bool) {
@@ -2392,7 +2329,7 @@ impl<'a> Codegen<'a> {
         (
             callee,
             self.extern_sig(name),
-            ext || self.exports.contains_key(name),
+            ext || self.exports.contains(name),
         )
     }
 
