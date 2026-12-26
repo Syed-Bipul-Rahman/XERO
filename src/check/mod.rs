@@ -1020,9 +1020,9 @@ impl Checker {
             }
         }
         // node: (adt, parameter); edges: node -> (node, expanding, field span)
-        let mut edges: HashMap<(AdtId, usize), Vec<((AdtId, usize), bool, Span)>> = HashMap::new();
-        for id in 0..self.adts.len() {
-            let a = &self.adts[id];
+        type Node = (AdtId, usize);
+        let mut edges: HashMap<Node, Vec<(Node, bool, Span)>> = HashMap::new();
+        for (id, a) in self.adts.iter().enumerate() {
             if a.generics.is_empty() {
                 continue;
             }

@@ -98,11 +98,11 @@ fn go(e: X, locals: &mut Vec<xir::Local>) -> (X, Esc) {
                 let a = v.pop().unwrap();
                 K::Binary(op, Box::new(a), Box::new(b))
             }
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::Call(n, args) => match operands(args, &mut esc, locals, &mut pre, &mut scope) {
             Ok(v) => K::Call(n, v),
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::CallPtr(f, args) => {
             let mut all = vec![*f];
@@ -112,28 +112,28 @@ fn go(e: X, locals: &mut Vec<xir::Local>) -> (X, Esc) {
                     let f = v.remove(0);
                     K::CallPtr(Box::new(f), v)
                 }
-                Err(t) => diverge(t, &mut tail),
+                Err(t) => diverge(*t, &mut tail),
             }
         }
         K::Intrinsic(i, xs) => match operands(xs, &mut esc, locals, &mut pre, &mut scope) {
             Ok(v) => K::Intrinsic(i, v),
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::Struct(xs) => match operands(xs, &mut esc, locals, &mut pre, &mut scope) {
             Ok(v) => K::Struct(v),
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::Tuple(xs) => match operands(xs, &mut esc, locals, &mut pre, &mut scope) {
             Ok(v) => K::Tuple(v),
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::Array(xs) => match operands(xs, &mut esc, locals, &mut pre, &mut scope) {
             Ok(v) => K::Array(v),
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::Variant(i, xs) => match operands(xs, &mut esc, locals, &mut pre, &mut scope) {
             Ok(v) => K::Variant(i, v),
-            Err(t) => diverge(t, &mut tail),
+            Err(t) => diverge(*t, &mut tail),
         },
         K::Assign(p, v) => {
             let v = sub(*v, &mut esc, locals);
@@ -238,7 +238,7 @@ fn operands(
     locals: &mut Vec<xir::Local>,
     pre: &mut Vec<Stmt>,
     scope: &mut Vec<LocalId>,
-) -> Result<Vec<X>, X> {
+) -> Result<Vec<X>, Box<X>> {
     let mut done = Vec::new();
     let mut last = None;
     for (i, a) in xs.into_iter().enumerate() {
@@ -262,7 +262,7 @@ fn operands(
                 spill(a, locals, pre, scope);
             }
         }
-        return Err(tail);
+        return Err(Box::new(tail));
     }
     // the operation builds its value as it reads its operands (moving each
     // into place), so every operand up to the last one that can exit is
