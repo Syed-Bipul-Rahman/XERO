@@ -1,0 +1,17 @@
+// An `async { }` block has no declared result type, so `try` cannot know
+// what to return (the message used to show an internal type name).
+fn num(x: i32) -> Result<i32, i32> {
+    if x > 0 {
+        Ok(x)
+    } else {
+        Err(x)
+    }
+}
+
+fn main() {
+    let f = async {
+        let a = try num(1)
+        Ok(a + 1)
+    }
+}
+// error: `try` is not supported in an `async { }` block yet

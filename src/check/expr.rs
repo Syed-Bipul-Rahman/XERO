@@ -1635,10 +1635,7 @@ impl<'a> FnCx<'a> {
             E::Return(v) => {
                 let rt = self.ret_ty.clone();
                 if rt == super::closure::UNKNOWN_RET {
-                    if self.captures.is_none() {
-                        return self.err(span, "`return` is not allowed in a function returning `impl Trait`; make the value the block's final expression");
-                    }
-                    return self.err(span, "to use `return` in a closure, give it a return type: `|x: i32| -> i32 { ... }`");
+                    return self.no_declared_ret("return", "i32", span);
                 }
                 let val = match v {
                     Some(v) if self.async_cx.is_some() => {
@@ -1669,6 +1666,9 @@ impl<'a> FnCx<'a> {
             E::Try(inner) => self.try_expr(inner, span),
             E::Throw(inner) => {
                 let rt = self.ret_ty.clone();
+                if rt == super::closure::UNKNOWN_RET {
+                    return self.no_declared_ret("throw", "Result<i32, E>", span);
+                }
                 let Some((rid, args)) = self.result_parts(&rt) else {
                     return self.err(span, format!("`throw` requires the function to return `Result<T, E>`, but it returns `{}`", self.ts(&rt)));
                 };
@@ -5591,11 +5591,33 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    /// `return`, `throw` or `try` where the result type is not declared:
+    /// in a closure without `-> T`, an `async { }` block, or a function
+    /// returning `impl Trait`.
+    fn no_declared_ret<T>(&self, what: &str, example: &str, span: Span) -> Result<T> {
+        let closure = self
+            .fn_name
+            .rsplit('.')
+            .next()
+            .is_some_and(|n| n.starts_with("closure#"));
+        let msg = if closure && self.async_cx.is_some() {
+            format!("`{what}` is not supported in an `async {{ }}` block yet (it has no declared result type); move the code into an `async fn`")
+        } else if closure {
+            format!("to use `{what}` in a closure, give it a return type: `|x: i32| -> {example} {{ ... }}`")
+        } else {
+            format!("`{what}` is not allowed in a function returning `impl Trait`; make the value the block's final expression")
+        };
+        self.err(span, msg)
+    }
+
     /// `try e`: unwrap `Ok`/`Some` or return the `Err`/`None` early.
     fn try_expr(&mut self, inner: &ast::Expr, span: Span) -> Result<X> {
         let v = self.expr(inner, None)?;
         let vty = v.ty.clone();
         let rt = self.ret_ty.clone();
+        if rt == super::closure::UNKNOWN_RET {
+            return self.no_declared_ret("try", "Result<i32, E>", span);
+        }
         let tmp = self.synthetic("try", vty.clone(), span);
         if let Some((rid, args)) = self.result_parts(&vty) {
             let Some((_, rargs)) = self.result_parts(&rt) else {
