@@ -319,6 +319,7 @@ matches and more.
 - [Learn Xero](docs/guide/README.md): a tutorial, for programmers new to Xero
 - [Language reference](docs/LANGUAGE.md): the complete language and standard library
 - [Compiler architecture](docs/COMPILER.md): how `xeroc` works
+- [Compatibility policy](docs/COMPATIBILITY.md): what stays stable in 1.x
 - [Roadmap](docs/ROADMAP.md) and [plan to 1.0](docs/V1_PLAN.md)
 - [Changelog](CHANGELOG.md)
 
