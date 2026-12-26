@@ -1177,6 +1177,17 @@ impl<'a> Ck<'a> {
     /// `storing`: the callee writes through raw pointers, so it can also
     /// store into values reached by shared references (`ch.send(&x)`).
     fn flow_into_mut_args(&mut self, args: &[Expr], per: &[Loans], span: Span, storing: bool) {
+        // a closure argument that is given a `&mut` to something holding
+        // references can store its captured references there (`m.with(|o|
+        // *o = Some(&s))`): the call is as good as a storing one
+        let storing = storing
+            || args.iter().any(|a| match &a.ty {
+                Ty::Closure(id) => self.ck.closures[*id as usize]
+                    .params
+                    .iter()
+                    .any(|p| matches!(p, Ty::Ref(t, true) if self.ck.has_refs(t))),
+                _ => false,
+            });
         for (i, a) in args.iter().enumerate() {
             let Ty::Ref(inner, m) = &a.ty else {
                 continue;
@@ -1237,7 +1248,40 @@ impl<'a> Ck<'a> {
                     .copied()
                     .filter(|o| self.loans[*o].root != loan.root)
                     .collect();
-                self.st.holders.entry(root).or_default().extend(add);
+                self.st.holders.entry(root).or_default().extend(add.clone());
+                // a value that reaches other memory through a raw pointer (a
+                // `MutexGuard` writing into its `Mutex`) stores there too:
+                // into what it borrows
+                if self.ck.mutable_behind_shared(inner) {
+                    let held: Loans = self.st.holders.get(&root).cloned().unwrap_or_default();
+                    let mut through = self.inner_loans(&held);
+                    through.extend(held.iter().copied());
+                    for h in through {
+                        let hl = self.loans[h].clone();
+                        if hl.root == loan.root || add.contains(&h) {
+                            continue;
+                        }
+                        // only into borrowed memory that can be changed
+                        // through a shared reference (the guard's `Mutex`),
+                        // not into what an owning container's elements borrow
+                        let Root::Local(hr) = hl.root.clone();
+                        let rt = self.f.locals[hr as usize].ty.deref_all().clone();
+                        if !self.ck.interior_target(&rt) {
+                            continue;
+                        }
+                        if hl.via_deref() {
+                            outside = true;
+                            continue;
+                        }
+                        let Root::Local(r2) = hl.root.clone();
+                        let add2: Vec<usize> = add
+                            .iter()
+                            .copied()
+                            .filter(|o| self.loans[*o].root != hl.root)
+                            .collect();
+                        self.st.holders.entry(r2).or_default().extend(add2);
+                    }
+                }
             }
             if outside {
                 self.check_store_behind_ref(&others, span);
@@ -1988,6 +2032,37 @@ fn place_through_raw(p: &Place) -> bool {
 /// Functions that write through raw pointers, directly or through a call:
 /// they can store an argument somewhere reachable from another argument
 /// even through a shared reference (interior mutability: `Channel.send`).
+/// Types whose fields a `&self` method changes through a raw pointer made
+/// from a shared reference (`&self.data as *T`): interior mutability, as in
+/// `Mutex` and `Atomic`.
+pub fn interior_mut_adts(funcs: &[Func]) -> HashSet<crate::types::AdtId> {
+    fn scan(f: &Func, e: &Expr, out: &mut HashSet<crate::types::AdtId>) {
+        if let K::Cast(inner, Ty::Ptr(_)) = &e.kind {
+            if let K::Borrow(p, _) = &inner.kind {
+                let mut cur = p;
+                while let Place::Field(b, _) = cur {
+                    cur = b;
+                }
+                if let Place::Deref(r) = cur {
+                    if let K::Use(Place::Local(l), _) = &r.kind {
+                        if let Ty::Ref(t, false) = &f.locals[*l as usize].ty {
+                            if let Ty::Adt(id, _) = &**t {
+                                out.insert(*id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::check::xir_children(e, &mut |c| scan(f, c, out));
+    }
+    let mut out = HashSet::new();
+    for f in funcs {
+        scan(f, &f.body, &mut out);
+    }
+    out
+}
+
 pub fn storing_fns(funcs: &[Func]) -> HashSet<String> {
     fn scan(e: &Expr, direct: &mut bool, calls: &mut Vec<String>) {
         match &e.kind {

@@ -1,0 +1,20 @@
+// A `Mutex` may hold references to values that outlive it.
+import std.sync.{Mutex}
+
+fn main() {
+    let s = String.from("kept")
+    let m: Mutex<Option<&String>> = Mutex.new(None)
+    {
+        m.lock().set(Some(&s))
+    }
+    m.with(|o| *o = Some(&s))
+    {
+        match *m.lock().get() {
+            Some(r) => println(r)
+            None => println("none")
+        }
+    }
+}
+
+// output:
+// kept

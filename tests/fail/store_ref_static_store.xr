@@ -1,0 +1,9 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+static mut G: Option<&String> = None
+fn main() {
+    {
+        let s = String.from("s")
+        unsafe { G = Some(&s) }
+    }
+}
+// error: statics cannot hold references (except `&str` literals)

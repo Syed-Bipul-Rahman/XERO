@@ -1,0 +1,11 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.sync.{Channel}
+fn main() {
+    let c: Channel<&String> = Channel.new()
+    {
+        let s = String.from("s")
+        c.send(&s)
+    }
+    println(c.recv())
+}
+// error: `s` does not live long enough: it is still borrowed by `c` after its scope ends

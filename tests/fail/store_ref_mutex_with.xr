@@ -1,0 +1,13 @@
+// The closure given to `Mutex.with` can store its captured reference in the
+// value it is handed (it used to compile).
+import std.sync.{Mutex}
+
+fn main() {
+    let m: Mutex<Option<&String>> = Mutex.new(None)
+    {
+        let s = String.from("secret")
+        m.with(|o| *o = Some(&s))
+    }
+    println(m.lock().get().is_some())
+}
+// error: `s` does not live long enough: it is still borrowed by `m` after its scope ends

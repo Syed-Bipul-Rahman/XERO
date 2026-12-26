@@ -376,6 +376,8 @@ pub struct Checker {
     pub summaries: HashMap<String, BTreeSet<(usize, bool)>>,
     /// Functions that write through raw pointers (see `borrowck::storing_fns`).
     pub storing: HashSet<String>,
+    /// Types with interior mutability (see `borrowck::interior_mut_adts`).
+    pub interior_mut: HashSet<AdtId>,
     /// Names, types and members for editors (`xeroc lsp`); `None` normally.
     pub recorder: Option<std::rc::Rc<std::cell::RefCell<record::Recorder>>>,
 }
@@ -447,6 +449,7 @@ impl Checker {
             closure_ids: HashMap::new(),
             summaries: HashMap::new(),
             storing: HashSet::new(),
+            interior_mut: HashSet::new(),
             recorder: None,
         }
     }
@@ -2144,6 +2147,23 @@ impl Checker {
     /// by writing through a raw pointer it reaches (interior mutability, as
     /// in `Channel`). False for plain data and plain references, such as a
     /// `&str`: what they point to cannot be written through them.
+    /// Is `t` (or a part of it held inline) a type with interior
+    /// mutability, which a shared borrow of it lets others change?
+    pub fn interior_target(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Adt(id, args) => {
+                self.interior_mut.contains(id)
+                    || self.adts[*id as usize].fields.iter().any(|f| {
+                        matches!(f, Ty::Adt(..) | Ty::Tuple(_) | Ty::Array(..))
+                            && self.interior_target(&f.subst(args))
+                    })
+            }
+            Ty::Tuple(ts) => ts.iter().any(|t| self.interior_target(t)),
+            Ty::Array(e, _) => self.interior_target(e),
+            _ => false,
+        }
+    }
+
     pub fn mutable_behind_shared(&self, t: &Ty) -> bool {
         self.mutable_behind_in(t, 0, &mut Vec::new())
     }
@@ -2168,6 +2188,10 @@ impl Checker {
                 .iter()
                 .any(|t| self.mutable_behind_in(t, depth + 1, seen)),
             Ty::Adt(id, args) => {
+                // a `&self` method changes it through a raw pointer
+                if self.interior_mut.contains(id) {
+                    return true;
+                }
                 if seen.contains(t) {
                     return false;
                 }
@@ -2993,6 +3017,7 @@ impl Checker {
             self.storing.remove(&f.name);
         }
         self.storing = crate::borrowck::storing_fns(&self.out_funcs);
+        self.interior_mut = crate::borrowck::interior_mut_adts(&self.out_funcs);
         for i in 0..self.out_funcs.len() {
             if let Err(ds) = crate::borrowck::check(self, &self.out_funcs[i]) {
                 self.diags.extend(ds);

@@ -1,0 +1,12 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.task.{Executor}
+async fn show(s: &String) -> usize { s.len() }
+fn main() {
+    let mut ex = Executor.new()
+    {
+        let s = String.from("s")
+        ex.start(show(&s))
+    }
+    ex.run()
+}
+// error: `s` does not live long enough: it is still borrowed by `ex` after its scope ends

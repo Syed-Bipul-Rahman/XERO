@@ -1,0 +1,11 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.collections.{VecDeque}
+fn main() {
+    let mut d: VecDeque<&String> = VecDeque.new()
+    {
+        let s = String.from("s")
+        d.push_front(&s)
+    }
+    println(d.len())
+}
+// error: `s` does not live long enough: it is still borrowed by `d` after its scope ends

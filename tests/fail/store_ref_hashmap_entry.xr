@@ -1,0 +1,13 @@
+// A reference stored into a longer-lived value outlives its referent: rejected.
+import std.collections.{HashMap}
+fn main() {
+    let mut m: HashMap<i32, &String> = HashMap.new()
+    let t = String.from("t")
+    {
+        let s = String.from("s")
+        let r = m.get_or_insert_with(1, || &t)
+        *r = &s
+    }
+    println(m.len())
+}
+// error: `s` does not live long enough: a reference to it would be stored in memory that outlives this function
