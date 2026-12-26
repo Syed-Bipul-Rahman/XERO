@@ -279,14 +279,75 @@ fn operands(
         .map(|i| i > last || (i < last && stays(&done[i], &done[i + 1..=last])))
         .collect();
     let mut out = Vec::new();
-    for (a, keep) in done.into_iter().zip(keep) {
-        if keep {
+    for (i, (a, keep)) in done.into_iter().zip(keep).enumerate() {
+        if keep && i < last {
+            // a borrow kept in place: its indexes are still read now, in
+            // source order (a spilled operand may change them through an
+            // alias), and only the borrow itself comes later
+            let a = match a.kind {
+                K::Borrow(p, m) => X {
+                    kind: K::Borrow(hoist_indexes(p, locals, pre, scope), m),
+                    ..a
+                },
+                _ => a,
+            };
+            out.push(a);
+        } else if keep {
             out.push(a);
         } else {
             out.push(spill(a, locals, pre, scope));
         }
     }
     Ok(out)
+}
+
+/// `p` with its computed indexes stored in new locals first.
+fn hoist_indexes(
+    p: Place,
+    locals: &mut Vec<xir::Local>,
+    pre: &mut Vec<Stmt>,
+    scope: &mut Vec<LocalId>,
+) -> Place {
+    let idx =
+        |i: X, locals: &mut Vec<xir::Local>, pre: &mut Vec<Stmt>, scope: &mut Vec<LocalId>| {
+            if matches!(i.kind, K::Int(_)) {
+                return i;
+            }
+            let mut v = spill(i, locals, pre, scope);
+            if let K::Use(_, u) = &mut v.kind {
+                *u = UseKind::Copy;
+            }
+            v
+        };
+    match p {
+        Place::Field(b, f) => Place::Field(Box::new(hoist_indexes(*b, locals, pre, scope)), f),
+        Place::Index(b, i) => {
+            let b = hoist_indexes(*b, locals, pre, scope);
+            Place::Index(Box::new(b), Box::new(idx(*i, locals, pre, scope)))
+        }
+        Place::Deref(e) => match e.kind {
+            K::Call(name, mut args)
+                if (name.ends_with("index_mut") || name.ends_with(".index")) && args.len() == 2 =>
+            {
+                let i = args.pop().unwrap();
+                let b = args.pop().unwrap();
+                let b = match b.kind {
+                    K::Borrow(bp, m) => X {
+                        kind: K::Borrow(hoist_indexes(bp, locals, pre, scope), m),
+                        ..b
+                    },
+                    _ => b,
+                };
+                let i = idx(i, locals, pre, scope);
+                Place::Deref(Box::new(X {
+                    kind: K::Call(name, vec![b, i]),
+                    ..*e
+                }))
+            }
+            k => Place::Deref(Box::new(X { kind: k, ..*e })),
+        },
+        p => p,
+    }
 }
 
 /// Store `a` in a new local; returns the move out of it.

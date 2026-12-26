@@ -1,0 +1,47 @@
+// `v[j].push(try f(..))`: the index is read where it is written, before
+// the argument runs, even when the argument changes it.
+
+import std.io
+import std.io.{Error}
+
+fn f(n: usize) -> Result<usize, Error> {
+    if n < 100 {
+        Ok(n)
+    } else {
+        Err(io.error_from(2))
+    }
+}
+
+fn g(j: &mut usize) -> Result<usize, Error> {
+    *j += 1
+    Ok(*j)
+}
+
+fn assigned(v: &mut Vec<Vec<usize>>) -> Result<(), Error> {
+    let mut j: usize = 0
+    v[j].push({
+        j = 1
+        try f(7)
+    })
+    Ok(())
+}
+
+fn borrowed(v: &mut Vec<Vec<usize>>) -> Result<(), Error> {
+    let mut j: usize = 0
+    v[j].push(try g(&mut j))
+    Ok(())
+}
+
+fn main() {
+    let mut v: Vec<Vec<usize>> = Vec.new()
+    v.push(Vec.new())
+    v.push(Vec.new())
+    println(assigned(&mut v).is_ok())
+    println(borrowed(&mut v).is_ok())
+    println("{} {}", v[0].len(), v[1].len())
+}
+
+// output:
+// true
+// true
+// 2 0
