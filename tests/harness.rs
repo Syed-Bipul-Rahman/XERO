@@ -353,9 +353,16 @@ fn project_workflow() {
     };
     ok(&x(&tmp, &["new", "app"]), "new app");
     ok(&x(&tmp, &["new", "--lib", "mathlib"]), "new --lib");
+    // the library's own module `words`: found next to it also when the
+    // library is a dependency (the app has a `words` module of its own too)
     std::fs::write(
         tmp.join("mathlib/src/lib.xr"),
-        "module mathlib\n\npub fn triple(x: i32) -> i32 {\n    x * 3\n}\n",
+        "module mathlib\n\nimport words\n\npub fn triple(x: i32) -> i32 {\n    x * words.three()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("mathlib/src/words.xr"),
+        "module words\n\npub fn three() -> i32 {\n    3\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -369,11 +376,16 @@ fn project_workflow() {
     std::fs::write(app.join("xero.toml"), manifest).unwrap();
     std::fs::write(
         app.join("src/main.xr"),
-        "import greeting\nimport mathlib\n\nfn main() {\n    println(greeting.hello(\"Xero\"))\n    println(mathlib.triple(14))\n}\n",
+        "import greeting\nimport mathlib\nimport words\n\nfn main() {\n    println(greeting.hello(\"Xero\"))\n    println(mathlib.triple(14))\n    println(words.app())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/words.xr"),
+        "module words\n\npub fn app() -> i32 {\n    7\n}\n",
     )
     .unwrap();
     let out = ok(&x(&app, &["run"]), "run");
-    assert_eq!(out, "Hello, Xero!\n42\n");
+    assert_eq!(out, "Hello, Xero!\n42\n7\n");
     ok(&x(&app, &["build"]), "build");
     let exe = app
         .join("build/app")
@@ -381,7 +393,7 @@ fn project_workflow() {
     let built = Command::new(&exe).output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&built.stdout).replace("\r\n", "\n"),
-        "Hello, Xero!\n42\n"
+        "Hello, Xero!\n42\n7\n"
     );
     // a new project is formatted; a messy file gets formatted
     ok(&x(&app, &["fmt", "--check"]), "fmt --check");
