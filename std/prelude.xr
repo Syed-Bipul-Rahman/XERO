@@ -1717,6 +1717,23 @@ impl<T: Print> Print for Option<T> {
     }
 }
 
+impl<T: Print, E: Print> Print for Result<T, E> {
+    fn write_to(&self, fd: i32) {
+        match self {
+            Ok(value) => {
+                write_str(fd, "Ok(")
+                value.write_to(fd)
+                write_str(fd, ")")
+            }
+            Err(e) => {
+                write_str(fd, "Err(")
+                e.write_to(fd)
+                write_str(fd, ")")
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ strings
 
 /// Byte-wise string equality; `a == b` on `&str` calls this.
@@ -2398,6 +2415,35 @@ impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> {
     }
 }
 
+/// An iterator that can also take items from the back: `(0..n).rev()`.
+pub trait DoubleEndedIterator extends Iterator {
+    /// The last item not taken yet, from either end.
+    fn next_back(&mut self) -> Option<Self.Item>
+
+    /// The items in reverse order.
+    fn rev(self) -> Rev<Self> {
+        Rev { inner: self }
+    }
+}
+
+/// The items of `inner` in reverse order: `iter.rev()`.
+pub struct Rev<I> {
+    inner: I
+}
+
+impl<I: DoubleEndedIterator> Iterator for Rev<I> {
+    type Item = I.Item
+    fn next(&mut self) -> Option<I.Item> {
+        self.inner.next_back()
+    }
+}
+
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
+    fn next_back(&mut self) -> Option<I.Item> {
+        self.inner.next()
+    }
+}
+
 /// `a..b` as a value: the integers from `start` up to, not including, `end`.
 pub copy struct Range<T> {
     pub start: T
@@ -2411,6 +2457,17 @@ impl<T> Iterator for Range<T> {
             let v = self.start
             self.start += 1
             Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for Range<T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.start < self.end {
+            self.end -= 1
+            Some(self.end)
         } else {
             None
         }
@@ -2440,6 +2497,21 @@ impl<T> Iterator for RangeInclusive<T> {
     }
 }
 
+impl<T> DoubleEndedIterator for RangeInclusive<T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.done || self.start > self.end {
+            return None
+        }
+        let v = self.end
+        if self.start == self.end {
+            self.done = true
+        } else {
+            self.end -= 1
+        }
+        Some(v)
+    }
+}
+
 /// Iterates a slice by reference: `slice.iter()`, `for x in &v`.
 pub struct SliceIter<T> {
     s: &[T]
@@ -2453,6 +2525,19 @@ impl<T> Iterator for SliceIter<T> {
             let r = &self.s[self.i]
             self.i += 1
             Some(r)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for SliceIter<T> {
+    fn next_back(&mut self) -> Option<&T> {
+        let n = self.s.len()
+        if self.i < n {
+            let s = self.s
+            self.s = &s[0..n - 1]
+            Some(&s[n - 1])
         } else {
             None
         }
@@ -2497,6 +2582,16 @@ impl<T> [T] {
 
     pub fn iter_mut(&mut self) -> SliceIterMut<T> {
         SliceIterMut { s: self, i: 0 }
+    }
+
+    /// Is an element equal to `x`?
+    pub fn contains(&self, x: &T) -> bool {
+        for y in self {
+            if *y == *x {
+                return true
+            }
+        }
+        false
     }
 }
 
@@ -2610,6 +2705,23 @@ impl Display for u64 { fn fmt(&self, out: &mut String) { push_uint(out, *self, 1
 impl Display for usize { fn fmt(&self, out: &mut String) { push_uint(out, *self as u64, 10, false) }; fn right_aligned(&self) -> bool { true } }
 impl Display for f64 { fn fmt(&self, out: &mut String) { push_float(out, *self, -1) }; fn right_aligned(&self) -> bool { true } }
 impl Display for f32 { fn fmt(&self, out: &mut String) { push_float32(out, *self) }; fn right_aligned(&self) -> bool { true } }
+
+impl<T: Display, E: Display> Display for Result<T, E> {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Ok(v) => {
+                out.push_str("Ok(")
+                v.fmt(out)
+                out.push_str(")")
+            }
+            Err(e) => {
+                out.push_str("Err(")
+                e.fmt(out)
+                out.push_str(")")
+            }
+        }
+    }
+}
 
 impl<T: Display> Display for Option<T> {
     fn fmt(&self, out: &mut String) {
