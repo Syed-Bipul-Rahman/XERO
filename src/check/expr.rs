@@ -1622,7 +1622,7 @@ impl<'a> FnCx<'a> {
                     Some(t) => self.expr_as(v, t)?,
                     None => self.expr(v, None)?,
                 };
-                let count = self.ck.const_int(n, self.module)?;
+                let count = self.ck.const_int_in(n, self.module, &self.env.clone())?;
                 if count < 0 {
                     return self.err(n.span, "array length must be non-negative");
                 }

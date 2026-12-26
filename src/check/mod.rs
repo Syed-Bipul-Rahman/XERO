@@ -325,6 +325,8 @@ pub struct Checker {
     /// `Send`/`Sync` answers, and the questions being answered (for cycles).
     auto_cache: HashMap<(Ty, bool), bool>,
     auto_stack: Vec<(Ty, bool)>,
+    /// Associated constants being evaluated at compile time (`[u8; Self.N]`).
+    const_stack: Vec<(FnId, Ty)>,
     /// The symbol of the prelude's `panic`, for run-time checks that fail.
     pub panic_fn: Option<String>,
     queue: VecDeque<(FnKey, String)>,
@@ -403,6 +405,7 @@ impl Checker {
             panic_fn: None,
             auto_cache: HashMap::new(),
             auto_stack: Vec::new(),
+            const_stack: Vec::new(),
             overflow_checks: false,
             panic_on_checks: true,
             queue: VecDeque::new(),
@@ -460,11 +463,13 @@ impl Checker {
         for (mid, vis, imp, span) in imports {
             self.resolve_import(mid, vis, &imp, span);
         }
-        self.resolve_adts();
+        // impls first: a field's array length may name an associated
+        // constant (`[u8; Buf.SIZE]`)
         self.resolve_traits();
         for (mid, decl) in impl_decls {
             self.collect_impl(mid, decl);
         }
+        self.resolve_adts();
         self.validate_impls();
         self.record_scopes();
         if !self.diags.is_empty() {
@@ -1493,7 +1498,7 @@ impl Checker {
             TypeKind::Slice(inner) => Ty::Slice(Box::new(self.resolve_type(inner, module, env)?)),
             TypeKind::Array(inner, len) => {
                 let elem = self.resolve_type(inner, module, env)?;
-                let n = self.const_int(len, module)?;
+                let n = self.const_int_in(len, module, env)?;
                 if n < 0 {
                     return Err(Diagnostic::new(
                         len.span,

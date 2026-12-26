@@ -440,6 +440,23 @@ println(i32.MAX)                            // also MIN and BITS on every intege
 An associated constant can have any type, structs included, and is written
 `Type.NAME`, `Self.NAME` or `T.NAME` for a generic parameter.
 
+Integer associated constants can be array lengths, in types and in
+`[value; count]`, like module-level constants:
+
+```xero
+struct Buf {
+    data: [u8; Buf.SIZE]
+}
+impl Buf {
+    const SIZE: usize = 64
+    fn halves() -> [[u8; Self.SIZE / 2]; 2] { [[0; Self.SIZE / 2]; 2] }
+}
+```
+
+Inside a generic function's body, `T.N` works too (the body is checked for
+each concrete `T`), but not in its signature: there is no generic array
+length, so `fn f<T: HasN>() -> [u8; T.N]` is an error.
+
 ### Functions returning closures and iterators
 
 `impl Trait` as a return type hides the concrete type, which is still known
