@@ -782,6 +782,24 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    /// `r == 1` with `r: &i32`: suggest dereferencing the reference side.
+    fn deref_operand_help(&self, d: Diagnostic, op: BinOp, l: &X, r: &X) -> Diagnostic {
+        let (lc, rc) = match (self.ck.snippet(l.span), self.ck.snippet(r.span)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return d,
+        };
+        let sym = op.symbol();
+        match (&l.ty, &r.ty) {
+            (Ty::Ref(a, _), b) if **a == *b => {
+                d.help(format!("dereference the reference: `*{lc} {sym} {rc}`"))
+            }
+            (a, Ty::Ref(b, _)) if *a == **b => {
+                d.help(format!("dereference the reference: `{lc} {sym} *{rc}`"))
+            }
+            _ => d,
+        }
+    }
+
     /// `function `f` takes 2 arguments, but 1 was given`
     pub fn arg_count_msg(what: &str, want: usize, got: usize) -> String {
         format!(
@@ -4884,7 +4902,7 @@ impl<'a> FnCx<'a> {
                             ));
                         }
                     }
-                    return self.err(
+                    let d = Diagnostic::new(
                         span,
                         format!(
                             "cannot compare `{}` with `{}`",
@@ -4892,6 +4910,7 @@ impl<'a> FnCx<'a> {
                             self.ts(&r.ty)
                         ),
                     );
+                    return Err(self.deref_operand_help(d, op, &l, &r));
                 }
             }
             let lt = l.ty.clone();
@@ -4899,7 +4918,7 @@ impl<'a> FnCx<'a> {
                 Ty::Ptr(_) if matches!(op, BinOp::Add | BinOp::Sub) => {
                     self.expr(b, Some(&Ty::Int(IntTy::Usize)))?
                 }
-                _ => match self.defaulted_expr(&l) {
+                _ => match match self.defaulted_expr(&l) {
                     // `i < v.len()` with `i` from a literal: `i` becomes `usize`
                     Some(k) => {
                         let r = self.expr(b, Some(&lt))?;
@@ -4907,9 +4926,36 @@ impl<'a> FnCx<'a> {
                             let found = r.ty.clone();
                             self.want_literal_type(k, &lt, &found);
                         }
-                        self.coerce(r, &lt, b.span)?
+                        self.coerce(r, &lt, b.span)
                     }
-                    None => self.expr_as(b, &lt)?,
+                    None => self.expr_as(b, &lt),
+                } {
+                    Ok(r) => r,
+                    // `r + 1` with `r: &i32`: the reference needs `*`
+                    Err(mut d) if matches!(lt, Ty::Ref(..)) => {
+                        d.helps.clear();
+                        if let Ty::Ref(inner, _) = &lt {
+                            let inner_s = self.ts(inner);
+                            if d.message.ends_with(&format!("found `{inner_s}`")) {
+                                d.message = format!(
+                                    "cannot apply `{}` to `{}` and `{inner_s}`",
+                                    op.symbol(),
+                                    self.ts(&lt)
+                                );
+                                d.span = span;
+                            }
+                        }
+                        if let (Some(lc), Some(rc)) =
+                            (self.ck.snippet(l.span), self.ck.snippet(b.span))
+                        {
+                            d = d.help(format!(
+                                "the left side is a reference; dereference it: `*{lc} {} {rc}`",
+                                op.symbol()
+                            ));
+                        }
+                        return Err(d);
+                    }
+                    Err(d) => return Err(d),
                 },
             };
             (l, r)

@@ -1,0 +1,9 @@
+fn main() {
+    let x = 1
+    let r = &x
+    if r == 1 {
+        println("one")
+    }
+}
+// error: cannot compare `&i32` with `i32`
+// help: dereference the reference: `*r == 1`
