@@ -11,7 +11,14 @@ that are reserved but not implemented yet are marked **(reserved)**.
 * Comments: `// line` and `/* block */`. Block comments nest.
 * **Statements end at a newline** or a `;`. Inside `(...)` and `[...]`, newlines
   are ignored. A line may continue after a binary operator, and a method chain
-  may continue on the next line if that line starts with `.`.
+  may continue on the next line if that line starts with `.`. A line that
+  starts with any other operator begins a new statement, so put the operator
+  at the end of the line you continue:
+
+  ```xero
+  let c = a -
+      2           // not `let c = a` and then `- 2`, which is an error
+  ```
 * Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. `_` alone is the wildcard.
 * Integer literals: `42`, `1_000_000`, `0xFF`, `0b1010`, `0o777`, with an
   optional type suffix such as `10u8`, `3i64` or `7usize`.
@@ -579,7 +586,10 @@ reference to a `dyn Shape + Sync`. No other trait can be added (section 4,
 * `let x = e`, `let mut x: T = e` and `let (a, b) = pair`. Every variable must
   be initialized when it is declared.
 * `if c { a } else { b }` is an expression. `if x is Some(v) { ... }` matches
-  and binds in a single step.
+  and binds in a single step. An `if` without `else` has the value `()`, so
+  using one as a value (`let x = if c { 1 }`) is an error.
+* An expression statement must do something: a value that is computed and
+  thrown away (`x + 1`, `-2`, a literal, `&x`, a closure) is an error.
 * `match value { pattern => expr ... }` must be exhaustive.
 * `while cond { }`, `while x is Some(v) { }`, `loop { ... break value }`.
 * `for i in 0..n`, `for i in a..=b`, `for x in &array`, `for x in slice`,
