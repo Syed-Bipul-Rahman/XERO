@@ -795,6 +795,9 @@ pub fn build(opts: &Options) -> Result<PathBuf, String> {
             if opts.target.triple.contains("windows") {
                 // Windows Sockets, for std.net
                 cmd.arg("-lws2_32");
+                // the main thread's stack: 8 MB, as on Linux and macOS
+                // (Windows' default is 1 MB)
+                cmd.arg(format!("-Wl,/STACK:{WINDOWS_STACK}"));
             }
             if opts.target.triple.contains("linux") {
                 if libc {
@@ -946,6 +949,10 @@ fn build_builtin(
     Ok(out.to_path_buf())
 }
 
+/// The main thread's stack size on Windows, in bytes: 8 MB, as on Linux
+/// and macOS (the Windows default is 1 MB).
+const WINDOWS_STACK: u32 = 8 * 1024 * 1024;
+
 /// Link an object against the C library with the system's toolchain.
 #[cfg(feature = "llvm")]
 fn link_with_system(opts: &Options, obj: &Path, out: &Path, libc: bool) -> Result<(), String> {
@@ -984,7 +991,8 @@ fn link_with_system(opts: &Options, obj: &Path, out: &Path, libc: bool) -> Resul
                 .arg("/defaultlib:libcmt")
                 .arg("/defaultlib:oldnames")
                 // Windows Sockets, for std.net
-                .arg("/defaultlib:ws2_32");
+                .arg("/defaultlib:ws2_32")
+                .arg(format!("/STACK:{WINDOWS_STACK}"));
             if opts.debug {
                 // a .pdb next to the executable
                 cmd.arg("/debug");
@@ -1000,6 +1008,7 @@ fn link_with_system(opts: &Options, obj: &Path, out: &Path, libc: bool) -> Resul
             if os == "windows" {
                 // Windows Sockets, for std.net
                 cmd.arg("-lws2_32");
+                cmd.arg(format!("-Wl,/STACK:{WINDOWS_STACK}"));
             }
         }
         match cmd.output() {

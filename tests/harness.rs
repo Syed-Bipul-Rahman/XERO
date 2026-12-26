@@ -719,7 +719,11 @@ fn large_values_compile_fast() {
     );
     assert!(took.as_secs() < 20, "building took {took:?}");
     let run = Command::new(&exe).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&run.stdout), "ping\n5\n1\n");
+    // Windows ends lines with \r\n
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "ping\n5\n1\n"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
