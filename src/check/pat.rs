@@ -128,10 +128,20 @@ impl FnCx<'_> {
             }
             PatKind::Variant(path, args) => {
                 let (aid, idx) = self.resolve_variant_path(path, ty, p.span)?;
+                if let Some(last) = path.last() {
+                    if self.ck.adts[aid as usize].is_enum() {
+                        self.ck.record_def(last.span, Def::Variant(aid, idx));
+                    } else {
+                        self.ck.record_def(last.span, Def::Adt(aid));
+                    }
+                }
                 self.variant_pat(aid, idx, args.as_deref(), ty, mode, p.span, binds)
             }
             PatKind::Struct(path, fields, rest) => {
                 let (aid, _) = self.resolve_variant_path(path, ty, p.span)?;
+                if let Some(last) = path.last() {
+                    self.ck.record_def(last.span, Def::Adt(aid));
+                }
                 let a = &self.ck.adts[aid as usize];
                 let sname = a.name.clone();
                 if a.is_enum() {
@@ -172,6 +182,7 @@ impl FnCx<'_> {
                             format!("struct `{sname}` has no field `{}`", name.name),
                         );
                     };
+                    self.ck.record_ref(name.span, decls[i].name.span);
                     if seen[i] {
                         return self.err(
                             name.span,

@@ -133,6 +133,7 @@ impl Project {
         }
         let mut out: Vec<(String, PathBuf)> = Vec::new();
         let mut entries: Vec<LockedPackage> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
         // each dependency with the checkout of the git package that names
         // it, if any: a fetched package's path dependencies must stay inside
         // its own checkout, so it cannot pull in code from this machine
@@ -194,6 +195,17 @@ impl Project {
                             _ => None,
                         });
                     let (dir, commit): (PathBuf, String) = match locked {
+                        _ if opts.offline => match self.cached_checkout(
+                            &dep.name,
+                            locked.as_deref(),
+                            rev.as_deref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                problems.push(e);
+                                continue;
+                            }
+                        },
                         Some(c) => (self.fetch_commit(&dep.name, url, &c)?, c),
                         None if opts.locked => {
                             return Err(format!(
@@ -228,14 +240,22 @@ impl Project {
                     dir
                 }
             };
-            let dir = dir.canonicalize().map_err(|_| {
-                format!(
-                    "dependency `{}` of `{}`: `{}` does not exist",
-                    dep.name,
-                    owner.manifest.name,
-                    dir.display()
-                )
-            })?;
+            let dir = match dir.canonicalize() {
+                Ok(d) => d,
+                Err(_) => {
+                    let e = format!(
+                        "dependency `{}` of `{}`: `{}` does not exist",
+                        dep.name,
+                        owner.manifest.name,
+                        dir.display()
+                    );
+                    if opts.offline {
+                        problems.push(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             if let Some((_, seen)) = out.iter().find(|(n, _)| *n == dep.name) {
                 if *seen != dir.join("src") {
                     return Err(format!(
@@ -298,10 +318,11 @@ impl Project {
             }
         }
         let changes = old.clone().unwrap_or_default().diff(&new);
-        let write = match &old {
-            Some(o) => *o != new,
-            None => !new.packages.is_empty(),
-        };
+        let write = !opts.offline
+            && match &old {
+                Some(o) => *o != new,
+                None => !new.packages.is_empty(),
+            };
         if write {
             if opts.locked {
                 let list: Vec<String> = changes.iter().map(|c| format!("    {c}")).collect();
@@ -320,7 +341,50 @@ impl Project {
             lock: new,
             changes,
             wrote_lock: write,
+            problems,
         })
+    }
+
+    /// Offline: the checkout of git dependency `name` already in
+    /// `build/deps`: at `locked` (or a full commit hash `rev`), else the
+    /// newest one. Reads files only.
+    fn cached_checkout(
+        &self,
+        name: &str,
+        locked: Option<&str>,
+        rev: Option<&str>,
+    ) -> Result<(PathBuf, String), String> {
+        let not_fetched =
+            || format!("dependency `{name}` is not fetched yet; run `xeroc build` to fetch it");
+        let deps = self.build_dir().join("deps");
+        let want = locked.or(rev.filter(|r| is_commit_hash(r)));
+        if let Some(c) = want {
+            let dir = deps.join(format!("{name}-{c}"));
+            return if dir.join(MANIFEST).is_file() {
+                Ok((dir, c.to_string()))
+            } else {
+                Err(not_fetched())
+            };
+        }
+        let prefix = format!("{name}-");
+        let mut best: Option<(std::time::SystemTime, PathBuf, String)> = None;
+        for e in std::fs::read_dir(&deps).into_iter().flatten().flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            let Some(c) = fname.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !is_commit_hash(c) || !e.path().join(MANIFEST).is_file() {
+                continue;
+            }
+            let t = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|b| t > b.0) {
+                best = Some((t, e.path(), c.to_string()));
+            }
+        }
+        best.map(|(_, d, c)| (d, c)).ok_or_else(not_fetched)
     }
 
     fn deps_dir(&self) -> Result<PathBuf, String> {
@@ -455,6 +519,12 @@ pub struct ResolveOptions {
     /// `xeroc update`: re-resolve these git dependencies to the newest
     /// commit of their rev.
     pub update: Option<Update>,
+    /// Read only (for the language server): never fetch, never write
+    /// `xero.lock`, and run no git. A git dependency is taken from its
+    /// checkout in `build/deps` (at the locked commit if `xero.lock` has
+    /// it); one that is not there, or a path dependency that does not exist,
+    /// is left out and reported in `Resolved::problems`.
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +542,8 @@ pub struct Resolved {
     /// How it differs from the previous `xero.lock`.
     pub changes: Vec<Change>,
     pub wrote_lock: bool,
+    /// Offline: the dependencies left out, and why.
+    pub problems: Vec<String>,
 }
 
 const GIT_MISSING: &str = "git is not installed (it is needed to fetch git dependencies)";

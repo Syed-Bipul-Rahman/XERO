@@ -177,6 +177,7 @@ xeroc build <file.xr> [options]     compile one file to a native executable
 xeroc run <file.xr> [-- args...]    compile and run
 xeroc check <file.xr>               type- and borrow-check only
 xeroc targets                       list supported targets
+xeroc lsp                           language server for editors (see editors/vscode)
 
   -o <path>          output path
   --emit <kind>      exe | obj | asm | llvm | llvm-raw | xir

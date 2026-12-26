@@ -16,6 +16,7 @@ pub mod lexer;
 #[cfg(feature = "llvm")]
 pub mod llvm;
 pub mod lock;
+pub mod lsp;
 pub mod parser;
 pub mod project;
 pub mod target;

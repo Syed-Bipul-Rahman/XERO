@@ -1196,6 +1196,24 @@ final newline. Where spacing depends on meaning it leaves it as written:
 never changes what a program does: the output is checked to have exactly
 the same tokens.
 
+### Editors
+
+`xeroc lsp` is a language server: editors that speak the Language Server
+Protocol start it and talk to it on its standard input and output. It
+checks files as you type (the unsaved text, with the same parser, type
+checker and borrow checker as `xeroc check`; inside a project, imported
+modules and dependencies resolve as in `xeroc build`) and reports the errors
+in the files where they are. It never fetches dependencies or writes
+`xero.lock`: a git dependency must have been fetched by `xeroc build` (it
+says so in `xero.toml` until then). It also offers go to definition
+(including into the standard library), hover (the type of a variable or
+expression, a declaration's signature and its `///` comment), completion
+(names in scope; after `x.`, the fields and methods of `x`'s type, the
+variants of an enum or the items of a module), the outline of a file, and
+formatting (as `xeroc fmt`). `editors/vscode` in the repository is an
+extension for Visual Studio Code, with syntax highlighting; its README
+explains how to install it and how to use the server from other editors.
+
 ### Debugging
 
 `-g` adds debug information (DWARF; CodeView and a `.pdb` on Windows), best
