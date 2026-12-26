@@ -1,0 +1,16 @@
+import std.sync.{Mutex}
+import std.collections.{HashMap}
+
+fn main() {
+    let mut h: HashMap<i32, Mutex<Option<&String>>> = HashMap.new()
+    h.insert(1, Mutex.new(None))
+    {
+        let s = String.from("s")
+        match h.get(&1) {
+            Some(m) => m.lock().set(Some(&s))
+            None => {}
+        }
+    }
+    println(h.len())
+}
+// error: `s` does not live long enough

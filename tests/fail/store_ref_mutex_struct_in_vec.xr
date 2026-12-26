@@ -1,0 +1,17 @@
+import std.sync.{Mutex}
+
+struct Slot {
+    name: i32
+    value: Mutex<Option<&String>>
+}
+
+fn main() {
+    let mut v: Vec<Slot> = Vec.new()
+    v.push(Slot { name: 1, value: Mutex.new(None) })
+    {
+        let s = String.from("s")
+        v[0].value.lock().set(Some(&s))
+    }
+    println(v.len())
+}
+// error: `s` does not live long enough: it is still borrowed by `v` after its scope ends

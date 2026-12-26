@@ -2147,19 +2147,41 @@ impl Checker {
     /// by writing through a raw pointer it reaches (interior mutability, as
     /// in `Channel`). False for plain data and plain references, such as a
     /// `&str`: what they point to cannot be written through them.
-    /// Is `t` (or a part of it held inline) a type with interior
-    /// mutability, which a shared borrow of it lets others change?
+    /// Does a value of type `t` contain, inline or in memory it owns
+    /// through raw pointers (a `Vec`'s buffer, a `Box`), a value of a type
+    /// with interior mutability, which a shared borrow lets others change?
     pub fn interior_target(&self, t: &Ty) -> bool {
+        self.interior_in(t, 0, &mut Vec::new())
+    }
+
+    fn interior_in(&self, t: &Ty, depth: u32, seen: &mut Vec<Ty>) -> bool {
+        if depth > 256 {
+            return true;
+        }
         match t {
             Ty::Adt(id, args) => {
-                self.interior_mut.contains(id)
-                    || self.adts[*id as usize].fields.iter().any(|f| {
-                        matches!(f, Ty::Adt(..) | Ty::Tuple(_) | Ty::Array(..))
-                            && self.interior_target(&f.subst(args))
-                    })
+                if self.interior_mut.contains(id) {
+                    return true;
+                }
+                if seen.contains(t) {
+                    return false;
+                }
+                seen.push(t.clone());
+                let a = &self.adts[*id as usize];
+                let r = a
+                    .fields
+                    .iter()
+                    .chain(a.variants.iter().flatten())
+                    .any(|f| self.interior_in(&f.subst(args), depth + 1, seen));
+                seen.pop();
+                r
             }
-            Ty::Tuple(ts) => ts.iter().any(|t| self.interior_target(t)),
-            Ty::Array(e, _) => self.interior_target(e),
+            Ty::Ptr(e) | Ty::Array(e, _) | Ty::Slice(e) => self.interior_in(e, depth + 1, seen),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.interior_in(t, depth + 1, seen)),
+            Ty::Closure(id) => self.closures[*id as usize]
+                .fields
+                .iter()
+                .any(|t| self.interior_in(t, depth + 1, seen)),
             _ => false,
         }
     }

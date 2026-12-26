@@ -1,0 +1,13 @@
+// A Mutex in a Vec's buffer is where the reference lands.
+import std.sync.{Mutex}
+
+fn main() {
+    let mut v: Vec<Mutex<Option<&String>>> = Vec.new()
+    v.push(Mutex.new(None))
+    {
+        let s = String.from("s")
+        v[0].lock().set(Some(&s))
+    }
+    println(v.len())
+}
+// error: `s` does not live long enough: it is still borrowed by `v` after its scope ends

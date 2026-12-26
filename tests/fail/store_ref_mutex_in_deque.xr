@@ -1,0 +1,16 @@
+import std.sync.{Mutex}
+import std.collections.{VecDeque}
+
+fn main() {
+    let mut d: VecDeque<Mutex<Option<&String>>> = VecDeque.new()
+    d.push_back(Mutex.new(None))
+    {
+        let s = String.from("s")
+        match d.get(0) {
+            Some(m) => m.lock().set(Some(&s))
+            None => {}
+        }
+    }
+    println(d.len())
+}
+// error: `s` does not live long enough

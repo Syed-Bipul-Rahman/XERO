@@ -1,0 +1,13 @@
+// A Mutex owned through a Box is where the reference lands.
+import std.sync.{Mutex}
+import std.mem.{Box}
+
+fn main() {
+    let b: Box<Mutex<Option<&String>>> = Box.new(Mutex.new(None))
+    {
+        let t = String.from("t")
+        b.get().lock().set(Some(&t))
+    }
+    println(b.get().lock().get().is_some())
+}
+// error: `t` does not live long enough: it is still borrowed by `b` after its scope ends
