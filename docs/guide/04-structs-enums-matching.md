@@ -174,8 +174,10 @@ a `_` arm, which would silently accept the new one.
 Inside a `match` on an enum, a variant can also be written without the
 enum's name: `Circle(r) => ...`. A name that is not a variant, on the other
 hand, is a new variable that matches anything. So a misspelt variant would
-quietly match every value; the compiler catches that, because the arms
-after it could never run:
+quietly match every value; the compiler catches that: a capitalized name one
+or two letters away from a variant is an error, wherever it is in the
+pattern (and so is an arm that can never run because an earlier one
+matches everything):
 
 ```xero
 // typo_variant.xr
@@ -200,17 +202,12 @@ fn main() {
 
 ```console
 $ xeroc check typo_variant.xr
-error: this arm can never match: the arms before it already match every value it would
-  --> typo_variant.xr:12:9
-   |
-12 |         Green => "go"
-   |         ^^^^^
-note: `Yelow` is a new variable here, which matches any value
+error: `Yelow` matches any value; did you mean the variant `Yellow`?
   --> typo_variant.xr:11:9
    |
 11 |         Yelow => "slow down"
    |         ^^^^^
-help: did you mean the variant `Yellow`?
+help: write `_` or a lowercase name to match anything
 
 error: could not compile due to 1 previous error
 ```
