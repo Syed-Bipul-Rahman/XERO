@@ -380,7 +380,7 @@ impl Project {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            if best.as_ref().map_or(true, |b| t > b.0) {
+            if best.as_ref().is_none_or(|b| t > b.0) {
                 best = Some((t, e.path(), c.to_string()));
             }
         }
