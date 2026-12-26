@@ -302,7 +302,10 @@ fn check_fn_inner(
         (body, t)
     } else {
         let body = cx.block(body_ast, Some(&ret_ty));
-        let body = body.and_then(|b| cx.coerce(b, &ret_ty, body_ast.span));
+        let body = body.and_then(|b| {
+            cx.coerce(b, &ret_ty, body_ast.span)
+                .map_err(|d| return_type_note(d, &decl))
+        });
         *pending_out = cx.pending.take();
         (body?, ret_ty)
     };
@@ -321,6 +324,21 @@ fn check_fn_inner(
         },
         closures,
     ))
+}
+
+/// A function's result has the wrong type: point at the declared return
+/// type too (or say there is none).
+fn return_type_note(d: Diagnostic, decl: &ast::FnDecl) -> Diagnostic {
+    if !d.message.starts_with("mismatched types") || !d.notes.is_empty() {
+        return d;
+    }
+    match &decl.ret {
+        Some(r) => d.note(r.span, "expected because of the function's return type"),
+        None => d.note(
+            decl.name.span,
+            "this function has no return type, so its body must not produce a value",
+        ),
+    }
 }
 
 /// The body of an `async fn` instance: checked like any function, then its
@@ -363,7 +381,10 @@ fn check_async_body(
     cx.ret_ty = ret_ty.clone();
     let body_ast = decl.body.as_ref().unwrap();
     let body = cx.block(body_ast, Some(&ret_ty));
-    let body = body.and_then(|b| cx.coerce(b, &ret_ty, body_ast.span));
+    let body = body.and_then(|b| {
+        cx.coerce(b, &ret_ty, body_ast.span)
+            .map_err(|d| return_type_note(d, decl))
+    });
     *pending_out = cx.pending.take();
     let body = body?;
     let bs = body.span;
@@ -1000,14 +1021,82 @@ impl<'a> FnCx<'a> {
         if let (Ty::Closure(_), Ty::FnPtr(..)) = (&v.ty, expected) {
             return self.err(span, format!("this closure captures variables, so it cannot be used as the plain function pointer `{}`; take a generic `F: Fn(...)` instead", self.ts(expected)));
         }
-        self.err(
+        Err(self.mismatch(expected, &v, span))
+    }
+
+    /// `mismatched types: expected .., found ..`, at the expression that has
+    /// the wrong type (a block's last expression), with a suggested fix.
+    fn mismatch(&self, expected: &Ty, v: &X, span: Span) -> Diagnostic {
+        let mut at = v;
+        while let K::Block(b) = &at.kind {
+            match &b.tail {
+                Some(t) => at = t,
+                None => break,
+            }
+        }
+        let span = if std::ptr::eq(at, v) { span } else { at.span };
+        let found = &at.ty;
+        let d = Diagnostic::new(
             span,
             format!(
                 "mismatched types: expected `{}`, found `{}`",
                 self.ts(expected),
-                self.ts(&v.ty)
+                self.ts(found)
             ),
-        )
+        );
+        let code = self.ck.snippet(span);
+        let quote = |f: &dyn Fn(&str) -> String, general: &str| match code {
+            Some(c) => format!("{general}: `{}`", f(c)),
+            None => general.to_string(),
+        };
+        let paren = |c: &str| {
+            if c.chars()
+                .all(|ch| ch.is_alphanumeric() || "_.()".contains(ch))
+            {
+                c.to_string()
+            } else {
+                format!("({c})")
+            }
+        };
+        let is_string =
+            |t: &Ty| matches!(t, Ty::Adt(id, _) if self.ck.adts[*id as usize].name == "String");
+        let help = match (found, expected) {
+            (Ty::Frame(id), want) if self.ck.frames[*id as usize].output == *want => Some(quote(
+                &|c| format!("{}.await", paren(c)),
+                "this is a future, which does nothing until it is awaited; add `.await` to get its result",
+            )),
+            (Ty::Ref(s, false), want) if **s == Ty::Str && is_string(want) => Some(quote(
+                &|c| format!("String.from({c})"),
+                "make an owned `String` from it",
+            )),
+            (have, Ty::Ref(want, m)) if **want == *have || (**want == Ty::Str && is_string(have)) => {
+                let amp = if *m { "&mut " } else { "&" };
+                Some(quote(&|c| format!("{amp}{c}"), "borrow it instead"))
+            }
+            (Ty::Ref(have, _), want) if **have == *want && self.ck.is_copy(want) => {
+                Some(quote(&|c| format!("*{c}"), "copy the value out of the reference"))
+            }
+            (Ty::Ref(have, _), want) if **have == *want => Some(quote(
+                &|c| format!("{}.clone()", paren(c)),
+                "clone the value it refers to, if its type implements `Clone`",
+            )),
+            (Ty::Int(_) | Ty::Float(_), Ty::Int(_) | Ty::Float(_)) => {
+                let t = self.ts(expected);
+                Some(quote(
+                    &|c| format!("{} as {t}", paren(c)),
+                    &format!("convert it with `as`"),
+                ))
+            }
+            (Ty::Int(_), Ty::Bool) => Some(quote(
+                &|c| format!("{c} != 0"),
+                "there are no implicit conversions to `bool`; compare instead",
+            )),
+            _ => None,
+        };
+        match help {
+            Some(h) => d.help(h),
+            None => d,
+        }
     }
 
     /// `&S` (or `&mut S`) as `&dyn T`: the pointer plus `S`'s vtable.

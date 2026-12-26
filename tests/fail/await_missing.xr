@@ -1,0 +1,10 @@
+async fn fetch() -> i32 { 1 }
+
+async fn run() -> i32 {
+    let x: i32 = fetch()
+    x
+}
+
+fn main() {}
+// error: mismatched types: expected `i32`, found `impl Future<Output = i32>`
+// help: this is a future, which does nothing until it is awaited; add `.await` to get its result: `fetch().await`

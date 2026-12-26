@@ -170,6 +170,7 @@ pub fn analyze(root: &Path, read: &dyn Fn(&Path) -> std::io::Result<String>) -> 
             });
             ck.overflow_checks = opts.overflow_checks_on();
             ck.panic_on_checks = opts.target.hosted;
+            ck.sources = fe.sm.files.iter().map(|f| f.text.clone()).collect();
             ck.recorder = Some(rec.clone());
             match ck.run(modules, root_idx, true) {
                 Ok(_) => Vec::new(),

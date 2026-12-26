@@ -284,6 +284,7 @@ pub struct TyFmt<'a> {
     pub param_name: &'a dyn Fn(u32) -> String,
     pub trait_name: &'a dyn Fn(u32) -> String,
     pub frame_name: &'a dyn Fn(u32) -> String,
+    pub closure_name: &'a dyn Fn(u32) -> String,
 }
 
 impl fmt::Display for TyFmt<'_> {
@@ -295,6 +296,7 @@ impl fmt::Display for TyFmt<'_> {
                 param_name: self.param_name,
                 trait_name: self.trait_name,
                 frame_name: self.frame_name,
+                closure_name: self.closure_name,
             }
             .to_string()
         };
@@ -341,7 +343,7 @@ impl fmt::Display for TyFmt<'_> {
             Ty::Assoc(a) => write!(f, "{}.{}", sub(&a.base), a.name),
             Ty::Dyn(t) => write!(f, "dyn {}", (self.trait_name)(*t)),
             Ty::Frame(id) => write!(f, "{}", (self.frame_name)(*id)),
-            Ty::Closure(id) => write!(f, "closure#{id}"),
+            Ty::Closure(id) => write!(f, "{}", (self.closure_name)(*id)),
             Ty::FnPtr(ps, r) => {
                 write!(f, "fn(")?;
                 for (i, t) in ps.iter().enumerate() {

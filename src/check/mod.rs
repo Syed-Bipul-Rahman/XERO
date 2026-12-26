@@ -315,6 +315,9 @@ pub struct Checker {
     pub prelude: Option<ModId>,
     pub target: Target,
     pub diags: Vec<Diagnostic>,
+    /// The text of each source file (by `Span::file`), for quoting code in
+    /// suggestions; may be empty.
+    pub sources: Vec<String>,
 
     instances: HashMap<FnKey, String>,
     /// Run-time checks report failures with `panic` (not on bare metal or
@@ -397,6 +400,7 @@ impl Checker {
             consts: Vec::new(),
             statics: Vec::new(),
             prelude: None,
+            sources: Vec::new(),
             target,
             diags: Vec::new(),
             instances: HashMap::new(),
@@ -1436,17 +1440,40 @@ impl Checker {
 
     // ----------------------------------------------------------------- types
 
+    /// The source text of `span`, if it is known and on one line.
+    pub fn snippet(&self, span: Span) -> Option<&str> {
+        let t = self.sources.get(span.file as usize)?;
+        let s = t.get(span.lo as usize..span.hi as usize)?;
+        (!s.is_empty() && !s.contains('\n')).then_some(s)
+    }
+
+    /// A type as the user writes it. Compiler-made types are shown by what
+    /// they are: a future as `impl Future<Output = T>`, a closure by its
+    /// signature (`|i32| -> i32`), a type not inferred yet as `_`.
     pub fn ty_str(&self, t: &Ty) -> String {
         let adt_name = |id: AdtId| self.adts[id as usize].name.clone();
-        let param_name = |i: u32| format!("T{i}");
-        let trait_name = |i: u32| self.traits[i as usize].name.clone();
-        let frame_name = |i: u32| {
-            let k = &self.frames[i as usize].key;
-            if k.fid == u32::MAX {
-                format!("async#{i}")
+        let param_name = |i: u32| {
+            if i >= u32::MAX - 1 {
+                "_".to_string()
             } else {
-                format!("async fn {}#{i}", self.fns[k.fid as usize].decl.name.name)
+                format!("T{i}")
             }
+        };
+        let trait_name = |i: u32| self.traits[i as usize].name.clone();
+        let frame_name = |i: u32| match self.frames.get(i as usize) {
+            Some(fr) => format!("impl Future<Output = {}>", self.ty_str(&fr.output)),
+            None => "impl Future".to_string(),
+        };
+        let closure_name = |i: u32| match self.closures.get(i as usize) {
+            Some(c) => {
+                let ps: Vec<String> = c.params.iter().map(|p| self.ty_str(p)).collect();
+                if c.ret.is_unit() {
+                    format!("|{}|", ps.join(", "))
+                } else {
+                    format!("|{}| -> {}", ps.join(", "), self.ty_str(&c.ret))
+                }
+            }
+            None => "closure".to_string(),
         };
         TyFmt {
             ty: t,
@@ -1454,6 +1481,7 @@ impl Checker {
             param_name: &param_name,
             trait_name: &trait_name,
             frame_name: &frame_name,
+            closure_name: &closure_name,
         }
         .to_string()
     }
@@ -1480,6 +1508,7 @@ impl Checker {
             param_name: &param_name,
             trait_name: &trait_name,
             frame_name: &frame_name,
+            closure_name: &|i| format!("closure#{i}"),
         }
         .to_string()
     }
