@@ -180,7 +180,7 @@ jobs:
             Darwin-x86_64) p=macos-x86_64 ;;
           esac
           mkdir "xeroc-$p"
-          cp target/release/xeroc README.md INSTALL.md "xeroc-$p/"
+          cp target/release/xeroc README.md INSTALL.md LICENSE-MIT LICENSE-APACHE "xeroc-$p/"
           cp -r docs examples "xeroc-$p/"
           tar czf "$RUNNER_TEMP/xeroc.tar.gz" "xeroc-$p"
       - name: Install system-wide with sudo (Unix)
@@ -200,7 +200,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory xeroc-windows-x86_64 | Out-Null
-          Copy-Item target/release/xeroc.exe, README.md, INSTALL.md xeroc-windows-x86_64/
+          Copy-Item target/release/xeroc.exe, README.md, INSTALL.md, LICENSE-MIT, LICENSE-APACHE xeroc-windows-x86_64/
           Copy-Item -Recurse docs, examples xeroc-windows-x86_64/
           Compress-Archive xeroc-windows-x86_64 "$env:RUNNER_TEMP/xeroc.zip"
       - name: Install (Windows)

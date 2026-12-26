@@ -263,3 +263,13 @@ See the [roadmap](docs/ROADMAP.md) and the [changelog](CHANGELOG.md).
 ```console
 $ cargo test       # builds and runs every test program
 ```
+
+## License
+
+Xero is licensed under either of
+
+* the [MIT License](LICENSE-MIT), or
+* the [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option. Unless you state otherwise, any contribution you submit for
+inclusion in Xero is licensed the same way, without any additional terms.

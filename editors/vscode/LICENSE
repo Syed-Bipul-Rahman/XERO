@@ -1,14 +1,15 @@
-The Xero extension for Visual Studio Code is licensed, like the Xero
-compiler, under either of
+The Xero extension for Visual Studio Code is licensed, like the rest of
+Xero, under either of
 
-- the MIT license (below), or
-- the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+- the MIT License (LICENSE-MIT in the root of the Xero repository), or
+- the Apache License, Version 2.0 (LICENSE-APACHE in the root of the Xero
+  repository, or https://www.apache.org/licenses/LICENSE-2.0)
 
 at your option.
 
 MIT License
 
-Copyright (c) the Xero authors
+Copyright (c) 2026 Syed Bipul Rahman
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

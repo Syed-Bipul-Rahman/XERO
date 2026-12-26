@@ -84,7 +84,7 @@ jobs:
           dir="xeroc-${{ matrix.name }}"
           mkdir -p "$dir"
           cp "$BIN" "$dir/"
-          cp -r README.md INSTALL.md docs examples "$dir/"
+          cp -r README.md INSTALL.md LICENSE-MIT LICENSE-APACHE docs examples "$dir/"
           "$dir/$(basename "$BIN")" --version || true
           if [ "${{ runner.os }}" = "Windows" ]; then
             7z a "$dir.zip" "$dir" > /dev/null
@@ -110,7 +110,7 @@ jobs:
           dir="xeroc-macos-x86_64"
           mkdir -p "$dir"
           cp target/x86_64-apple-darwin/release/xeroc "$dir/"
-          cp -r README.md INSTALL.md docs examples "$dir/"
+          cp -r README.md INSTALL.md LICENSE-MIT LICENSE-APACHE docs examples "$dir/"
           file "$dir/xeroc"
           tar czf "$dir.tar.gz" "$dir"
       - uses: actions/upload-artifact@v4
