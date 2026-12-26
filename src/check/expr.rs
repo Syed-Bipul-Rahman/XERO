@@ -776,6 +776,15 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    /// `function `f` takes 2 arguments, but 1 was given`
+    pub fn arg_count_msg(what: &str, want: usize, got: usize) -> String {
+        format!(
+            "{what} takes {want} argument{}, but {got} {} given",
+            if want == 1 { "" } else { "s" },
+            if got == 1 { "was" } else { "were" }
+        )
+    }
+
     pub fn err<T>(&self, span: Span, msg: impl Into<String>) -> Result<T> {
         Err(Diagnostic::new(span, msg))
     }
@@ -1256,12 +1265,7 @@ impl<'a> FnCx<'a> {
         if ps.len() != args.len() {
             return self.err(
                 span,
-                format!(
-                    "method `{}` takes {} argument(s), but {} were given",
-                    name.name,
-                    ps.len(),
-                    args.len()
-                ),
+                Self::arg_count_msg(&format!("method `{}`", name.name), ps.len(), args.len()),
             );
         }
         // the receiver, evaluated once
@@ -3281,14 +3285,24 @@ impl<'a> FnCx<'a> {
         let (params, ret, n_impl, n_fn) = self.signature(fid, trait_self.clone())?;
         let n_args = pre.len() + args.len();
         if (!variadic && n_args != params.len()) || (variadic && n_args < params.len()) {
-            return self.err(
-                span,
-                format!(
-                    "function `{fname}` takes {} argument(s), but {} were given",
-                    params.len(),
-                    n_args
-                ),
-            );
+            let decl = &self.ck.fns[fid as usize].decl;
+            let is_method = decl.self_param.is_some() && !pre.is_empty();
+            let (what, want, got) = if is_method {
+                (
+                    format!("method `{fname}`"),
+                    params.len() - pre.len(),
+                    args.len(),
+                )
+            } else {
+                (format!("function `{fname}`"), params.len(), n_args)
+            };
+            let msg = if variadic {
+                Self::arg_count_msg(&what, want, got).replacen(" argument", " or more argument", 1)
+            } else {
+                Self::arg_count_msg(&what, want, got)
+            };
+            return Err(Diagnostic::new(span, msg)
+                .note(decl.name.span, format!("`{fname}` is defined here")));
         }
         if !targs.is_empty() && targs.len() != n_fn {
             return self.err(
@@ -4077,13 +4091,7 @@ impl<'a> FnCx<'a> {
         let usize_t = Ty::Int(IntTy::Usize);
         let want = |cx: &Self, n: usize| -> Result<()> {
             if args.len() != n {
-                return cx.err(
-                    span,
-                    format!(
-                        "this intrinsic takes {n} argument(s), but {} were given",
-                        args.len()
-                    ),
-                );
+                return cx.err(span, Self::arg_count_msg("this intrinsic", n, args.len()));
             }
             Ok(())
         };
@@ -4727,7 +4735,11 @@ impl<'a> FnCx<'a> {
             if let Some(ta) = &targs {
                 if ta[0] != *self_ty {
                     let rn = self.ts(&ta[0]);
-                    return self.err(span, format!("operator `{symbol}` is not defined for `{tn}` {symbol} `{rn}`; implement `{trait_name}<{rn}>` for `{tn}`"));
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("operator `{symbol}` is not defined for `{tn}` {symbol} `{rn}`"),
+                    )
+                    .help(format!("implement `{trait_name}<{rn}>` for `{tn}`")));
                 }
             }
             let sig = match trait_name {
@@ -4736,7 +4748,7 @@ impl<'a> FnCx<'a> {
                 "Neg" => format!("fn neg(self) -> {tn}"),
                 _ => format!("fn {method}(self, other: {tn}) -> {tn}"),
             };
-            return self.err(span, format!("operator `{symbol}` is not defined for `{tn}`; implement `{trait_name}` for it:  impl {trait_name} for {tn} {{ {sig} {{ ... }} }}"));
+            return Err(Diagnostic::new(span, format!("operator `{symbol}` is not defined for `{tn}`")).help(format!("implement `{trait_name}` for it: `impl {trait_name} for {tn} {{ {sig} {{ ... }} }}`")));
         };
         if let Some(&fid) = self.ck.impls[iid as usize].methods.get(method) {
             return self.invoke(

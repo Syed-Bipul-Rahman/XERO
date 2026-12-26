@@ -1108,6 +1108,39 @@ impl Checker {
         Ok((tid, out))
     }
 
+    /// Help for a missing `impl Trait for T`: what to write, with the
+    /// trait's required methods, when `T` is the user's own type.
+    pub fn impl_help(&self, d: Diagnostic, t: &Ty, tid: TraitId) -> Diagnostic {
+        let tr = &self.traits[tid as usize];
+        let tys = self.ty_str(t);
+        if tr.name == "Copy" {
+            return d.help(format!(
+                "`{tys}` is moved, not copied; declare it `copy struct` or `copy enum` if all its fields are copy types"
+            ));
+        }
+        let own = match t {
+            Ty::Adt(id, _) => !self.modules[self.adts[*id as usize].module as usize].is_std,
+            _ => false,
+        };
+        if !own {
+            return d;
+        }
+        let required: Vec<String> = tr
+            .decl
+            .methods
+            .iter()
+            .filter(|m| m.body.is_none())
+            .filter_map(|m| self.snippet(Span::new(m.span.file, m.span.lo, m.span.hi)))
+            .map(|sig| format!("{} {{ ... }}", sig.trim()))
+            .collect();
+        let body = if required.is_empty() {
+            "{ ... }".to_string()
+        } else {
+            format!("{{ {} }}", required.join(" "))
+        };
+        d.help(format!("implement it: `impl {} for {tys} {body}`", tr.name))
+    }
+
     /// `Trait<A, B>` for messages.
     pub fn trait_str(&self, tid: TraitId, args: &[Ty]) -> String {
         let name = self.traits[tid as usize].name.clone();
@@ -2245,9 +2278,20 @@ impl Checker {
                         } else {
                             format!(" (`{tname}` is required by `{}: {tname}`)", g.name.name)
                         };
-                        return Err(Diagnostic::new(span, format!("{what}: {why}{tail}")));
+                        // the way out, `unsafe impl`, is help
+                        let (why, help) = match why.find("; if `") {
+                            Some(i) => (why[..i].to_string(), Some(why[i + 2..].to_string())),
+                            None => (why, None),
+                        };
+                        let d = Diagnostic::new(span, format!("{what}: {why}{tail}"));
+                        return Err(match help {
+                            Some(h) => d.help(h),
+                            None => d,
+                        });
                     }
-                    return Err(Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name)));
+                    let d = Diagnostic::new(span, format!("the trait `{tname}` is not implemented for `{tys}` (required by `{}: {tname}`)", g.name.name))
+                        .note(b.span, format!("required by this bound on `{}`", g.name.name));
+                    return Err(self.impl_help(d, a, tid));
                 }
                 if let Some((name, want, have)) =
                     self.assoc_mismatch(b, tid, &targs, module, &env, a, span)?

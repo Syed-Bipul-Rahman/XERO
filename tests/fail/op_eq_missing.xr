@@ -5,4 +5,5 @@ fn main() {
     let b = P { x: 1 }
     println(a == b)
 }
-// error: operator `==` is not defined for `P`; implement `Eq` for it
+// error: operator `==` is not defined for `P`
+// help: implement `Eq` for it
