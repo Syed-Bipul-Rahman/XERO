@@ -1,0 +1,238 @@
+// Large values (arrays, structs, enums, closures) are moved, copied,
+// passed and returned through memory, never as huge SSA aggregates.
+
+import std.mem
+import std.mem.{Box}
+
+fn local64k(k: usize) -> i32 {
+    let mut b = [0u8; 65536]
+    b[k] = 1
+    b[65535] = 7
+    b[3] as i32 + b[65535] as i32
+}
+
+fn local1m() -> u64 {
+    let mut b = [1u8; 1048576]
+    b[1048575] = 9
+    let mut s: u64 = 0
+    for x in b.iter() {
+        s += *x as u64
+    }
+    s
+}
+
+struct Big {
+    id: i32
+    data: [u32; 1024]
+    name: String
+}
+
+impl Big {
+    drop {
+        print("drop ")
+        println(self.id)
+    }
+}
+
+fn make_big(id: i32, fill: u32) -> Big {
+    let mut b = Big { id: id, data: [fill; 1024], name: String.from("big") }
+    b.data[1023] = fill + 1
+    b
+}
+
+fn sum_big(b: Big) -> u64 {
+    let mut s: u64 = 0
+    for x in b.data.iter() {
+        s += *x as u64
+    }
+    s
+}
+
+fn bump(mut b: Big) -> Big {
+    b.id += 100
+    b.data[0] += 1
+    b
+}
+
+fn pass<T>(x: T) -> T { x }
+
+fn pair<T, U>(a: T, b: U) -> (T, U) { (a, b) }
+
+copy struct Grid {
+    cells: [i64; 64]
+}
+
+fn grid_sum(g: Grid) -> i64 {
+    let mut s: i64 = 0
+    for c in g.cells.iter() { s += *c }
+    s
+}
+
+fn grid_set(mut g: Grid, i: usize, v: i64) -> Grid {
+    g.cells[i] = v
+    g
+}
+
+trait Store {
+    fn put(&mut self, g: Grid)
+    fn get(&self) -> Grid
+}
+
+struct Keeper {
+    g: Grid
+}
+
+impl Store for Keeper {
+    fn put(&mut self, g: Grid) { self.g = g }
+    fn get(&self) -> Grid { self.g }
+}
+
+enum Msg {
+    Empty
+    Data([u8; 4096], usize)
+    Named(Big)
+}
+
+fn msg_len(m: &Msg) -> usize {
+    match m {
+        Msg.Empty => 0
+        Msg.Data(d, n) => d[*n - 1] as usize + *n
+        Msg.Named(b) => b.data.len()
+    }
+}
+
+fn pick(c: bool) -> [u8; 100] {
+    if c { [1u8; 100] } else { [2u8; 100] }
+}
+
+fn first_big(xs: [[u16; 50]; 3]) -> [u16; 50] {
+    let mut i: usize = 0
+    loop {
+        if xs[i][0] == 3 { break xs[i] }
+        i += 1
+    }
+}
+
+fn apply<F: Fn(Grid) -> Grid>(f: F, g: Grid) -> Grid { f(g) }
+
+fn take2(a: Big, n: i32) -> i32 { a.id + n }
+
+fn main() {
+    println(local64k(3))
+    println(local1m())
+    let t = spawn { local1m() }
+    println(t.join())
+
+    // through calls, generics, tuples
+    let b = make_big(1, 2)
+    println(sum_big(pass(b)))
+    let b2 = bump(make_big(2, 3))
+    println(b2.id)
+    println(b2.data[0] + b2.data[1023])
+    let (x, y) = pair(make_big(3, 1), b2)
+    println(x.id + y.id)
+    let mut bs: Vec<Big> = Vec.new()
+    bs.push(x)
+    bs.push(y)
+    bs.push(make_big(4, 4))
+    let last = bs.pop().unwrap()
+    println(last.data[1023])
+    drop last
+    println(bs.len())
+    let boxed = Box.new(make_big(5, 5))
+    println(boxed.get().data[7])
+    let unboxed = boxed.into_inner()
+    println(unboxed.id)
+    let mut slot = make_big(6, 6)
+    let old = mem.replace(&mut slot, make_big(7, 7))
+    println(old.id + slot.id)
+
+    // copy types stay copies
+    let mut g = Grid { cells: [1; 64] }
+    let h = g
+    g.cells[0] = 100
+    println(grid_sum(g))
+    println(grid_sum(h))
+    g = grid_set(g, 1, 50)
+    println(g.cells[0] + g.cells[1])
+    let k = |q: Grid| -> Grid { grid_set(q, 2, g.cells[0]) }
+    println(grid_sum(apply(k, h)))
+    let fp: fn(Grid) -> i64 = grid_sum
+    println(fp(h))
+
+    // dyn methods
+    let mut kp = Keeper { g: h }
+    let st: &mut dyn Store = &mut kp
+    st.put(g)
+    println(grid_sum(st.get()))
+
+    // enum payloads
+    let mut d = [0u8; 4096]
+    d[9] = 5
+    let msgs = [Msg.Empty, Msg.Data(d, 10), Msg.Named(make_big(8, 8))]
+    for m in msgs.iter() { println(msg_len(m)) }
+    let o: Option<Big> = Some(make_big(9, 9))
+    match o {
+        Some(b) => println(b.data[3])
+        None => println("none")
+    }
+    let r: Result<[u8; 4096], i32> = Ok(d)
+    if r is Ok(v) { println(v[9]) }
+
+    // values of if / loop / match
+    println(pick(true)[99] + pick(false)[0])
+    let rows = [[1u16; 50], [2u16; 50], [3u16; 50]]
+    println(first_big(rows)[49])
+    let nested = [[7u32; 300]; 4]
+    println(nested[3][299])
+
+    // a moved local reassigned by a later argument
+    let mut z = make_big(20, 0)
+    println(take2(z, {
+        z = make_big(21, 0)
+        z.id
+    }))
+    println(z.id)
+    println("end")
+}
+// output:
+// 8
+// 1048584
+// 1048584
+// drop 1
+// 2049
+// 102
+// 8
+// 105
+// 5
+// drop 4
+// 2
+// 5
+// 5
+// 13
+// 163
+// 64
+// 150
+// 163
+// 64
+// 212
+// 0
+// 15
+// 1024
+// 9
+// drop 9
+// 5
+// 3
+// 3
+// 7
+// drop 20
+// 41
+// 21
+// end
+// drop 21
+// drop 8
+// drop 6
+// drop 7
+// drop 5
+// drop 102
+// drop 3

@@ -98,6 +98,17 @@ The borrow checker runs per function on XIR, in two passes:
   range. `&[T]` and `&str` become `{ ptr, usize }`.
 * **Locals** are `alloca`s in the entry block, and LLVM's SROA and mem2reg
   passes turn them into registers.
+* **Memory values.** A value larger than two pointers (rustc's limit for
+  passing in registers) is never a first-class LLVM aggregate: LLVM's
+  instruction selection splits those into one operation per field or
+  element, which takes minutes, or crashes, for arrays of kilobytes. Such a
+  value is built in place in its destination (the new local, a temporary,
+  the caller's result slot), copied with `llvm.memcpy`, zeroed or filled with
+  `llvm.memset`, and taken apart with `getelementptr`. Xero functions take it
+  as a pointer to a copy that the callee owns (a local moved into the call is
+  handed over as it is) and return it through a leading `%sret` pointer to
+  the caller's destination; `extern` functions keep the C calling
+  convention. Smaller values stay SSA values.
 * **Drop elaboration.** A local whose type needs dropping gets a 1-bit flag.
   Assignment drops the old value. Moves clear the flag. Leaving a scope
   through fall-through, `break`, `continue` or `return` drops the live locals

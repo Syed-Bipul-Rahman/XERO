@@ -5,6 +5,7 @@
 //! hand-written code. Values that need destruction carry a one-bit drop
 //! flag, which the optimizer removes whenever ownership is statically known.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -23,6 +24,8 @@ struct LoopCg {
     head: String,
     exit: String,
     depth: usize,
+    /// Where a `break` stores the loop's value (for a memory value: the
+    /// loop's destination itself).
     slot: Option<String>,
 }
 
@@ -40,6 +43,10 @@ pub struct Codegen<'a> {
     glue_queue: Vec<Ty>,
     intrinsics: BTreeSet<String>,
     externs: HashMap<String, (Vec<Ty>, Ty, bool)>,
+    /// `export fn`s: they keep the C calling convention. (Only scalars
+    /// cross it today; `extern` functions may take memory values.)
+    exports: HashSet<String>,
+    layouts: RefCell<HashMap<Ty, (u64, u64)>>,
     // per function
     func: Option<&'a Func>,
     /// `async fn` instances by frame id (their locals give the frame layout).
@@ -54,6 +61,8 @@ pub struct Codegen<'a> {
     /// Debug information (`-g`), and the debug type of each type described.
     dbg: Option<DebugInfo<'a>>,
     dbg_types: HashMap<Ty, u32>,
+    /// The current function returns a memory value through `%sret`.
+    sret: bool,
 }
 
 /// What `-g` needs: the sources, the root file, and whether to use CodeView
@@ -104,6 +113,13 @@ pub fn generate<'a>(
                 )
             })
             .collect(),
+        exports: prog
+            .funcs
+            .iter()
+            .filter(|f| f.export)
+            .map(|f| f.name.clone())
+            .collect(),
+        layouts: RefCell::new(HashMap::new()),
         func: None,
         frames: prog
             .funcs
@@ -117,6 +133,7 @@ pub fn generate<'a>(
         terminated: false,
         scopes: Vec::new(),
         loops: Vec::new(),
+        sret: false,
     };
     let mut m = cg.module(prog);
     if own_runtime {
@@ -352,6 +369,13 @@ impl<'a> Codegen<'a> {
                     "  %r = call i32 {}()\n  ret i32 %r\n}}",
                     quote(name)
                 );
+            } else if self.is_mem(ret) {
+                let _ = writeln!(
+                    self.out,
+                    "  %r = alloca {}\n  call void {}(ptr %r)\n  ret i32 0\n}}",
+                    self.llty(ret),
+                    quote(name)
+                );
             } else {
                 let _ = writeln!(
                     self.out,
@@ -451,6 +475,24 @@ impl<'a> Codegen<'a> {
 
     /// (size, align) in bytes, matching LLVM's natural layout.
     pub fn layout(&self, t: &Ty) -> (u64, u64) {
+        if let Some(&l) = self.layouts.borrow().get(t) {
+            return l;
+        }
+        let l = self.layout_of(t);
+        self.layouts.borrow_mut().insert(t.clone(), l);
+        l
+    }
+
+    /// Values larger than two pointers are "memory values": never
+    /// first-class LLVM aggregates (which LLVM's instruction selection
+    /// scalarizes field by field), but always handled through a pointer to
+    /// their memory, and copied with `llvm.memcpy`. Smaller values stay SSA
+    /// values, so ordinary code is unchanged.
+    fn is_mem(&self, t: &Ty) -> bool {
+        self.layout(t).0 > 2 * (self.ptr_bits / 8) as u64 && !t.is_unsized()
+    }
+
+    fn layout_of(&self, t: &Ty) -> (u64, u64) {
         let p = (self.ptr_bits / 8) as u64;
         match t {
             Ty::Int(it) => {
@@ -734,6 +776,62 @@ impl<'a> Codegen<'a> {
         n
     }
 
+    /// Alignment usable for copies of `t` (what every place of `t` has).
+    fn mem_align(&self, t: &Ty) -> u64 {
+        self.layout(t).1.clamp(1, 8)
+    }
+
+    /// Copy the value of type `t` at `src` to `dst`.
+    fn memcpy(&mut self, dst: &str, src: &str, t: &Ty, volatile: bool) {
+        let (size, _) = self.layout(t);
+        if size == 0 {
+            return;
+        }
+        let a = self.mem_align(t);
+        let us = self.usize_ty();
+        self.intrinsics.insert(format!(
+            "declare void @llvm.memcpy.p0.p0.{us}(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, {us}, i1 immarg) nounwind"
+        ));
+        self.ins(&format!(
+            "call void @llvm.memcpy.p0.p0.{us}(ptr align {a} {dst}, ptr align {a} {src}, {us} {size}, i1 {volatile})"
+        ));
+    }
+
+    /// Fill `size` bytes at `dst` (aligned for `t`) with the byte `byte` (an i8).
+    fn memset(&mut self, dst: &str, byte: &str, size: u64, t: &Ty) {
+        if size == 0 {
+            return;
+        }
+        let a = self.mem_align(t);
+        let us = self.usize_ty();
+        self.intrinsics.insert(format!(
+            "declare void @llvm.memset.p0.{us}(ptr nocapture writeonly, i8, {us}, i1 immarg) nounwind"
+        ));
+        self.ins(&format!(
+            "call void @llvm.memset.p0.{us}(ptr align {a} {dst}, i8 {byte}, {us} {size}, i1 false)"
+        ));
+    }
+
+    /// `llvm.lifetime.start`/`end` of a temporary, so that the stack slots
+    /// of temporaries whose lives do not overlap can be shared.
+    fn lifetime(&mut self, which: &str, ptr: &str, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.intrinsics.insert(format!(
+            "declare void @llvm.lifetime.{which}.p0(i64 immarg, ptr nocapture) nounwind"
+        ));
+        self.ins(&format!(
+            "call void @llvm.lifetime.{which}.p0(i64 {size}, ptr {ptr})"
+        ));
+    }
+
+    /// A new stack slot for a value of type `t`.
+    fn temp(&mut self, t: &Ty) -> String {
+        let lt = self.llty(t);
+        self.alloca(&lt)
+    }
+
     fn local_ptr(&self, l: LocalId) -> String {
         format!("%l{l}")
     }
@@ -801,6 +899,24 @@ impl<'a> Codegen<'a> {
         self.loops.clear();
 
         let mut params = Vec::new();
+        // a memory value is returned through a pointer from the caller
+        self.sret = !f.export && self.is_mem(&f.ret);
+        if self.sret {
+            params.push("ptr noalias %sret".to_string());
+        }
+        // memory-value parameters: the caller passes a pointer to a copy
+        // that the callee owns, which serves as the parameter's local
+        let by_ptr: Vec<bool> = f
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                f.async_frame.is_none()
+                    && !f.export
+                    && f.params.contains(&(i as LocalId))
+                    && self.is_mem(&l.ty)
+            })
+            .collect();
         if let Some((id, _)) = f.async_frame {
             // an async fn's `poll(frame, cx)`: its locals are frame fields
             params.push("ptr %frame".to_string());
@@ -830,6 +946,11 @@ impl<'a> Codegen<'a> {
                 break;
             }
             let t = &f.locals[p as usize].ty;
+            if by_ptr[p as usize] {
+                let (size, _) = self.layout(t);
+                params.push(format!("ptr noalias dereferenceable({size}) %l{p}"));
+                continue;
+            }
             let pty = if f.export {
                 self.abi_param(t)
             } else {
@@ -841,7 +962,9 @@ impl<'a> Codegen<'a> {
             if f.async_frame.is_some() {
                 break;
             }
-            let _ = writeln!(self.allocas, "  %l{i} = alloca {}", self.llty(&l.ty));
+            if !by_ptr[i] {
+                let _ = writeln!(self.allocas, "  %l{i} = alloca {}", self.llty(&l.ty));
+            }
             if sp.is_some() && !l.synthetic && !l.name.contains('#') && !l.ty.is_unsized() {
                 self.declare_variable(f, i);
             }
@@ -856,7 +979,9 @@ impl<'a> Codegen<'a> {
                 break;
             }
             let t = f.locals[p as usize].ty.clone();
-            let _ = writeln!(self.body, "  store {} %p{i}, ptr %l{p}", self.llty(&t));
+            if !by_ptr[p as usize] {
+                let _ = writeln!(self.body, "  store {} %p{i}, ptr %l{p}", self.llty(&t));
+            }
             if self.needs_drop(&t) {
                 let _ = writeln!(self.body, "  store i1 true, ptr %f{p}");
             }
@@ -865,7 +990,7 @@ impl<'a> Codegen<'a> {
         if f.async_frame.is_some() {
             self.async_entry(f);
         }
-        let v = self.expr(&f.body);
+        let v = self.eval_ret(&f.body);
         if !self.terminated {
             let bs = f.body.span;
             if bs.hi > 0 {
@@ -879,12 +1004,7 @@ impl<'a> Codegen<'a> {
             if f.async_frame.is_some() {
                 self.ins("store i32 -1, ptr %frame.state");
             }
-            if f.ret.is_unit() || f.ret.is_never() {
-                self.term("ret void");
-            } else {
-                let t = self.llty(&f.ret);
-                self.term(&format!("ret {t} {v}"));
-            }
+            self.emit_ret(v);
         }
         self.scopes.pop();
         let linkage = if f.export { "" } else { "internal " };
@@ -893,7 +1013,11 @@ impl<'a> Codegen<'a> {
             self.out,
             "define {}{} {}({}) nounwind{}{dbg_attach} {{",
             linkage,
-            self.ret_llty(&f.ret),
+            if self.sret {
+                "void".to_string()
+            } else {
+                self.ret_llty(&f.ret)
+            },
             if f.export {
                 format!("@{}", f.name)
             } else {
@@ -921,6 +1045,41 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.out, "}}\n");
         if let Some(d) = self.dbg.as_mut() {
             d.sp = None;
+        }
+    }
+
+    /// Evaluate the value the current function returns: a memory value
+    /// goes straight to `%sret`, anything else is returned as an SSA value
+    /// (a memory value of a C-convention function: as a pointer to it).
+    fn eval_ret(&mut self, e: &Expr) -> Option<String> {
+        let rt = &self.func.unwrap().ret;
+        if rt.is_unit() || rt.is_never() {
+            self.expr(e);
+            None
+        } else if self.sret {
+            self.expr_into(e, "%sret");
+            None
+        } else {
+            Some(self.expr(e))
+        }
+    }
+
+    /// Return from the current function (after `eval_ret`).
+    fn emit_ret(&mut self, v: Option<String>) {
+        let rt = self.func.unwrap().ret.clone();
+        match v {
+            Some(v) if !self.sret => {
+                let t = self.llty(&rt);
+                if self.is_mem(&rt) {
+                    // the C convention: the value itself
+                    let r = self.fresh();
+                    self.ins(&format!("{r} = load {t}, ptr {v}"));
+                    self.term(&format!("ret {t} {r}"));
+                } else {
+                    self.term(&format!("ret {t} {v}"));
+                }
+            }
+            _ => self.term("ret void"),
         }
     }
 
@@ -1647,7 +1806,9 @@ impl<'a> Codegen<'a> {
         "zeroinitializer".into()
     }
 
-    /// Generate `e`; its instructions get `e`'s source location.
+    /// Generate `e`; its instructions get `e`'s source location. A memory
+    /// value (see `is_mem`) is built in a new stack slot, and the result is
+    /// a pointer to it, which the user of the value owns.
     fn expr(&mut self, e: &Expr) -> String {
         let saved = self.dbg.as_ref().map(|d| d.span);
         if let Some(d) = self.dbg.as_mut() {
@@ -1655,11 +1816,204 @@ impl<'a> Codegen<'a> {
                 d.span = e.span;
             }
         }
-        let r = self.expr_inner(e);
+        let r = if self.is_mem(&e.ty) {
+            let t = self.temp(&e.ty);
+            self.expr_into_inner(e, &t);
+            t
+        } else {
+            self.expr_inner(e)
+        };
         if let (Some(d), Some(s)) = (self.dbg.as_mut(), saved) {
             d.span = s;
         }
         r
+    }
+
+    /// Generate `e` and store its value at `dst`: memory that nothing else
+    /// can observe while `e` runs (a new local or a temporary), so a memory
+    /// value is built in place there.
+    fn expr_into(&mut self, e: &Expr, dst: &str) {
+        let saved = self.dbg.as_ref().map(|d| d.span);
+        if let Some(d) = self.dbg.as_mut() {
+            if e.span.hi > 0 {
+                d.span = e.span;
+            }
+        }
+        if self.is_mem(&e.ty) {
+            self.expr_into_inner(e, dst);
+        } else {
+            let v = self.expr_inner(e);
+            if !self.terminated && !e.ty.is_never() {
+                let lt = self.llty(&e.ty);
+                self.ins(&format!("store {lt} {v}, ptr {dst}"));
+            }
+        }
+        if let (Some(d), Some(s)) = (self.dbg.as_mut(), saved) {
+            d.span = s;
+        }
+    }
+
+    /// A memory value built at `dst`: copies are `memcpy`s, aggregates are
+    /// filled in field by field, calls write their result there.
+    fn expr_into_inner(&mut self, e: &Expr, dst: &str) {
+        let ty = e.ty.clone();
+        match &e.kind {
+            K::Use(p, kind) => {
+                let src = self.thin(p);
+                self.memcpy(dst, &src, &ty, false);
+                if *kind == UseKind::Move && (self.needs_drop(&ty) || matches!(p, Place::Field(..)))
+                {
+                    self.consume_path(p);
+                }
+            }
+            K::Call(name, args) => {
+                let (callee, sig, c_abi) = self.callee(name);
+                self.call(&callee, sig, args, &ty, c_abi, Some(dst));
+            }
+            K::CallPtr(f, args) => {
+                let fp = self.expr(f);
+                self.call(&fp, None, args, &ty, false, Some(dst));
+            }
+            K::Struct(fields) | K::Tuple(fields) => {
+                let lt = self.llty(&ty);
+                for (i, f) in fields.iter().enumerate() {
+                    let fp = self.fresh();
+                    self.ins(&format!(
+                        "{fp} = getelementptr inbounds {lt}, ptr {dst}, i32 0, i32 {i}"
+                    ));
+                    self.expr_into(f, &fp);
+                }
+            }
+            K::Array(items) => {
+                let lt = self.llty(&ty);
+                let us = self.usize_ty();
+                for (i, f) in items.iter().enumerate() {
+                    let fp = self.fresh();
+                    self.ins(&format!(
+                        "{fp} = getelementptr inbounds {lt}, ptr {dst}, {us} 0, {us} {i}"
+                    ));
+                    self.expr_into(f, &fp);
+                }
+            }
+            K::ArrayRepeat(item, n) => self.repeat_into(item, *n, &ty, dst),
+            K::Variant(idx, fields) => {
+                self.store_tag(&ty, dst, *idx);
+                if !fields.is_empty() {
+                    let vty = self.variant_llty(&ty, *idx);
+                    let pp = self.payload_ptr(&ty, dst);
+                    for (i, f) in fields.iter().enumerate() {
+                        let fp = self.fresh();
+                        self.ins(&format!(
+                            "{fp} = getelementptr inbounds {vty}, ptr {pp}, i32 0, i32 {i}"
+                        ));
+                        self.expr_into(f, &fp);
+                    }
+                }
+            }
+            K::Block(b) => {
+                self.block(b, &ty, e.span, Some(dst));
+            }
+            K::If(c, t, els) => {
+                self.if_expr(c, t, els.as_deref(), &ty, Some(dst));
+            }
+            K::Loop(body, id) => {
+                self.loop_expr(body, *id, &ty, Some(dst));
+            }
+            K::Match(p, arms) => {
+                self.match_expr(p, arms, &ty, Some(dst));
+            }
+            K::Cast(a, _) => self.expr_into(a, dst),
+            K::Intrinsic(i @ (Intrinsic::PtrRead | Intrinsic::VolatileLoad), args) => {
+                let p = self.expr(&args[0]);
+                self.memcpy(dst, &p, &ty, matches!(i, Intrinsic::VolatileLoad));
+            }
+            K::Intrinsic(Intrinsic::Rebind, args) => {
+                self.expr_into(&args[0], dst);
+                self.expr(&args[1]);
+            }
+            K::Intrinsic(Intrinsic::MakeFrame(id), args) => self.frame_into(*id, args, &ty, dst),
+            _ => unreachable!("memory value from {:?}", e.kind),
+        }
+    }
+
+    /// `[item; n]` built at `dst`.
+    fn repeat_into(&mut self, item: &Expr, n: u64, ty: &Ty, dst: &str) {
+        let size = self.layout(ty).0;
+        if is_zero(item) {
+            self.memset(dst, "0", size, ty);
+            return;
+        }
+        let item_mem = self.is_mem(&item.ty);
+        let v = self.expr(item);
+        if self.terminated {
+            return;
+        }
+        let et = self.llty(&item.ty);
+        if et == "i8" {
+            self.memset(dst, &v, size, ty);
+            return;
+        }
+        let lt = self.llty(ty);
+        let us = self.usize_ty();
+        let i = self.alloca(&us);
+        self.ins(&format!("store {us} 0, ptr {i}"));
+        let head = self.new_label("fill");
+        let body = self.new_label("fillb");
+        let end = self.new_label("filled");
+        self.start(&head);
+        let iv = self.fresh();
+        self.ins(&format!("{iv} = load {us}, ptr {i}"));
+        let c = self.fresh();
+        self.ins(&format!("{c} = icmp ult {us} {iv}, {n}"));
+        self.term(&format!("br i1 {c}, label %{body}, label %{end}"));
+        self.start(&body);
+        let ep = self.fresh();
+        self.ins(&format!(
+            "{ep} = getelementptr inbounds {lt}, ptr {dst}, {us} 0, {us} {iv}"
+        ));
+        if item_mem {
+            self.memcpy(&ep, &v, &item.ty, false);
+        } else {
+            self.ins(&format!("store {et} {v}, ptr {ep}"));
+        }
+        let nx = self.fresh();
+        self.ins(&format!("{nx} = add {us} {iv}, 1"));
+        self.ins(&format!("store {us} {nx}, ptr {i}"));
+        self.br(&head);
+        self.start(&end);
+    }
+
+    /// A new async fn frame at `dst`: state 0, the arguments in their
+    /// locals, every drop flag but theirs clear (the other locals are
+    /// written before they are read).
+    fn frame_into(&mut self, id: u32, args: &[Expr], ty: &Ty, dst: &str) {
+        let ft = self.llty(ty);
+        let sp = self.fresh();
+        self.ins(&format!(
+            "{sp} = getelementptr inbounds {ft}, ptr {dst}, i32 0, i32 0"
+        ));
+        self.ins(&format!("store i32 0, ptr {sp}"));
+        let Some(f) = self.frames.get(&id).copied() else {
+            return;
+        };
+        for (k, &p) in f.params.iter().enumerate() {
+            let lp = self.fresh();
+            self.ins(&format!(
+                "{lp} = getelementptr inbounds {ft}, ptr {dst}, i32 0, i32 {}",
+                p as usize + 1
+            ));
+            self.expr_into(&args[k], &lp);
+        }
+        for i in 0..f.locals.len() {
+            if let Some(fi) = self.frame_flag_index(id, i) {
+                let fp = self.fresh();
+                self.ins(&format!(
+                    "{fp} = getelementptr inbounds {ft}, ptr {dst}, i32 0, i32 {fi}"
+                ));
+                let live = f.params.contains(&(i as LocalId));
+                self.ins(&format!("store i1 {live}, ptr {fp}"));
+            }
+        }
     }
 
     fn expr_inner(&mut self, e: &Expr) -> String {
@@ -1738,57 +2092,11 @@ impl<'a> Codegen<'a> {
             }
             K::CallPtr(f, args) => {
                 let fp = self.expr(f);
-                let mut vals = Vec::new();
-                for a in args {
-                    let v = self.expr(a);
-                    vals.push(format!("{} {}", self.llty(&a.ty), v));
-                }
-                let rt = self.ret_llty(&e.ty);
-                if rt == "void" {
-                    self.ins(&format!("call void {fp}({})", vals.join(", ")));
-                    if e.ty.is_never() {
-                        self.term("unreachable");
-                        return "poison".into();
-                    }
-                    self.unit()
-                } else {
-                    let r = self.fresh();
-                    self.ins(&format!("{r} = call {rt} {fp}({})", vals.join(", ")));
-                    r
-                }
+                self.call(&fp, None, args, &e.ty, false, None)
             }
             K::Call(name, args) => {
-                let mut vals = Vec::new();
-                for a in args {
-                    let v = self.expr(a);
-                    vals.push(format!("{} {}", self.llty(&a.ty), v));
-                }
-                let callee = if self.is_extern_name(name) {
-                    format!("@{name}")
-                } else {
-                    quote(name)
-                };
-                let rt = self.ret_llty(&e.ty);
-                let variadic = self.extern_sig(name);
-                let call_ty = match variadic {
-                    Some(sig) => sig,
-                    None => rt.clone(),
-                };
-                if rt == "void" {
-                    self.ins(&format!("call {call_ty} {callee}({})", vals.join(", ")));
-                    if e.ty.is_never() {
-                        self.term("unreachable");
-                        return "poison".into();
-                    }
-                    self.unit()
-                } else {
-                    let r = self.fresh();
-                    self.ins(&format!(
-                        "{r} = call {call_ty} {callee}({})",
-                        vals.join(", ")
-                    ));
-                    r
-                }
+                let (callee, sig, c_abi) = self.callee(name);
+                self.call(&callee, sig, args, &e.ty, c_abi, None)
             }
             K::Intrinsic(i, args) => self.intrinsic(i, args, &e.ty),
             K::Struct(fields) | K::Tuple(fields) => {
@@ -1898,22 +2206,29 @@ impl<'a> Codegen<'a> {
                 r
             }
             K::Assign(p, v) => {
+                // (a memory value is built in a temporary: `v` may read `p`)
                 let val = self.expr(v);
                 let ty = v.ty.clone();
                 let lt = self.llty(&ty);
-                if let Place::Local(l) = p {
+                let ptr = if let Place::Local(l) = p {
                     if self.needs_drop(&ty) {
                         self.drop_local(*l);
                     }
-                    let ptr = self.local_ptr(*l);
-                    self.ins(&format!("store {lt} {val}, ptr {ptr}"));
-                    self.set_flag(*l, true);
+                    self.local_ptr(*l)
                 } else {
                     let ptr = self.thin(p);
                     if self.needs_drop(&ty) {
                         self.drop_at(&ptr, &ty);
                     }
+                    ptr
+                };
+                if self.is_mem(&ty) {
+                    self.memcpy(&ptr, &val, &ty, false);
+                } else {
                     self.ins(&format!("store {lt} {val}, ptr {ptr}"));
+                }
+                if let Place::Local(l) = p {
+                    self.set_flag(*l, true);
                 }
                 self.unit()
             }
@@ -1928,96 +2243,18 @@ impl<'a> Codegen<'a> {
                 self.ins(&format!("store {lt} {r}, ptr {ptr}"));
                 self.unit()
             }
-            K::Block(b) => self.block(b, &e.ty, e.span),
-            K::If(c, t, els) => {
-                let cv = self.expr(c);
-                let then_l = self.new_label("then");
-                let else_l = self.new_label("else");
-                let end_l = self.new_label("endif");
-                let has_val = !(e.ty.is_unit() || e.ty.is_never());
-                let slot = if has_val {
-                    Some(self.alloca(&self.llty(&e.ty)))
-                } else {
-                    None
-                };
-                self.term(&format!("br i1 {cv}, label %{then_l}, label %{else_l}"));
-                self.start(&then_l);
-                let tv = self.expr(t);
-                if let (Some(s), false) = (&slot, self.terminated) {
-                    let lt = self.llty(&e.ty);
-                    self.ins(&format!("store {lt} {tv}, ptr {s}"));
-                }
-                if !self.terminated {
-                    self.br(&end_l);
-                }
-                self.start(&else_l);
-                if let Some(x) = els {
-                    let ev = self.expr(x);
-                    if let (Some(s), false) = (&slot, self.terminated) {
-                        let lt = self.llty(&e.ty);
-                        self.ins(&format!("store {lt} {ev}, ptr {s}"));
-                    }
-                }
-                if !self.terminated {
-                    self.br(&end_l);
-                }
-                self.start(&end_l);
-                match slot {
-                    Some(s) => {
-                        let r = self.fresh();
-                        let lt = self.llty(&e.ty);
-                        self.ins(&format!("{r} = load {lt}, ptr {s}"));
-                        r
-                    }
-                    None => self.unit(),
-                }
-            }
-            K::Loop(body, id) => {
-                let head = self.new_label("loop");
-                let exit = self.new_label("endloop");
-                let has_val = !(e.ty.is_unit() || e.ty.is_never());
-                let slot = if has_val {
-                    Some(self.alloca(&self.llty(&e.ty)))
-                } else {
-                    None
-                };
-                self.loops.push(LoopCg {
-                    id: *id,
-                    head: head.clone(),
-                    exit: exit.clone(),
-                    depth: self.scopes.len(),
-                    slot: slot.clone(),
-                });
-                self.start(&head);
-                self.expr(body);
-                if !self.terminated {
-                    self.br(&head);
-                }
-                self.loops.pop();
-                let _ = writeln!(self.body, "{exit}:");
-                self.terminated = false;
-                if e.ty.is_never() {
-                    self.term("unreachable");
-                    return "poison".into();
-                }
-                match slot {
-                    Some(s) => {
-                        let r = self.fresh();
-                        let lt = self.llty(&e.ty);
-                        self.ins(&format!("{r} = load {lt}, ptr {s}"));
-                        r
-                    }
-                    None => self.unit(),
-                }
-            }
+            K::Block(b) => self.block(b, &e.ty, e.span, None),
+            K::If(c, t, els) => self.if_expr(c, t, els.as_deref(), &e.ty, None),
+            K::Loop(body, id) => self.loop_expr(body, *id, &e.ty, None),
             K::Break(id, v) => {
-                let val = v.as_ref().map(|v| (self.expr(v), v.ty.clone()));
                 let lp = self.loops.iter().rev().find(|l| l.id == *id).expect("loop");
                 let (exit, depth, slot) = (lp.exit.clone(), lp.depth, lp.slot.clone());
-                if let (Some((v, t)), Some(s)) = (val, slot) {
-                    if !self.terminated {
-                        let lt = self.llty(&t);
-                        self.ins(&format!("store {lt} {v}, ptr {s}"));
+                if let Some(v) = v {
+                    match slot {
+                        Some(s) => self.expr_into(v, &s),
+                        None => {
+                            self.expr(v);
+                        }
                     }
                 }
                 if !self.terminated {
@@ -2042,15 +2279,14 @@ impl<'a> Codegen<'a> {
                     ty: rt.clone(),
                     span: pending.span,
                 };
-                let v = self.expr(&pv);
+                let v = self.eval_ret(&pv);
                 self.ins(&format!("store i32 {k}, ptr %frame.state"));
-                let lt = self.llty(&rt);
-                self.term(&format!("ret {lt} {v}"));
+                self.emit_ret(v);
                 self.start(&format!("resume{k}"));
                 self.unit()
             }
             K::Return(v) => {
-                let val = v.as_ref().map(|v| self.expr(v));
+                let val = v.as_ref().and_then(|v| self.eval_ret(v));
                 if self.terminated {
                     return "poison".into();
                 }
@@ -2058,17 +2294,10 @@ impl<'a> Codegen<'a> {
                 if self.func.unwrap().async_frame.is_some() {
                     self.ins("store i32 -1, ptr %frame.state");
                 }
-                let rt = self.func.unwrap().ret.clone();
-                match val {
-                    Some(v) if !rt.is_unit() && !rt.is_never() => {
-                        let lt = self.llty(&rt);
-                        self.term(&format!("ret {lt} {v}"));
-                    }
-                    _ => self.term("ret void"),
-                }
+                self.emit_ret(val);
                 "poison".into()
             }
-            K::Match(p, arms) => self.match_expr(p, arms, &e.ty),
+            K::Match(p, arms) => self.match_expr(p, arms, &e.ty, None),
             K::Is(p, pat) => {
                 let ty = self.place_ty_ctx(p);
                 let ptr = self.thin(p);
@@ -2089,6 +2318,199 @@ impl<'a> Codegen<'a> {
                 }
                 self.unit()
             }
+        }
+    }
+
+    /// The callee of a direct call: its symbol, the full function type for
+    /// a variadic extern, and whether it uses the C calling convention.
+    fn callee(&self, name: &str) -> (String, Option<String>, bool) {
+        let ext = self.is_extern_name(name);
+        let callee = if ext { format!("@{name}") } else { quote(name) };
+        (
+            callee,
+            self.extern_sig(name),
+            ext || self.exports.contains(name),
+        )
+    }
+
+    /// A call. Xero functions take memory values as pointers to copies the
+    /// callee owns and return them through a leading out pointer (`dst`);
+    /// C functions (`c_abi`) get and return them by value.
+    fn call(
+        &mut self,
+        callee: &str,
+        sig: Option<String>,
+        args: &[Expr],
+        ret: &Ty,
+        c_abi: bool,
+        dst: Option<&str>,
+    ) -> String {
+        let sret = !c_abi && self.is_mem(ret);
+        let mut vals = Vec::new();
+        if sret {
+            let d = dst.expect("memory value without a destination");
+            vals.push(format!("ptr {d}"));
+        }
+        // argument temporaries die when the call returns
+        let mut temps = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            if !c_abi && self.is_mem(&a.ty) {
+                // a local moved into the call is handed over as it is,
+                // unless a later argument could still touch its memory
+                if let K::Use(Place::Local(l), UseKind::Move) = &a.kind {
+                    if !args[k + 1..].iter().any(|b| mentions_local(b, *l)) {
+                        self.set_flag(*l, false);
+                        vals.push(format!("ptr {}", self.local_ptr(*l)));
+                        continue;
+                    }
+                }
+                let t = self.temp(&a.ty);
+                let size = self.layout(&a.ty).0;
+                self.lifetime("start", &t, size);
+                self.expr_into(a, &t);
+                vals.push(format!("ptr {t}"));
+                temps.push((t, size));
+                continue;
+            }
+            let v = self.expr(a);
+            if !self.is_mem(&a.ty) {
+                vals.push(format!("{} {}", self.llty(&a.ty), v));
+            } else if c_abi {
+                let lt = self.llty(&a.ty);
+                let r = self.fresh();
+                self.ins(&format!("{r} = load {lt}, ptr {v}"));
+                vals.push(format!("{lt} {r}"));
+            } else {
+                vals.push(format!("ptr {v}"));
+            }
+        }
+        let vals = vals.join(", ");
+        if sret {
+            self.ins(&format!("call void {callee}({vals})"));
+            for (t, size) in temps {
+                self.lifetime("end", &t, size);
+            }
+            return String::new();
+        }
+        let rt = self.ret_llty(ret);
+        let call_ty = sig.unwrap_or_else(|| rt.clone());
+        if rt == "void" {
+            self.ins(&format!("call {call_ty} {callee}({vals})"));
+            for (t, size) in temps {
+                self.lifetime("end", &t, size);
+            }
+            if ret.is_never() {
+                self.term("unreachable");
+                return "poison".into();
+            }
+            return self.unit();
+        }
+        let r = self.fresh();
+        self.ins(&format!("{r} = call {call_ty} {callee}({vals})"));
+        for (t, size) in temps {
+            self.lifetime("end", &t, size);
+        }
+        if let Some(d) = dst {
+            // a memory value from a C function
+            self.ins(&format!("store {rt} {r}, ptr {d}"));
+        }
+        r
+    }
+
+    /// The value of an `if` is stored in a slot by each branch: a new one,
+    /// or `dst` for a memory value.
+    fn if_expr(
+        &mut self,
+        c: &Expr,
+        t: &Expr,
+        els: Option<&Expr>,
+        ty: &Ty,
+        dst: Option<&str>,
+    ) -> String {
+        let cv = self.expr(c);
+        let then_l = self.new_label("then");
+        let else_l = self.new_label("else");
+        let end_l = self.new_label("endif");
+        let has_val = !(ty.is_unit() || ty.is_never());
+        let slot = match dst {
+            Some(d) => Some(d.to_string()),
+            None if has_val => Some(self.temp(ty)),
+            None => None,
+        };
+        self.term(&format!("br i1 {cv}, label %{then_l}, label %{else_l}"));
+        self.start(&then_l);
+        match &slot {
+            Some(s) => self.expr_into(t, s),
+            None => {
+                self.expr(t);
+            }
+        }
+        if !self.terminated {
+            self.br(&end_l);
+        }
+        self.start(&else_l);
+        if let Some(x) = els {
+            match &slot {
+                Some(s) => self.expr_into(x, s),
+                None => {
+                    self.expr(x);
+                }
+            }
+        }
+        if !self.terminated {
+            self.br(&end_l);
+        }
+        self.start(&end_l);
+        match slot {
+            Some(_) if dst.is_some() => String::new(),
+            Some(s) => {
+                let r = self.fresh();
+                let lt = self.llty(ty);
+                self.ins(&format!("{r} = load {lt}, ptr {s}"));
+                r
+            }
+            None => self.unit(),
+        }
+    }
+
+    /// A `loop`; `break` stores its value in a slot (`dst` for a memory value).
+    fn loop_expr(&mut self, body: &Expr, id: u32, ty: &Ty, dst: Option<&str>) -> String {
+        let head = self.new_label("loop");
+        let exit = self.new_label("endloop");
+        let has_val = !(ty.is_unit() || ty.is_never());
+        let slot = match dst {
+            Some(d) => Some(d.to_string()),
+            None if has_val => Some(self.temp(ty)),
+            None => None,
+        };
+        self.loops.push(LoopCg {
+            id,
+            head: head.clone(),
+            exit: exit.clone(),
+            depth: self.scopes.len(),
+            slot: slot.clone(),
+        });
+        self.start(&head);
+        self.expr(body);
+        if !self.terminated {
+            self.br(&head);
+        }
+        self.loops.pop();
+        let _ = writeln!(self.body, "{exit}:");
+        self.terminated = false;
+        if ty.is_never() {
+            self.term("unreachable");
+            return "poison".into();
+        }
+        match slot {
+            Some(_) if dst.is_some() => String::new(),
+            Some(s) => {
+                let r = self.fresh();
+                let lt = self.llty(ty);
+                self.ins(&format!("{r} = load {lt}, ptr {s}"));
+                r
+            }
+            None => self.unit(),
         }
     }
 
@@ -2144,7 +2566,14 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn block(&mut self, b: &xir::Block, ty: &Ty, span: crate::diag::Span) -> String {
+    /// A block; with `dst`, its value is stored there.
+    fn block(
+        &mut self,
+        b: &xir::Block,
+        ty: &Ty,
+        span: crate::diag::Span,
+        dst: Option<&str>,
+    ) -> String {
         self.scopes.push(b.scope.clone());
         for s in &b.stmts {
             // a statement's instructions (the store of a `let` too) are on its line
@@ -2153,20 +2582,17 @@ impl<'a> Codegen<'a> {
             }
             match s {
                 Stmt::Let(l, v) => {
-                    let val = self.expr(v);
+                    // the new local is not visible to `v`: build the value there
+                    let p = self.local_ptr(*l);
+                    self.expr_into(v, &p);
                     if !self.terminated {
-                        let lt = self.llty(&v.ty);
-                        let p = self.local_ptr(*l);
-                        self.ins(&format!("store {lt} {val}, ptr {p}"));
                         self.set_flag(*l, true);
                     }
                 }
                 Stmt::LetPat(pat, v) => {
-                    let val = self.expr(v);
+                    let tmp = self.temp(&v.ty);
+                    self.expr_into(v, &tmp);
                     if !self.terminated {
-                        let lt = self.llty(&v.ty);
-                        let tmp = self.alloca(&lt);
-                        self.ins(&format!("store {lt} {val}, ptr {tmp}"));
                         let vt = v.ty.clone();
                         self.pat_bind(pat, &tmp, &vt);
                         self.drop_unbound(pat, &tmp, &vt);
@@ -2178,21 +2604,31 @@ impl<'a> Codegen<'a> {
                         && self.needs_drop(&x.ty)
                         && !matches!(x.kind, K::Use(_, UseKind::Copy))
                     {
-                        let lt = self.llty(&x.ty);
-                        let tmp = self.alloca(&lt);
-                        self.ins(&format!("store {lt} {v}, ptr {tmp}"));
                         let t = x.ty.clone();
+                        let tmp = if self.is_mem(&t) {
+                            v
+                        } else {
+                            let lt = self.llty(&t);
+                            let tmp = self.alloca(&lt);
+                            self.ins(&format!("store {lt} {v}, ptr {tmp}"));
+                            tmp
+                        };
                         self.drop_at(&tmp, &t);
                     }
                 }
             }
         }
-        let v = match &b.tail {
-            Some(t) => {
+        let v = match (&b.tail, dst) {
+            (Some(t), Some(d)) => {
+                self.at(t.span);
+                self.expr_into(t, d);
+                String::new()
+            }
+            (Some(t), None) => {
                 self.at(t.span);
                 self.expr(t)
             }
-            None => self.unit(),
+            (None, _) => self.unit(),
         };
         let _ = ty;
         if !self.terminated {
@@ -2620,12 +3056,14 @@ impl<'a> Codegen<'a> {
             Intrinsic::PtrWrite | Intrinsic::VolatileStore => {
                 let p = self.expr(&args[0]);
                 let v = self.expr(&args[1]);
+                let volatile = matches!(i, Intrinsic::VolatileStore);
+                if self.is_mem(&args[1].ty) {
+                    let t = args[1].ty.clone();
+                    self.memcpy(&p, &v, &t, volatile);
+                    return self.unit();
+                }
                 let lt = self.llty(&args[1].ty);
-                let vol = if matches!(i, Intrinsic::VolatileStore) {
-                    "volatile "
-                } else {
-                    ""
-                };
+                let vol = if volatile { "volatile " } else { "" };
                 self.ins(&format!("store {vol}{lt} {v}, ptr {p}"));
                 self.unit()
             }
@@ -2822,14 +3260,15 @@ impl<'a> Codegen<'a> {
 
     // ---------------------------------------------------------- patterns
 
-    fn match_expr(&mut self, p: &Place, arms: &[xir::Arm], ty: &Ty) -> String {
+    /// A `match`; each arm stores its value in a slot (`dst` for a memory value).
+    fn match_expr(&mut self, p: &Place, arms: &[xir::Arm], ty: &Ty, dst: Option<&str>) -> String {
         let sty = self.place_ty_ctx(p);
         let ptr = self.thin(p);
         let has_val = !(ty.is_unit() || ty.is_never());
-        let slot = if has_val {
-            Some(self.alloca(&self.llty(ty)))
-        } else {
-            None
+        let slot = match dst {
+            Some(d) => Some(d.to_string()),
+            None if has_val => Some(self.temp(ty)),
+            None => None,
         };
         let end = self.new_label("endmatch");
         for arm in arms {
@@ -2850,10 +3289,11 @@ impl<'a> Codegen<'a> {
                 self.term(&format!("br i1 {gv}, label %{body}, label %{next}"));
                 self.start(&body);
             }
-            let v = self.expr(&arm.body);
-            if let (Some(s), false) = (&slot, self.terminated) {
-                let lt = self.llty(ty);
-                self.ins(&format!("store {lt} {v}, ptr {s}"));
+            match &slot {
+                Some(s) => self.expr_into(&arm.body, s),
+                None => {
+                    self.expr(&arm.body);
+                }
             }
             if !self.terminated {
                 self.br(&end);
@@ -2868,6 +3308,7 @@ impl<'a> Codegen<'a> {
             return "poison".into();
         }
         match slot {
+            Some(_) if dst.is_some() => String::new(),
             Some(s) => {
                 let r = self.fresh();
                 let lt = self.llty(ty);
@@ -3017,11 +3458,15 @@ impl<'a> Codegen<'a> {
     fn pat_bind(&mut self, pat: &Pat, ptr: &str, ty: &Ty) {
         match pat {
             Pat::Bind(l, BindMode::Value) => {
-                let lt = self.llty(ty);
-                let v = self.fresh();
-                self.ins(&format!("{v} = load {lt}, ptr {ptr}"));
                 let lp = self.local_ptr(*l);
-                self.ins(&format!("store {lt} {v}, ptr {lp}"));
+                if self.is_mem(ty) {
+                    self.memcpy(&lp, ptr, ty, false);
+                } else {
+                    let lt = self.llty(ty);
+                    let v = self.fresh();
+                    self.ins(&format!("{v} = load {lt}, ptr {ptr}"));
+                    self.ins(&format!("store {lt} {v}, ptr {lp}"));
+                }
                 self.set_flag(*l, true);
             }
             Pat::Bind(l, BindMode::Ref(_)) => {
@@ -3219,6 +3664,41 @@ fn rty_bits(t: &Ty, ptr_bits: u32) -> u32 {
     match t {
         Ty::Int(it) => it.bits(ptr_bits),
         _ => ptr_bits,
+    }
+}
+
+/// `e` (evaluated after a value was taken from local `l`) may use `l`.
+fn mentions_local(e: &Expr, l: LocalId) -> bool {
+    fn root(p: &Place) -> Option<LocalId> {
+        match p {
+            Place::Local(l) => Some(*l),
+            Place::Field(b, _) | Place::Index(b, _) | Place::Slice(b, ..) => root(b),
+            Place::Static(..) | Place::Deref(_) => None,
+        }
+    }
+    let here = match &e.kind {
+        K::Use(p, _)
+        | K::Borrow(p, _)
+        | K::Drop(p)
+        | K::Is(p, _)
+        | K::Match(p, _)
+        | K::Assign(p, _)
+        | K::CompoundAssign(_, p, _) => root(p) == Some(l),
+        _ => false,
+    };
+    let mut found = here;
+    crate::check::xir_children(e, &mut |c| found = found || mentions_local(c, l));
+    found
+}
+
+/// `e` is a constant whose bytes are all zero.
+fn is_zero(e: &Expr) -> bool {
+    match &e.kind {
+        K::Int(0) | K::Bool(false) | K::Unit => true,
+        K::Float(f) => f.to_bits() == 0,
+        K::ArrayRepeat(x, _) => is_zero(x),
+        K::Array(xs) | K::Tuple(xs) | K::Struct(xs) => xs.iter().all(is_zero),
+        _ => false,
     }
 }
 

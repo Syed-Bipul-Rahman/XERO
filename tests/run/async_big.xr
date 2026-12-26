@@ -1,0 +1,96 @@
+// Async fns holding large buffers across `.await`, taking and returning
+// large values, run by block_on, join and the Executor.
+
+import std.task
+import std.task.{Executor}
+
+async fn fill(buf: &mut [u8], k: u8) -> usize {
+    task.yield_now().await
+    let mut i: usize = 0
+    while i < buf.len() {
+        buf[i] = k
+        i += 1
+    }
+    buf.len()
+}
+
+async fn handler(id: u8) -> u32 {
+    let mut buf = [0u8; 8192]
+    let mut total: u32 = 0
+    let mut round: u8 = 0
+    loop {
+        let n = fill(&mut buf, id + round).await
+        task.yield_now().await
+        total += buf[n - 1] as u32 + buf[0] as u32
+        round += 1
+        if round == 3 {
+            return total
+        }
+    }
+}
+
+struct Page {
+    no: u32
+    bytes: [u8; 4096]
+}
+
+async fn load(no: u32) -> Page {
+    let mut p = Page { no: no, bytes: [0u8; 4096] }
+    task.yield_now().await
+    p.bytes[4095] = no as u8
+    p
+}
+
+async fn checksum(p: Page, extra: [u32; 32]) -> u64 {
+    task.yield_now().await
+    let mut s: u64 = p.no as u64
+    for b in p.bytes.iter() {
+        s += *b as u64
+    }
+    for x in extra.iter() {
+        s += *x as u64
+    }
+    s
+}
+
+async fn pipeline(n: u32) -> u64 {
+    let mut s: u64 = 0
+    let mut i: u32 = 0
+    while i < n {
+        let p = load(i + 1).await
+        s += checksum(p, [i; 32]).await
+        i += 1
+    }
+    s
+}
+
+async fn both() -> u64 {
+    let (a, b) = task.join(handler(1), pipeline(2)).await
+    a as u64 + b
+}
+
+fn run_moved<F: Future>(f: F) -> F.Output {
+    let moved = f
+    task.block_on(moved)
+}
+
+fn main() {
+    let mut ex = Executor.new()
+    ex.start(handler(1))
+    ex.start(handler(2))
+    ex.start(both())
+    ex.start(pipeline(3))
+    ex.run()
+    println(ex.pending())
+    println(task.block_on(handler(5)))
+    println(task.block_on(both()))
+    println(run_moved(pipeline(3)))
+    let p = task.block_on(load(9))
+    println(p.bytes[4095] as u32 + p.no)
+}
+// output:
+// 0
+// 36
+// 50
+// 108
+// 18
