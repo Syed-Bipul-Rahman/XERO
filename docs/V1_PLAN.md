@@ -1,9 +1,9 @@
 # Plan to 1.0
 
 Status of the work toward Xero 1.0, and how to pick it up again.
-Releases: v0.8.0 is the latest. v0.9, v0.10 and v0.11 (and v0.12 if
-needed) are developed without a release; the next release comes after
-v0.11 or v0.12. Commits use the owner's identity only (no AI attribution).
+Releases: v0.10.0 is the latest (it includes the v0.9 work). v0.11 is done
+on `xeroc-bootstrap` and not released; its changes are under "Unreleased"
+in the changelog. Commits use the owner's identity only (no AI attribution).
 
 ## What 1.0 means
 
@@ -32,30 +32,50 @@ LLVM crash on large arrays). Changelog entries are under "Unreleased".
 Async file I/O was left out: regular files are always ready, so `std.fs`
 calls block (use `spawn` for slow file work).
 
-## v0.11 — the freeze, then 1.0.0-rc
+## v0.11 — the freeze (done, not released)
 
-- Settle the syntax and reserved words: implement or drop each one
-  (`own` is still reserved); settle `copy struct` vs the `Copy` trait.
-- Remaining edge cases: moving fields one at a time in `async fn`s;
-  constants from impls in array lengths; lexical scopes in debug info.
-- `dyn Trait + Send` (so boxed closures and trait objects can cross threads,
-  e.g. a job queue of `Box<dyn FnOnce()>`).
-- Judge a future's `Send` by the values it keeps across `.await` too (today
-  only its arguments; sound only while no safe API moves a started future:
-  must be done before any multi-threaded executor).
-- Fix: the compiler hangs on a polymorphically recursive type such as
-  `struct L<T> { v: T, next: Option<Box<L<(T, T)>>> }` (found in review).
-- Fix: an early exit (`try`, `return`, `break`) in the middle of a struct,
-  array or tuple literal does not drop the fields already built (a leak).
-- Fix: the hint for a generic function used as a value suggests `gen<i32>`,
-  which does not parse there; and `d.s = f(d.s)` is rejected for a struct
-  with a `String` field.
-- `try` inside an `async { }` block (it has no declared return type).
-- Fix: a discarded `async { }` statement is reported at the start of the
-  function instead of at the block.
-- Error-message pass over the most common mistakes (borrow errors first).
-- A "learn Xero" guide (tutorial), in addition to the reference.
-- A written compatibility policy; then 1.0.0-rc.
+Merged on `xeroc-bootstrap`; changelog entries under "Unreleased":
+
+- [x] The syntax freeze: every recommendation of
+  [proposals/SYNTAX_FREEZE.md](proposals/SYNTAX_FREEZE.md) accepted and
+  implemented (`own` released; `borrow`, `private`, `~` and positional
+  construction removed; `dyn`, `extern`, `yield`, `macro`, `union`,
+  `#[...]`, `@`, `?` reserved; `copy struct` kept, `Copy` for bounds only;
+  UTF-8 strings; strict format strings; `println(x)` borrows; extension
+  methods scoped to imports; test names `module.test_x`).
+- [x] Moving fields one at a time in `async fn`s; impl constants in array
+  lengths; lexical scopes (and enums) in debug info.
+- [x] `dyn Trait + Send`/`+ Sync`, and closures as trait objects (a job
+  queue of `Box<dyn FnOnce() + Send>` works).
+- [x] A future's `Send` judged by everything it keeps across `.await`.
+- [x] Polymorphically recursive types are an error instead of a hang.
+- [x] Early exits in the middle of a literal or a call's arguments drop
+  what was already built.
+- [x] Generic functions as values (`let f = id<i32>`), and `d.s = f(d.s)`.
+- [x] `try`, `throw` and `return` in `async -> T { }` blocks.
+- [x] A discarded future is reported where it is discarded.
+- [x] Error-message pass: notes, `help:` lines, similar names.
+- [x] Also: exact float printing, `Display` for `Result`, `contains`,
+  `rev()`, project-aware single files and relative paths, inference fixes.
+- [x] The "Learn Xero" guide ([docs/guide](guide/README.md)), with every
+  example checked by `tests/guide.rs`.
+- [x] The compatibility policy ([COMPATIBILITY.md](COMPATIBILITY.md)), and
+  `rust-version` in `Cargo.toml`.
+
+## What remains for 1.0.0-rc
+
+- Release v0.11 first (it breaks programs): a migration note in the
+  changelog with each breaking change and its fix, as COMPATIBILITY.md asks
+  for a "Compatibility" heading.
+- Read the language reference once more against the frozen language, end to
+  end (the guide is checked by tests; the reference's examples are not).
+- CI for the target tiers in COMPATIBILITY.md: compile `wasm_math.xr` for
+  `wasm32` and `baremetal.xr` for each `-none` target; decide whether
+  `x86_64-macos` gets a runner (tier 1) or stays tier 3.
+- A way to mark std items deprecated (`#[deprecated]`, now that `#[...]` is
+  reserved), so that 1.x can follow the deprecation process; this can also
+  come in 1.1.
+- Then bump to 1.0.0-rc.1 following docs/RELEASING.md.
 
 ## v0.12 (if needed)
 
