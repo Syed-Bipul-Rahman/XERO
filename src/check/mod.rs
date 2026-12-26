@@ -2220,31 +2220,39 @@ impl Checker {
                         let want = self.fn_bound_str(b, module, &env)?;
                         let have = match self.callable_sig(a) {
                             Some((ps, r, m)) => format!(
-                                "{}({}) -> {}",
+                                "`{}({}){}`",
                                 kind_name(m),
                                 ps.iter()
                                     .map(|t| self.ty_str(t))
                                     .collect::<Vec<_>>()
                                     .join(", "),
-                                self.ty_str(&r)
+                                if r.is_unit() {
+                                    String::new()
+                                } else {
+                                    format!(" -> {}", self.ty_str(&r))
+                                }
                             ),
                             None => format!("`{}`, which is not callable", self.ty_str(a)),
                         };
                         let have_kind = self.callable_sig(a).map(|s| s.2).unwrap_or(0);
-                        let hint = if have_kind > *bound_kind && have_kind == 2 {
-                            "; the closure moves a captured value out, so it can only be called once and the bound must be `FnOnce`"
-                        } else if have_kind > *bound_kind {
-                            "; the closure mutates captured state, so the bound must be `FnMut`"
-                        } else {
-                            ""
-                        };
-                        return Err(Diagnostic::new(
+                        let d = Diagnostic::new(
                             span,
                             format!(
-                                "expected a callable `{}: {want}`, found {have}{hint}",
+                                "expected a callable `{}: {want}`, found {have}",
                                 g.name.name
                             ),
-                        ));
+                        )
+                        .note(
+                            b.span,
+                            format!("required by this bound on `{}`", g.name.name),
+                        );
+                        return Err(if have_kind > *bound_kind && have_kind == 2 {
+                            d.help("the closure moves a captured value out, which makes it `FnOnce`: it can be called only once; require `FnOnce` in the bound, or clone the value inside the closure")
+                        } else if have_kind > *bound_kind {
+                            d.help("the closure changes a variable it captures, which makes it `FnMut`; require `FnMut` in the bound (and call it through a `mut` binding)")
+                        } else {
+                            d
+                        });
                     }
                     continue;
                 }
@@ -2581,11 +2589,12 @@ impl Checker {
             }
             None => "()".into(),
         };
-        Ok(format!(
-            "{}({}) -> {r}",
-            kind_name(*bound_kind),
-            ps.join(", ")
-        ))
+        let r = if r == "()" {
+            String::new()
+        } else {
+            format!(" -> {r}")
+        };
+        Ok(format!("{}({}){r}", kind_name(*bound_kind), ps.join(", ")))
     }
 
     // ------------------------------------------------------------- instances

@@ -333,8 +333,17 @@ fn language_server_session() {
     );
     assert_eq!(ds[0].get("severity").as_u32(), Some(1));
 
+    // a suggested fix is part of the message
+    change(&mut c, &main_uri, 2, &GOOD.replace("inc(41)", "inx(41)"));
+    let ds = c.diagnostics_for(&main_uri);
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(
+        ds[0].get("message").as_str(),
+        Some("cannot find function `inx` in this scope\nhelp: a similar name exists: `inc`")
+    );
+
     // fixed: the diagnostics are cleared
-    change(&mut c, &main_uri, 2, GOOD);
+    change(&mut c, &main_uri, 3, GOOD);
     assert!(c.diagnostics_for(&main_uri).is_empty());
 
     // document symbols
@@ -390,20 +399,20 @@ fn language_server_session() {
 
     // completion: after `p.`, and names in scope
     let typing = GOOD.replace("    println(k)\n", "    println(k)\n    p.\n");
-    change(&mut c, &main_uri, 3, &typing);
+    change(&mut c, &main_uri, 4, &typing);
     let l = labels(&c.request("textDocument/completion", at(&main_uri, 12, 6)));
     for want in ["x", "y", "norm2"] {
         assert!(l.iter().any(|x| x == want), "{want} in {l:?}");
     }
     let typing = GOOD.replace("    println(k)\n", "    println(k)\n    in\n");
-    change(&mut c, &main_uri, 4, &typing);
+    change(&mut c, &main_uri, 5, &typing);
     let l = labels(&c.request("textDocument/completion", at(&main_uri, 12, 6)));
     assert!(l.iter().any(|x| x == "inc"), "{l:?}");
 
     // formatting: one edit replacing the whole document (which does not
     // end with a newline yet)
     let messy = "fn main()  {\nlet x=1\n    println( x )\n}";
-    change(&mut c, &main_uri, 5, messy);
+    change(&mut c, &main_uri, 6, messy);
     let r = c.request("textDocument/formatting", doc(&main_uri));
     let edits = r.get("result").as_array().unwrap();
     assert_eq!(edits.len(), 1);
