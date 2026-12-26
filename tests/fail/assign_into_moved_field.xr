@@ -1,0 +1,18 @@
+// A whole moved field can be assigned again, but not a part of it.
+struct N {
+    s: String
+}
+
+struct D {
+    n: N
+    m: N
+}
+
+fn eat(n: N) {}
+
+fn main() {
+    let mut d = D { n: N { s: String.new() }, m: N { s: String.new() } }
+    eat(d.n)
+    d.n.s = String.from("x")
+}
+// error: cannot assign to a part of `n` of `d`, which was moved out

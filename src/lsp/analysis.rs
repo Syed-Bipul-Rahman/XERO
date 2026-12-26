@@ -148,6 +148,7 @@ fn options_for(root: &Path) -> (Options, Vec<FileProblem>) {
         packages: info.packages,
         root_suffix: None,
         debug: false,
+        display_base: None,
     };
     (opts, info.problems)
 }

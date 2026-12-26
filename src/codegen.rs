@@ -51,6 +51,9 @@ pub struct Codegen<'a> {
     func: Option<&'a Func>,
     /// `async fn` instances by frame id (their locals give the frame layout).
     frames: HashMap<u32, &'a Func>,
+    /// Per frame: the fields of its locals that are moved out one at a
+    /// time (local, field), whose "moved out" flags live in the frame.
+    frame_moves: RefCell<HashMap<u32, Vec<(LocalId, u32)>>>,
     body: String,
     allocas: String,
     tmp: u32,
@@ -130,6 +133,7 @@ pub fn generate<'a>(
             .collect(),
         layouts: RefCell::new(HashMap::new()),
         func: None,
+        frame_moves: RefCell::new(HashMap::new()),
         frames: prog
             .funcs
             .iter()
@@ -955,6 +959,16 @@ impl<'a> Codegen<'a> {
                     self.require_glue(&l.ty);
                 }
             }
+            // fields moved out one at a time: their flags are in the frame too
+            for (l, j) in self.frame_moves(id) {
+                let fi = self.frame_move_index(id, l, j).unwrap();
+                let n = format!("%fm{l}.{j}");
+                let _ = writeln!(
+                    self.allocas,
+                    "  {n} = getelementptr inbounds {ft}, ptr %frame, i32 0, i32 {fi}"
+                );
+                self.field_moved.insert((l, j), n);
+            }
         }
         for (i, &p) in f.params.iter().enumerate() {
             if f.async_frame.is_some() {
@@ -1502,7 +1516,55 @@ impl<'a> Codegen<'a> {
                 ts.push(Ty::Bool);
             }
         }
+        for _ in self.frame_moves(id) {
+            ts.push(Ty::Bool);
+        }
         Ty::Tuple(ts)
+    }
+
+    /// The fields that frame `id`'s function moves out of its locals one at
+    /// a time (as `partial_local` allows), in a fixed order.
+    fn frame_moves(&self, id: u32) -> Vec<(LocalId, u32)> {
+        if let Some(v) = self.frame_moves.borrow().get(&id) {
+            return v.clone();
+        }
+        let Some(f) = self.frames.get(&id).copied() else {
+            return Vec::new();
+        };
+        fn walk(e: &Expr, out: &mut Vec<(LocalId, u32)>) {
+            if let K::Use(p, UseKind::Move) = &e.kind {
+                let mut p = p;
+                let mut first = None;
+                while let Place::Field(b, i) = p {
+                    first = Some(*i);
+                    p = b;
+                }
+                if let (Place::Local(l), Some(i)) = (p, first) {
+                    if !out.contains(&(*l, i)) {
+                        out.push((*l, i));
+                    }
+                }
+            }
+            crate::check::xir_children(e, &mut |c| walk(c, out));
+        }
+        let mut all = Vec::new();
+        walk(&f.body, &mut all);
+        let mut v: Vec<(LocalId, u32)> = all
+            .into_iter()
+            .filter(|(l, _)| self.ck.partial_move_ok(&f.locals[*l as usize].ty))
+            .collect();
+        v.sort();
+        self.frame_moves.borrow_mut().insert(id, v.clone());
+        v
+    }
+
+    /// Field index of the "moved out" flag of field `i` of local `l` in
+    /// frame `id`.
+    fn frame_move_index(&self, id: u32, l: LocalId, i: u32) -> Option<usize> {
+        let f = self.frames.get(&id)?;
+        let k = self.frame_moves(id).iter().position(|x| *x == (l, i))?;
+        let flags = f.locals.iter().filter(|x| self.needs_drop(&x.ty)).count();
+        Some(1 + f.locals.len() + flags + k)
     }
 
     /// Field index of local `l`'s drop flag in frame `id`.
@@ -1571,8 +1633,14 @@ impl<'a> Codegen<'a> {
     fn partial_local(&self, p: &Place) -> Option<LocalId> {
         let Place::Local(l) = p else { return None };
         let f = self.func?;
-        if f.async_frame.is_some() || !self.ck.partial_move_ok(&self.local_ty(*l)) {
+        if !self.ck.partial_move_ok(&self.local_ty(*l)) {
             return None;
+        }
+        // in an async fn, only the fields whose flags the frame has
+        if let Some((id, _)) = f.async_frame {
+            if !self.frame_moves(id).iter().any(|(x, _)| x == l) {
+                return None;
+            }
         }
         Some(*l)
     }
@@ -1759,7 +1827,48 @@ impl<'a> Codegen<'a> {
                             i + 1
                         ));
                         let lt = l.ty.clone();
-                        self.drop_at(&lp, &lt);
+                        let moved: Vec<(u32, usize)> = self
+                            .frame_moves(id)
+                            .iter()
+                            .filter(|(x, _)| *x as usize == i)
+                            .map(|&(x, j)| (j, self.frame_move_index(id, x, j).unwrap()))
+                            .collect();
+                        if moved.is_empty() {
+                            self.drop_at(&lp, &lt);
+                        } else {
+                            // some fields were moved out: drop the others
+                            let sty = self.llty(&lt);
+                            let fields = self.ck.fields_of(&lt).unwrap_or_default();
+                            for (j, fty) in fields.iter().enumerate() {
+                                if !self.needs_drop(fty) {
+                                    continue;
+                                }
+                                let fp = self.fresh();
+                                self.ins(&format!(
+                                    "{fp} = getelementptr inbounds {sty}, ptr {lp}, i32 0, i32 {j}"
+                                ));
+                                match moved.iter().find(|(x, _)| *x == j as u32) {
+                                    Some(&(_, mi)) => {
+                                        let mp = self.fresh();
+                                        self.ins(&format!(
+                                            "{mp} = getelementptr inbounds {ft}, ptr %p, i32 0, i32 {mi}"
+                                        ));
+                                        let m = self.fresh();
+                                        self.ins(&format!("{m} = load i1, ptr {mp}"));
+                                        let dropf = self.new_label("dropfield");
+                                        let skip = self.new_label("keptfield");
+                                        self.term(&format!(
+                                            "br i1 {m}, label %{skip}, label %{dropf}"
+                                        ));
+                                        self.start(&dropf);
+                                        self.drop_at(&fp, fty);
+                                        self.br(&skip);
+                                        self.start(&skip);
+                                    }
+                                    None => self.drop_at(&fp, fty),
+                                }
+                            }
+                        }
                         self.br(&no);
                         self.start(&no);
                     }
@@ -2241,6 +2350,14 @@ impl<'a> Codegen<'a> {
                 self.ins(&format!("store i1 {live}, ptr {fp}"));
             }
         }
+        for (l, j) in self.frame_moves(id) {
+            let fi = self.frame_move_index(id, l, j).unwrap();
+            let fp = self.fresh();
+            self.ins(&format!(
+                "{fp} = getelementptr inbounds {ft}, ptr {dst}, i32 0, i32 {fi}"
+            ));
+            self.ins(&format!("store i1 false, ptr {fp}"));
+        }
     }
 
     fn expr_inner(&mut self, e: &Expr) -> String {
@@ -2442,6 +2559,26 @@ impl<'a> Codegen<'a> {
                         self.drop_local(*l);
                     }
                     self.local_ptr(*l)
+                } else if let Some((l, i)) = match p {
+                    Place::Field(b, i) => self.partial_local(b).map(|l| (l, *i)),
+                    _ => None,
+                } {
+                    // the field may have been moved out: drop the old value
+                    // only if it is still there, and mark it there again
+                    let ptr = self.thin(p);
+                    if self.needs_drop(&ty) {
+                        let flag = self.field_flag(l, i);
+                        let m = self.fresh();
+                        self.ins(&format!("{m} = load i1, ptr {flag}"));
+                        let dropf = self.new_label("dropold");
+                        let skip = self.new_label("reinit");
+                        self.term(&format!("br i1 {m}, label %{skip}, label %{dropf}"));
+                        self.start(&dropf);
+                        self.drop_at(&ptr, &ty);
+                        self.start(&skip);
+                        self.ins(&format!("store i1 false, ptr {flag}"));
+                    }
+                    ptr
                 } else {
                     let ptr = self.thin(p);
                     if self.needs_drop(&ty) {

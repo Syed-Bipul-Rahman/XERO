@@ -1,0 +1,8 @@
+import std.sync
+fn main() {
+    let jobs: sync.Channel<Box<dyn FnOnce()>> = sync.Channel.new()
+    let w = spawn {
+        while jobs.recv() is Some(job) { job() }
+    }
+}
+// error: is `Sync` only when `Box<dyn FnOnce()>` is `Send`, and `Box<dyn FnOnce()>` holds `dyn FnOnce()`, and `dyn FnOnce()` is a trait object, which may hold anything (`dyn FnOnce() + Send` would only hold `Send` values)

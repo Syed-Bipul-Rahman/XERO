@@ -1,3 +1,21 @@
+## Unreleased
+
+* Fixes leaks when `try`, `return`, `throw`, `break` or `continue` leaves in the middle of a struct, array or tuple literal or a call's arguments: the values already built are dropped.
+* Fixes the compiler hanging on polymorphically recursive types (`struct L<T> { next: Option<Box<L<(T, T)>>> }`); they are now an error.
+* Adds assigning a struct field again after moving it out (`d.s = f(d.s)`), and moving a closure's captures out one at a time.
+* Adds generic functions as values with explicit type arguments at the end of an expression (`let f = id<i32>`), or inferred from the expected function type.
+* Changes float printing: the shortest digits that read back as the same value, in full (`1e20` printed `inf`, `1e-7` printed `0.0`); `{:.N}` rounds the exact value half to even; `math.sqrt` is correctly rounded.
+* Adds `Display` for `Result`, `contains` on `Vec` and slices, and `rev()` on ranges and slice iterators (`DoubleEndedIterator`).
+* Fixes a dependency's own `import` lines resolving in the depending project; files inside a project now use its modules and dependencies, and diagnostics show project-relative paths.
+* Changes two methods with the same name for the same type in different modules from an LLVM crash to an error; a discarded future is now an error where it is discarded; `return 5` in a function without a result type is an error.
+* Fixes type inference for named functions passed as closures, `fold(0, ...)` over `usize`, and array literals passed as slices.
+
+* Adds `dyn Trait + Send` and `+ Sync`, and closures as trait objects (`Box<dyn Fn(i32) -> i32>`, `Box<dyn FnOnce() + Send>`): a job queue of boxed closures can now feed worker threads.
+* Changes how a future is judged `Send`/`Sync`: by everything it keeps across an `.await`, not only by its arguments.
+* Adds `async -> T { ... }` blocks, in which `try`, `throw` and `return` work.
+* Adds moving struct fields one at a time inside `async fn`s.
+* Adds associated constants as array lengths: `[u8; Self.SIZE]`, `[T; Buf.N]`.
+
 ## 0.10.0
 
 * Adds `xero.lock`: the exact commit of every git dependency (and the whole dependency graph), written on the first build and used by later builds; `xeroc update [name]` moves git dependencies to the newest commit of their rev, and `--locked` (for CI) fails instead of changing the lock. A cached build needs no git.

@@ -1,0 +1,10 @@
+// A function without a return type returns `()`; `return 5` is an error.
+fn f() {
+    return 5
+}
+
+fn main() {
+    f()
+}
+// error: mismatched types: expected `()`, found `i32`
+// error: return_value_from_unit_fn.xr:3:12

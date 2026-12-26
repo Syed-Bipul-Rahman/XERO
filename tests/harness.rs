@@ -419,9 +419,16 @@ fn project_workflow() {
     };
     ok(&x(&tmp, &["new", "app"]), "new app");
     ok(&x(&tmp, &["new", "--lib", "mathlib"]), "new --lib");
+    // the library's own module `words`: found next to it also when the
+    // library is a dependency (the app has a `words` module of its own too)
     std::fs::write(
         tmp.join("mathlib/src/lib.xr"),
-        "module mathlib\n\npub fn triple(x: i32) -> i32 {\n    x * 3\n}\n",
+        "module mathlib\n\nimport words\n\npub fn triple(x: i32) -> i32 {\n    x * words.three()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("mathlib/src/words.xr"),
+        "module words\n\npub fn three() -> i32 {\n    3\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -435,11 +442,16 @@ fn project_workflow() {
     std::fs::write(app.join("xero.toml"), manifest).unwrap();
     std::fs::write(
         app.join("src/main.xr"),
-        "import greeting\nimport mathlib\n\nfn main() {\n    println(greeting.hello(\"Xero\"))\n    println(mathlib.triple(14))\n}\n",
+        "import greeting\nimport mathlib\nimport words\n\nfn main() {\n    println(greeting.hello(\"Xero\"))\n    println(mathlib.triple(14))\n    println(words.app())\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/words.xr"),
+        "module words\n\npub fn app() -> i32 {\n    7\n}\n",
     )
     .unwrap();
     let out = ok(&x(&app, &["run"]), "run");
-    assert_eq!(out, "Hello, Xero!\n42\n");
+    assert_eq!(out, "Hello, Xero!\n42\n7\n");
     ok(&x(&app, &["build"]), "build");
     let exe = app
         .join("build/app")
@@ -447,7 +459,7 @@ fn project_workflow() {
     let built = Command::new(&exe).output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&built.stdout).replace("\r\n", "\n"),
-        "Hello, Xero!\n42\n"
+        "Hello, Xero!\n42\n7\n"
     );
     // a new project is formatted; a messy file gets formatted
     ok(&x(&app, &["fmt", "--check"]), "fmt --check");
@@ -474,6 +486,39 @@ fn project_workflow() {
     assert!(lt.contains("1 passed, 1 failed"), "{lt}");
     let only = ok(&x(&tmp.join("mathlib"), &["test", "triple"]), "test filter");
     assert!(only.contains("1 passed, 0 failed"), "{only}");
+    // `check` of a library, and of a file in a project (a test file, which
+    // imports the project's modules and has no `main`), also from `src/`
+    ok(&x(&tmp.join("mathlib"), &["check"]), "check a library");
+    ok(
+        &x(&tmp.join("mathlib"), &["check", "tests/basics.xr"]),
+        "check a test file",
+    );
+    ok(
+        &x(&app.join("src"), &["check", "main.xr"]),
+        "check from src/",
+    );
+    // diagnostics show paths relative to the project, in every mode
+    std::fs::write(
+        app.join("src/extra.xr"),
+        "module extra\n\npub fn one() -> i32 {\n    true\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/main.xr"),
+        "import extra\n\nfn main() {\n    println(extra.one())\n}\n",
+    )
+    .unwrap();
+    for (dir, args) in [
+        (&app, &["check"][..]),
+        (&app, &["build"][..]),
+        (&app, &["check", "src/main.xr"][..]),
+        (&app.join("src"), &["run", "main.xr"][..]),
+    ] {
+        let o = x(dir, args);
+        let err = String::from_utf8_lossy(&o.stderr).replace('\\', "/");
+        assert!(!o.status.success(), "{args:?} should fail");
+        assert!(err.contains("--> src/extra.xr:3:"), "{args:?}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

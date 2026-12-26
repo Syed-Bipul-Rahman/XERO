@@ -1,0 +1,3 @@
+fn call(f: &dyn FnOnce()) { f() }
+fn main() {}
+// error: a `dyn FnOnce()` can only be called by value, which consumes it: keep it in a `Box`

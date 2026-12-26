@@ -821,7 +821,12 @@ impl Parser {
             }
             Tok::Ident(name) if name == "dyn" && matches!(self.peek_at(1), Tok::Ident(_)) => {
                 self.bump();
-                TypeKind::Dyn(Box::new(self.ty()?))
+                // `dyn Shape + Send`: the `+` binds as in `impl A + B`
+                let mut bounds = vec![self.ty()?];
+                while self.eat(&Tok::Plus) {
+                    bounds.push(self.ty()?);
+                }
+                TypeKind::Dyn(bounds)
             }
             Tok::Ident(name)
                 if (name == "Fn" || name == "FnMut" || name == "FnOnce")
@@ -962,7 +967,9 @@ impl Parser {
     }
 
     /// Speculatively parse `<T, U>` in expression position; only succeeds
-    /// when followed by `(`, `.` or `{`, otherwise rewinds (it was `<`).
+    /// when followed by a token that can follow them (`(`, `.`, `{`, `,`, a
+    /// closing bracket or the end of the statement), otherwise rewinds (it
+    /// was `<`).
     fn try_generic_args(&mut self) -> Option<Vec<TypeExpr>> {
         if !self.at(&Tok::Lt) {
             return None;
@@ -986,11 +993,21 @@ impl Parser {
         })();
         match res {
             // `f<T>(..)`, `Vec<T>.new()`, `Point<T> { .. }`, and generic
-            // functions used as values: `apply(double<i64>, x)`
+            // functions used as values: `apply(double<i64>, x)`,
+            // `let f = double<i64>`, `[double<i64>]` (as comparisons, `a < b >`
+            // followed by any of these would be an error anyway)
             Ok(args)
                 if matches!(
                     self.raw(),
-                    Tok::LParen | Tok::Dot | Tok::Comma | Tok::RParen
+                    Tok::LParen
+                        | Tok::Dot
+                        | Tok::Comma
+                        | Tok::RParen
+                        | Tok::RBracket
+                        | Tok::RBrace
+                        | Tok::Semi
+                        | Tok::Newline
+                        | Tok::Eof
                 ) || (*self.raw() == Tok::LBrace && !self.no_struct) =>
             {
                 Some(args)
@@ -1642,14 +1659,20 @@ impl Parser {
                 ExprKind::Spawn(is_move, self.block()?)
             }
             Tok::Kw(Kw::Async) => {
-                // `async { ... }`, `async move { ... }`: a future
+                // `async { ... }`, `async move { ... }`: a future;
+                // `async -> T { ... }` declares its result type
                 self.bump();
                 let is_move = self.eat_kw(Kw::Move);
+                let ret = if self.eat(&Tok::Arrow) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 let b = self.block()?;
                 let bspan = b.span;
                 ExprKind::Closure(Box::new(ClosureExpr {
                     params: Vec::new(),
-                    ret: None,
+                    ret,
                     body: Expr {
                         kind: ExprKind::Block(b),
                         span: bspan,

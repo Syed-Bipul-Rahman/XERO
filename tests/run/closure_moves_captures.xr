@@ -1,0 +1,43 @@
+// A `move` closure called once can move one capture out and still use the
+// others, in any order; the captures it does not move are dropped with it.
+
+struct N {
+    s: String
+}
+
+impl N {
+    drop {
+        println("drop {}", self.s)
+    }
+}
+
+fn f(v: Vec<i32>, r: i64) -> i64 {
+    v.len() as i64 + r
+}
+
+fn g(a: N, r: i64) -> i64 {
+    println("g {}", a.s)
+    r
+}
+
+fn main() {
+    let mut g1: Vec<i32> = Vec.new()
+    g1.push(1)
+    let rounds: i64 = 3
+    let c = move || f(g1, rounds)
+    println(c())
+    let a = N { s: String.from("a") }
+    let b = N { s: String.from("b") }
+    let k: i64 = 7
+    let c2 = move || g(a, k + b.s.len() as i64)
+    println(c2())
+    println("end")
+}
+
+// output:
+// 4
+// g a
+// drop a
+// drop b
+// 8
+// end

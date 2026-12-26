@@ -1,0 +1,27 @@
+// The index of `v[j]` is read before the argument, which changes `j`
+// through a mutable reference that is still in use: rejected.
+import std.io
+import std.io.{Error}
+
+fn f(n: usize) -> Result<usize, Error> {
+    Ok(n)
+}
+
+fn set(r: &mut usize) -> usize {
+    *r = 1
+    5
+}
+
+fn h(v: &mut Vec<Vec<usize>>) -> Result<(), Error> {
+    let mut j: usize = 0
+    let r = &mut j
+    v[j].push(try f(set(r)))
+    Ok(())
+}
+
+fn main() {
+    let mut v: Vec<Vec<usize>> = Vec.new()
+    v.push(Vec.new())
+    let _ = h(&mut v)
+}
+// error: cannot use `j` because it is mutably borrowed

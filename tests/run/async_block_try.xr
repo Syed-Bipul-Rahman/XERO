@@ -1,0 +1,44 @@
+// `try`, `throw` and `return` in `async` blocks with a declared result type:
+// `async -> Result<i32, Error> { ... }`.
+
+import std.io
+import std.io.{Error}
+import std.task
+
+fn check(x: i32) -> Result<i32, Error> {
+    if x > 0 { Ok(x) } else { Err(io.error_from(2)) }
+}
+
+fn main() {
+    let n = 5
+    let f = async -> Result<i32, Error> {
+        let a = try check(n)
+        task.yield_now().await
+        if a > 100 { throw io.error_from(13) }
+        if a == 7 { return Ok(70) }
+        Ok(a + try check(a - 4))
+    }
+    println(task.block_on(f).unwrap())
+    let g = async move -> Option<i32> {
+        let v: Option<i32> = None
+        let a = try v
+        Some(a)
+    }
+    println(task.block_on(g).is_none())
+    let h = async -> i32 { return 3 }
+    println(task.block_on(h))
+    let k = async move -> Result<i32, Error> {
+        task.yield_now().await
+        throw io.error_from(13)
+    }
+    match task.block_on(k) {
+        Ok(_) => println("ok?")
+        Err(e) => println(e)
+    }
+}
+
+// output:
+// 6
+// true
+// 3
+// permission denied

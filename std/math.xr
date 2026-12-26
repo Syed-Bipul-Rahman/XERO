@@ -46,22 +46,67 @@ pub fn isqrt(n: u64) -> u64 {
     hi
 }
 
-/// Square root by Newton iteration (no libm dependency).
+/// Square root (no libm dependency): Newton iteration on the value scaled
+/// into [1, 4), then the nearest of the neighboring candidates, judged by
+/// the exact residual `c * c - m`. Negative numbers give 0.
 pub fn sqrt(x: f64) -> f64 {
+    if x != x || x == 1.0 / 0.0 {
+        return x
+    }
     if x <= 0.0 {
         return 0.0
     }
-    let mut g = if x > 1.0 { x / 2.0 } else { 1.0 }
+    // x = m * 4^k, with m in [1, 4) (scaling by powers of two is exact)
+    let mut m = x
+    let mut k = 0
+    while m >= 4.0 {
+        m = m * 0.25
+        k += 1
+    }
+    while m < 1.0 {
+        m = m * 4.0
+        k -= 1
+    }
+    let mut g = (m + 1.0) * 0.5
     let mut i = 0
-    while i < 64 {
-        let next = 0.5 * (g + x / g)
-        if next == g {
-            return g
-        }
-        g = next
+    while i < 8 {
+        g = 0.5 * (g + m / g)
         i += 1
     }
-    g
+    let bits = unsafe { *(&g as *f64 as *u64) }
+    let lo = unsafe { *(&(bits - 1) as *u64 as *f64) }
+    let hi = unsafe { *(&(bits + 1) as *u64 as *f64) }
+    let mut best = g
+    let mut err = sqrt_residual(g, m)
+    let el = sqrt_residual(lo, m)
+    if el < err {
+        best = lo
+        err = el
+    }
+    if sqrt_residual(hi, m) < err {
+        best = hi
+    }
+    while k > 0 {
+        best = best * 2.0
+        k -= 1
+    }
+    while k < 0 {
+        best = best * 0.5
+        k += 1
+    }
+    best
+}
+
+/// `|c * c - m|`, with the rounding error of `c * c` added back (Dekker's
+/// exact product).
+fn sqrt_residual(c: f64, m: f64) -> f64 {
+    let t = 134217729.0 * c
+    let h = t - (t - c)
+    let l = c - h
+    let p = c * c
+    let e = ((h * h - p) + 2.0 * h * l) + l * l
+    let r = (p - m) + e
+    if r < 0.0 { -r } else { r }
 }
 
 pub fn pow_int(base: i64, exp: u32) -> i64 {

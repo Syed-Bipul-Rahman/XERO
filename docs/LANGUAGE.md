@@ -196,7 +196,11 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
 6. **Fields move one at a time.** Moving a field out of a local struct or tuple
    (`take(out.stdout)`) leaves its other fields usable; they are destroyed with
    it at the end of its scope. The moved field, and the value as a whole, can't
-   be used again (a struct with a `drop` block can't have fields moved out).
+   be used again until the field is assigned a new value
+   (`out.stdout = String.new()`); a struct with a `drop` block can't have
+   fields moved out.
+   This works in `async fn`s too, across `.await`s; a future dropped while
+   suspended destroys only the fields still in place.
 
 ```xero
 struct Resource { id: i32 }
@@ -262,8 +266,8 @@ move to another thread, and `Sync` when threads can use it through shared
 references at once (`&T` is `Send` exactly when `T` is `Sync`; `&mut T` when
 `T` is `Send`). The compiler decides both from a type's parts: numbers,
 `bool`, `str`, and structs, enums, tuples, arrays and closures made of `Send`
-(`Sync`) parts are `Send` (`Sync`). Raw pointers and `dyn` objects are
-neither, since the compiler cannot see what they reach.
+(`Sync`) parts are `Send` (`Sync`). Raw pointers and plain `dyn` objects
+are neither, since the compiler cannot see what they reach.
 
 `spawn` (and `thread.start`) requires what the block uses, and what it
 returns, to be `Send`; a generic function can require it too (`T: Send`).
@@ -276,9 +280,44 @@ to one thread at a time. `Atomic<T>` is as thread-safe as the `T` it holds
 thread that locked must unlock. A thread handle can be moved to another
 thread and joined there.
 
-`dyn Trait` objects are neither `Send` nor `Sync`, and there is no
-`dyn Trait + Send` yet, so a boxed closure cannot be sent to another thread
-(a job queue of `Box<dyn FnOnce()>` is not possible yet).
+A future (from an `async fn` or an `async` block) is `Send` (`Sync`) when
+everything it holds is: its arguments (or what the block uses) and every
+value it keeps across an `.await`, that is, each local still alive at a
+suspension point. A value moved away, dropped (`drop x`) or whose block ended
+before the `.await` is not kept:
+
+```xero
+async fn bump(m: &Mutex<i32>) -> i32 {
+    let v = {
+        let g = m.lock()              // a `MutexGuard`, which is not `Send`
+        *g.get() + 1
+    }                                 // unlocked here, before the `.await`
+    task.yield_now().await
+    v
+}
+
+let f = bump(&counter)
+spawn move { task.block_on(f) }       // fine: the guard is not kept
+```
+
+Holding the guard across the `.await` instead makes `spawn` an error that
+names it: "the future keeps `g` (type `MutexGuard<i32>`) across an `.await`".
+
+A plain `dyn Trait` object is neither `Send` nor `Sync`: it may hold any
+type. `dyn Trait + Send` (and `+ Sync`, or both) holds only values that are,
+which the conversion into it checks, and is `Send` (`Sync`) itself:
+
+```xero
+type Job = Box<dyn FnOnce() + Send>
+
+let jobs: Channel<Job> = Channel.new()
+let worker = spawn {
+    while jobs.recv() is Some(job) { job() }
+}
+jobs.send(Box.new(move || println(name)))   // `name` must be `Send`
+```
+
+A `dyn Trait + Send` converts to a plain `dyn Trait` (it promises more).
 
 A type of your own built on raw pointers that you have made thread-safe says
 so with `unsafe impl`, the one place the compiler trusts you instead:
@@ -348,6 +387,9 @@ twice(|x| x - 1, 3)                     // so are closures without captures
   `return` needs a return type: `|x: i32| -> i32 { ... }`.
 * `fn(A) -> R` values are plain function pointers, compatible with C callbacks.
   Only closures without captures convert to them.
+* A generic function used as a value takes its type arguments explicitly
+  (`let f = max<i64>`) or from the function type expected there
+  (`let f: fn(i64, i64) -> i64 = max`, or a `fn(...)` parameter).
 * A field holding a closure is called like a method: `self.on_click(x)`.
 
 ## 6. Traits and generics
@@ -440,6 +482,23 @@ println(i32.MAX)                            // also MIN and BITS on every intege
 An associated constant can have any type, structs included, and is written
 `Type.NAME`, `Self.NAME` or `T.NAME` for a generic parameter.
 
+Integer associated constants can be array lengths, in types and in
+`[value; count]`, like module-level constants:
+
+```xero
+struct Buf {
+    data: [u8; Buf.SIZE]
+}
+impl Buf {
+    const SIZE: usize = 64
+    fn halves() -> [[u8; Self.SIZE / 2]; 2] { [[0; Self.SIZE / 2]; 2] }
+}
+```
+
+Inside a generic function's body, `T.N` works too (the body is checked for
+each concrete `T`), but not in its signature: there is no generic array
+length, so `fn f<T: HasN>() -> [u8; T.N]` is an error.
+
 ### Functions returning closures and iterators
 
 `impl Trait` as a return type hides the concrete type, which is still known
@@ -478,6 +537,28 @@ A trait can be used as `dyn` when its methods take `&self` or `&mut self`,
 are not generic and do not mention `Self`, and it has no generic parameters or
 associated types. Dynamic dispatch is opt-in: generics stay statically
 dispatched.
+
+Closures are trait objects too: `dyn Fn(A) -> R`, `dyn FnMut(A) -> R` and
+`dyn FnOnce(A) -> R`, behind a reference or in a `Box`. A closure converts
+to one if its signature matches and it is callable that way (one that
+changes its captures is not a `dyn Fn`; one that moves out of them is only a
+`dyn FnOnce`). Calling a `Box<dyn FnOnce()>` consumes the box:
+
+```xero
+let mut handlers: Vec<Box<dyn Fn(i32) -> i32>> = Vec.new()
+handlers.push(Box.new(|x| x + 1))           // parameter types from the `dyn Fn`
+handlers.push(Box.new(move |x| x * k))
+for h in &handlers { println(h(10)) }
+
+let cleanup: Box<dyn FnOnce()> = Box.new(move || println("closing {}", path))
+cleanup()                                   // runs once; the box is gone
+```
+
+`Send` and `Sync` can be added to a trait object's type, after the trait:
+`Box<dyn Shape + Send>`, `&dyn Shape + Sync`, `Box<dyn FnOnce() -> i32 + Send>`.
+The `+` belongs to the `dyn`, as in `impl A + B`: `&dyn Shape + Sync` is a
+reference to a `dyn Shape + Sync`. No other trait can be added (section 4,
+"Send and Sync").
 
 ## 7. Expressions and statements
 
@@ -659,10 +740,10 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 
 | Module | Contents |
 |---|---|
-| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`, `Future`, `Poll`, `Context`, `Waker` |
+| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
 | `std.mem` | `Box<T>` (`new get get_mut set into_inner as_ptr`; method calls reach the boxed value), `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
-| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
+| `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice contains iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
 | `std.string` | `String`: `from new from_utf8 push_str push_byte push_int as_str as_bytes into_bytes len is_empty truncate equals clear`, `+` and `+=` with a `&str`, every `str` method, and `is_utf8` |
 | `std.collections` | `HashMap<K, V>` (`new with_capacity len is_empty insert get get_mut contains_key remove get_or_insert_with clear iter keys values`, `map[&key]`), `HashSet<T>` (`new len is_empty insert contains remove clear iter`), `TreeMap<K, V>` in key order (`new len is_empty insert get get_mut contains_key remove first last clear iter keys values`), `VecDeque<T>` (`new len is_empty push_back push_front pop_back pop_front front back get get_mut clear iter`, `d[i]`). Map and set lookups take any borrowed form of the key (`&str` for a `String` key) |
 | `std.math` | `min max clamp abs isqrt sqrt pow_int gcd PI E` |
@@ -719,6 +800,10 @@ println("{:08.3} {:x}", 3.14159, 255)          // 0003.142 ff
 | `{:.2}` | 2 digits after the point |
 | `{:x}` `{:X}` `{:b}` `{:o}` | an integer in hex, upper-case hex, binary or octal |
 | `{{` `}}` | a literal brace |
+
+Floats print the shortest digits that read back as the same value, in full
+rather than with an exponent (`0.1`, `1e20` as `100000000000000000000.0`,
+`1e-7` as `0.0000001`); `{:.2}` rounds the exact value half to even.
 
 Every argument must be used, and `{}` needs the `Display` trait. Implement it
 to format your own types:
@@ -977,8 +1062,19 @@ fn main() {
 * An `async fn` cannot call itself (its future would contain itself), and
   `.await` is not allowed in plain closures.
 * `try` and `throw` work in an `async fn` returning a `Result` (or
-  `Option`). In an `async { ... }` block they don't, because the block has
-  no declared return type: use an `async fn`.
+  `Option`). An `async` block that uses them (or `return`) declares its
+  result type, like a closure does its return type:
+
+  ```xero
+  let f = async move -> Result<usize, Error> {
+      let n = try conn.read(&mut buf).await
+      if n == 0 { throw io.error_from(104) }
+      Ok(n)
+  }
+  ```
+
+  Without the type, `try` there is an error that asks for it: the block's
+  type is otherwise known only from its final expression.
 * A future holds the locals that live across an `.await`, and is passed
   around by value. Keep large buffers on the heap (`Vec<u8>`) rather than in
   an array local of an `async fn`: arrays of a few KB there make compiling
@@ -1095,7 +1191,11 @@ textutil = { git = "https://github.com/someone/textutil", rev = "v1.2.0" }
 
 Inside a project, `xeroc build`, `xeroc run`, `xeroc check` and `xeroc test`
 take no file name. `build` writes `build/<name>` (a library builds
-`build/<name>.o`). A dependency is imported by its name, which loads its
+`build/<name>.o`). Given a file of the project (`xeroc check
+tests/parse.xr`), they compile it with the project's modules and
+dependencies; diagnostics show paths relative to the project. Like `xeroc
+build`, this resolves the project's dependencies first, which can fetch git
+dependencies and write `xero.lock` (use `--locked` to refuse changes). A dependency is imported by its name, which loads its
 `src/lib.xr`, or as `geometry.shapes` for its `src/shapes.xr`. Git
 dependencies are fetched into `build/deps` at the given tag, branch or commit,
 and pinned to an exact commit in `xero.lock` (see Lock files below);

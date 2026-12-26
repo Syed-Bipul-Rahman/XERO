@@ -109,11 +109,63 @@ pub enum Ty {
     /// `Self.Output`), inside a signature template. It is resolved once the
     /// base type is concrete.
     Assoc(Box<AssocTy>),
-    /// A trait object (`dyn Shape`): unsized; used behind `&`, `&mut`, `Box`.
-    Dyn(u32),
+    /// A trait object (`dyn Shape`, `dyn FnOnce() + Send`): unsized; used
+    /// behind `&`, `&mut`, `Box`.
+    Dyn(Box<DynTy>),
     /// The future returned by calling an `async fn` instance: its state
     /// machine (the state, the function's locals and their drop flags).
     Frame(u32),
+}
+
+/// What a trait object is: a trait or a closure signature, and whether it
+/// is known to be `Send` and `Sync` (`dyn Shape + Send + Sync`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DynTy {
+    pub base: DynBase,
+    pub send: bool,
+    pub sync: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DynBase {
+    Trait(u32),
+    /// `dyn Fn(A) -> R` (kind 0), `dyn FnMut(A) -> R` (1), `dyn FnOnce(A) -> R` (2).
+    Fn(u8, Vec<Ty>, Ty),
+}
+
+impl DynTy {
+    pub fn of_trait(tid: u32) -> Ty {
+        Ty::Dyn(Box::new(DynTy {
+            base: DynBase::Trait(tid),
+            send: false,
+            sync: false,
+        }))
+    }
+
+    pub fn trait_id(&self) -> Option<u32> {
+        match self.base {
+            DynBase::Trait(t) => Some(t),
+            DynBase::Fn(..) => None,
+        }
+    }
+
+    fn map(&self, f: &dyn Fn(&Ty) -> Ty) -> DynTy {
+        DynTy {
+            base: match &self.base {
+                DynBase::Trait(t) => DynBase::Trait(*t),
+                DynBase::Fn(k, ps, r) => DynBase::Fn(*k, ps.iter().map(f).collect(), f(r)),
+            },
+            send: self.send,
+            sync: self.sync,
+        }
+    }
+
+    fn parts(&self) -> Vec<&Ty> {
+        match &self.base {
+            DynBase::Trait(_) => Vec::new(),
+            DynBase::Fn(_, ps, r) => ps.iter().chain(std::iter::once(r)).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -132,6 +184,7 @@ impl Ty {
             Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().map(Ty::depth).max().unwrap_or(0),
             Ty::FnPtr(ps, r) => ps.iter().map(Ty::depth).max().unwrap_or(0).max(r.depth()),
             Ty::Assoc(a) => a.base.depth(),
+            Ty::Dyn(d) => d.parts().iter().map(|t| t.depth()).max().unwrap_or(0),
             _ => 0,
         }
     }
@@ -179,6 +232,7 @@ impl Ty {
             Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => t.has_params(),
             Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().any(|t| t.has_params()),
             Ty::FnPtr(ps, r) => ps.iter().any(|t| t.has_params()) || r.has_params(),
+            Ty::Dyn(d) => d.parts().iter().any(|t| t.has_params()),
             Ty::Assoc(a) => {
                 a.base.has_params()
                     || a.tr
@@ -196,8 +250,53 @@ impl Ty {
             Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => t.has_assoc(),
             Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().any(|t| t.has_assoc()),
             Ty::FnPtr(ps, r) => ps.iter().any(|t| t.has_assoc()) || r.has_assoc(),
+            Ty::Dyn(d) => d.parts().iter().any(|t| t.has_assoc()),
             _ => false,
         }
+    }
+
+    /// The generic parameters (`Param(i)`) that occur in this type, outside
+    /// associated types (whose value is not known yet).
+    pub fn params(&self, out: &mut Vec<u32>) {
+        match self {
+            Ty::Param(i) => {
+                if !out.contains(i) {
+                    out.push(*i)
+                }
+            }
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => t.params(out),
+            Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().for_each(|t| t.params(out)),
+            Ty::FnPtr(ps, r) => {
+                ps.iter().for_each(|t| t.params(out));
+                r.params(out);
+            }
+            _ => {}
+        }
+    }
+
+    /// The number of nodes in this type, counting up to `limit` (a type can
+    /// double at each step of a runaway instantiation, so the count stops
+    /// early rather than walking a huge type).
+    pub fn size_up_to(&self, limit: usize) -> usize {
+        fn go(t: &Ty, n: &mut usize, limit: usize) {
+            *n += 1;
+            if *n > limit {
+                return;
+            }
+            match t {
+                Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => go(t, n, limit),
+                Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().for_each(|t| go(t, n, limit)),
+                Ty::FnPtr(ps, r) => {
+                    ps.iter().for_each(|t| go(t, n, limit));
+                    go(r, n, limit);
+                }
+                Ty::Assoc(a) => go(&a.base, n, limit),
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        go(self, &mut n, limit);
+        n
     }
 
     /// Replace `Param(i)` with `args[i]`.
@@ -225,6 +324,7 @@ impl Ty {
                     .map(|(id, ts)| (*id, ts.iter().map(|t| t.subst(args)).collect())),
                 name: a.name.clone(),
             })),
+            Ty::Dyn(d) => Ty::Dyn(Box::new(d.map(&|t| t.subst(args)))),
             _ => self.clone(),
         }
     }
@@ -270,6 +370,21 @@ pub fn match_template(pat: &Ty, ty: &Ty, out: &mut Vec<Option<Ty>>) -> bool {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(x, y)| match_template(x, y, out))
                 && match_template(r1, r2, out)
+        }
+        (Ty::Dyn(a), Ty::Dyn(b)) => {
+            let (pa, pb) = (a.parts(), b.parts());
+            match (&a.base, &b.base) {
+                (DynBase::Trait(x), DynBase::Trait(y)) if x != y => return false,
+                (DynBase::Fn(x, ..), DynBase::Fn(y, ..)) if x != y => return false,
+                (DynBase::Trait(_), DynBase::Fn(..)) | (DynBase::Fn(..), DynBase::Trait(_)) => {
+                    return false
+                }
+                _ => {}
+            }
+            a.send == b.send
+                && a.sync == b.sync
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(x, y)| match_template(x, y, out))
         }
         // decided once the base type is known (the caller re-checks)
         (Ty::Assoc(_), _) => true,
@@ -341,7 +456,32 @@ impl fmt::Display for TyFmt<'_> {
             }
             Ty::Param(i) => write!(f, "{}", (self.param_name)(*i)),
             Ty::Assoc(a) => write!(f, "{}.{}", sub(&a.base), a.name),
-            Ty::Dyn(t) => write!(f, "dyn {}", (self.trait_name)(*t)),
+            Ty::Dyn(d) => {
+                match &d.base {
+                    DynBase::Trait(t) => write!(f, "dyn {}", (self.trait_name)(*t))?,
+                    DynBase::Fn(k, ps, r) => {
+                        let name = ["Fn", "FnMut", "FnOnce"][(*k as usize).min(2)];
+                        write!(f, "dyn {name}(")?;
+                        for (i, t) in ps.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{}", sub(t))?;
+                        }
+                        write!(f, ")")?;
+                        if !r.is_unit() {
+                            write!(f, " -> {}", sub(r))?;
+                        }
+                    }
+                }
+                if d.send {
+                    write!(f, " + Send")?;
+                }
+                if d.sync {
+                    write!(f, " + Sync")?;
+                }
+                Ok(())
+            }
             Ty::Frame(id) => write!(f, "{}", (self.frame_name)(*id)),
             Ty::Closure(id) => write!(f, "{}", (self.closure_name)(*id)),
             Ty::FnPtr(ps, r) => {
