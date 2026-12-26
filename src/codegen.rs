@@ -931,7 +931,14 @@ impl<'a> Codegen<'a> {
 
     fn function(&mut self, f: &'a Func) {
         self.func = Some(f);
-        let sp = self.dbg.as_mut().map(|d| d.subprogram(&f.name, f.span));
+        // the standard library's exported runtime functions (`memcpy`,
+        // `fmod`, ...) are left out: the linker drops those a program does
+        // not use, which would leave their debug info at address 0
+        let sp = self
+            .dbg
+            .as_mut()
+            .filter(|d| !(f.export && d.in_std(f.span)))
+            .map(|d| d.subprogram(&f.name, f.span));
         self.dbg_blocks.clear();
         self.dbg_splits.clear();
         self.dbg_local_scope.clear();
