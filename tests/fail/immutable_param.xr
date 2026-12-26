@@ -1,0 +1,9 @@
+fn count_down(n: i32) {
+    while n > 0 {
+        n -= 1
+    }
+}
+
+fn main() {}
+// error: cannot mutate immutable variable `n`
+// help: make the parameter mutable: `mut n: i32`

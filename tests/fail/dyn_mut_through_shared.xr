@@ -4,4 +4,5 @@ impl T for A { fn bump(&mut self) { self.v += 1 } }
 fn main() { let a = A { v: 1 }
     let d: &dyn T = &a
     d.bump() }
-// error: cannot mutate through a `&` reference; use `&mut`
+// error: cannot mutate through a `&` reference
+// help: make `d` a mutable reference
