@@ -1,0 +1,9 @@
+fn get(o: Option<i32>) -> i32 {
+    match o {
+        Some(x) => x
+    }
+}
+
+fn main() {}
+// error: non-exhaustive patterns: `None` not covered
+// help: add an arm for it: `None => ...`

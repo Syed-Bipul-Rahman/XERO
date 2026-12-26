@@ -589,10 +589,15 @@ impl<'a> FnCx<'a> {
     /// `{ let f = fut; loop { match poll(&mut f, cx) { Ready(v) => break v, Pending => suspend } } }`
     fn await_expr(&mut self, inner: &ast::Expr, span: Span) -> Result<X> {
         let Some(actx) = self.async_cx.clone() else {
-            return self.err(
+            let d = Diagnostic::new(
                 span,
                 "`.await` is only allowed inside an `async fn` or an `async { }` block",
             );
+            return Err(if self.captures.is_some() {
+                d.help("a closure cannot wait; return an `async { ... }` block from it instead")
+            } else {
+                d.help("make this function an `async fn`, or run the future to completion with `task.block_on(...)` (from `std.task`)")
+            });
         };
         let fut = self.expr(inner, None)?;
         let fty = fut.ty.clone();
@@ -2043,13 +2048,43 @@ impl<'a> FnCx<'a> {
         let Ty::Int(it) = ty else { unreachable!() };
         let (lo, hi) = it.range(self.ck.target.ptr_bits);
         if v < lo || v > hi {
-            return self.err(
+            let d = Diagnostic::new(
                 span,
                 format!(
                     "integer literal {v} is out of range for `{}` ({lo}..={hi})",
                     it.name()
                 ),
             );
+            // the smallest type that holds it, of the same signedness if it can
+            let pb = self.ck.target.ptr_bits;
+            let order = [
+                IntTy::I8,
+                IntTy::I16,
+                IntTy::I32,
+                IntTy::I64,
+                IntTy::U8,
+                IntTy::U16,
+                IntTy::U32,
+                IntTy::U64,
+            ];
+            let fits = |t: &IntTy| {
+                let (l, h) = t.range(pb);
+                l <= v && v <= h
+            };
+            let wider = order
+                .iter()
+                .filter(|t| t.signed() == (it.signed() || v < 0) && t.bits(pb) >= it.bits(pb))
+                .find(|t| fits(t))
+                .or_else(|| order.iter().find(|t| fits(t)));
+            return Err(match wider {
+                Some(w) if v < 0 && !it.signed() => d.help(format!(
+                    "`{}` cannot be negative; use a signed type such as `{}`",
+                    it.name(),
+                    w.name()
+                )),
+                Some(w) => d.help(format!("use a wider type such as `{}`", w.name())),
+                None => d,
+            });
         }
         Ok(x(K::Int(v), ty, span))
     }
@@ -5816,7 +5851,7 @@ impl<'a> FnCx<'a> {
                 a.body.ty = ty.clone();
             }
         }
-        super::exhaust::check(self.ck, &sty, &out, span)?;
+        super::exhaust::check(self.ck, &sty, &out, scrut.span)?;
         self.check_match_moves(&p, &out, span)?;
         Ok(self.with_pre(pre, x(K::Match(p, out), ty, span)))
     }

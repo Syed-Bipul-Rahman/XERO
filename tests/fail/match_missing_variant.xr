@@ -1,0 +1,15 @@
+enum Dir {
+    North
+    South
+    East
+}
+
+fn name(d: Dir) -> &str {
+    match d {
+        Dir.North => "n"
+    }
+}
+
+fn main() {}
+// error: non-exhaustive patterns: `South`, `East` not covered
+// help: add arms for them: `Dir.South => ...`, `Dir.East => ...`, or a `_ => ...` arm for everything else

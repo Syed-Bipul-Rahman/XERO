@@ -1,0 +1,10 @@
+fn f(n: i32) -> i32 {
+    match n {
+        0 => 1
+        1 => 2
+    }
+}
+
+fn main() {}
+// error: non-exhaustive patterns: not every value of type `i32` is covered
+// help: add a `_ => ...` arm to handle the remaining values
