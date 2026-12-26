@@ -125,6 +125,17 @@ pub struct AssocTy {
 }
 
 impl Ty {
+    /// How deeply types are nested in this one (a plain type is 1).
+    pub fn depth(&self) -> usize {
+        1 + match self {
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => t.depth(),
+            Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().map(Ty::depth).max().unwrap_or(0),
+            Ty::FnPtr(ps, r) => ps.iter().map(Ty::depth).max().unwrap_or(0).max(r.depth()),
+            Ty::Assoc(a) => a.base.depth(),
+            _ => 0,
+        }
+    }
+
     pub fn unit() -> Ty {
         Ty::Tuple(Vec::new())
     }

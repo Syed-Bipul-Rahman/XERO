@@ -1,0 +1,12 @@
+// Each call instantiates `grow` at a bigger type, without end.
+fn grow<T>(x: T, n: i64) -> i64 {
+    if n == 0 {
+        return 0
+    }
+    grow((x, 1), n - 1)
+}
+
+fn main() {
+    println(grow(1, 3))
+}
+// error: too many generic instantiations (infinitely recursive generic function?)

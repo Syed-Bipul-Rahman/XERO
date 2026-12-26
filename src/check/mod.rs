@@ -2569,10 +2569,20 @@ impl Checker {
     }
 
     fn drain_queue(&mut self) {
-        let mut count = 0;
+        // runaway instantiation shows as one generic function instantiated
+        // again and again (a program may have any number of functions)
+        let mut per_fn: HashMap<FnId, u32> = HashMap::new();
         while let Some((key, name)) = self.queue.pop_front() {
-            count += 1;
-            if count > 20000 {
+            let count = per_fn.entry(key.fid).or_insert(0);
+            *count += 1;
+            // a type nested this deeply only comes from instantiating
+            // without end (each step wrapping the last type)
+            let too_deep = key
+                .targs
+                .iter()
+                .chain(key.self_ty.iter())
+                .any(|t| t.depth() > 100);
+            if *count > 5000 || too_deep {
                 let span = self.fns[key.fid as usize].decl.name.span;
                 self.error(Diagnostic::new(
                     span,
