@@ -17,6 +17,7 @@
 //! in flight keeps two-phase borrows (`v.push(try f(v.len()))`) working.
 
 use super::expr::{x, X};
+use crate::ast::BinOp;
 use crate::xir::{self, Block, ExprKind as K, LocalId, LoopId, Place, Stmt, UseKind};
 
 /// How an expression can leave: through `return` or a suspension, or by
@@ -90,6 +91,13 @@ fn go(e: X, locals: &mut Vec<xir::Local>) -> (X, Esc) {
         K::Return(v) => {
             esc.out = true;
             K::Return(v.map(|v| Box::new(sub(*v, &mut esc, locals))))
+        }
+        // the right side of `&&` and `||` is conditional, like a branch of
+        // an `if`: never evaluated ahead
+        K::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+            let a = sub(*a, &mut esc, locals);
+            let b = sub(*b, &mut esc, locals);
+            K::Binary(op, Box::new(a), Box::new(b))
         }
         K::Binary(op, a, b) => match operands(vec![*a, *b], &mut esc, locals, &mut pre, &mut scope)
         {
@@ -298,55 +306,92 @@ fn spill(a: X, locals: &mut Vec<xir::Local>, pre: &mut Vec<Stmt>, scope: &mut Ve
 }
 
 /// Can operand `a` be evaluated after `later` (instead of before) without
-/// a difference? Constants can, and borrows of plain places whose
-/// dereferenced references `later` does not reassign.
+/// a difference? Constants can, and borrows of plain places (`&mut v`,
+/// `&mut self.items`, `&mut v[i]`) whose locals `later` does not assign,
+/// move or borrow mutably: keeping such a borrow where it is keeps it
+/// two-phase (`v[i].push(try f(v.len()))`).
 fn stays(a: &X, later: &[X]) -> bool {
     match &a.kind {
         K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Unit | K::FnRef(_) => true,
         K::Borrow(p, _) => {
-            let mut refs = Vec::new();
-            plain(p, &mut refs) && !refs.iter().any(|&l| later.iter().any(|e| rebinds(e, l)))
+            let mut ls = Vec::new();
+            plain(p, &mut ls) && !ls.iter().any(|&l| later.iter().any(|e| mutates(e, l)))
         }
         _ => false,
     }
 }
 
-/// A place made of locals, fields, dereferences of locals and indexes by
-/// constants or locals; `refs` gets the locals it reads (the references it
-/// dereferences and the indexes).
-fn plain(p: &Place, refs: &mut Vec<LocalId>) -> bool {
+/// A place made of locals, fields, dereferences of locals, and indexes
+/// (built in, or the `Index`/`IndexMut` operators) by constants, locals and
+/// arithmetic on them; `ls` gets the locals it involves.
+fn plain(p: &Place, ls: &mut Vec<LocalId>) -> bool {
     match p {
-        Place::Local(_) => true,
-        Place::Field(b, _) => plain(b, refs),
+        Place::Local(l) => {
+            ls.push(*l);
+            true
+        }
+        Place::Field(b, _) => plain(b, ls),
         Place::Deref(e) => match &e.kind {
             K::Use(Place::Local(l), _) => {
-                refs.push(*l);
+                ls.push(*l);
                 true
+            }
+            // `v[i]` on a type with `Index`/`IndexMut`: `*index_mut(&mut v, i)`
+            K::Call(name, args)
+                if (name.ends_with("index_mut") || name.ends_with(".index")) && args.len() == 2 =>
+            {
+                match &args[0].kind {
+                    K::Borrow(b, _) => plain(b, ls) && pure(&args[1], ls),
+                    _ => false,
+                }
             }
             _ => false,
         },
-        Place::Index(b, i) => {
-            let ok = match &i.kind {
-                K::Int(_) => true,
-                K::Use(Place::Local(l), UseKind::Copy) => {
-                    refs.push(*l);
-                    true
-                }
-                _ => false,
-            };
-            ok && plain(b, refs)
-        }
+        Place::Index(b, i) => pure(i, ls) && plain(b, ls),
         _ => false,
     }
 }
 
-/// Does `e` assign, move or mutably borrow local `l` itself?
-fn rebinds(e: &X, l: LocalId) -> bool {
+/// An index computed from constants and copies of locals.
+fn pure(e: &X, ls: &mut Vec<LocalId>) -> bool {
+    match &e.kind {
+        K::Int(_) => true,
+        K::Use(Place::Local(l), UseKind::Copy) => {
+            ls.push(*l);
+            true
+        }
+        K::Binary(op, a, b) if !matches!(op, BinOp::And | BinOp::Or) => pure(a, ls) && pure(b, ls),
+        K::Cast(a, _) => pure(a, ls),
+        _ => false,
+    }
+}
+
+/// The local a place is in, or whose reference it goes through.
+fn root(p: &Place) -> Option<LocalId> {
+    match p {
+        Place::Local(l) => Some(*l),
+        Place::Field(b, _) | Place::Index(b, _) | Place::Slice(b, ..) => root(b),
+        Place::Deref(e) => match &e.kind {
+            K::Use(p, _) | K::Borrow(p, _) => root(p),
+            K::Call(_, args) => args.first().and_then(|a| match &a.kind {
+                K::Use(p, _) | K::Borrow(p, _) => root(p),
+                _ => None,
+            }),
+            _ => None,
+        },
+        Place::Static(..) => None,
+    }
+}
+
+/// Does `e` assign, move or mutably borrow (a part of) local `l`?
+fn mutates(e: &X, l: LocalId) -> bool {
     let hit = match &e.kind {
-        K::Assign(Place::Local(m), _)
-        | K::CompoundAssign(_, Place::Local(m), _)
-        | K::Use(Place::Local(m), UseKind::Move)
-        | K::Borrow(Place::Local(m), true) => *m == l,
+        K::Assign(p, _)
+        | K::CompoundAssign(_, p, _)
+        | K::Use(p, UseKind::Move)
+        | K::Borrow(p, true)
+        | K::Drop(p) => root(p) == Some(l),
+        K::Match(p, _) => root(p) == Some(l),
         _ => false,
     };
     if hit {
@@ -354,7 +399,7 @@ fn rebinds(e: &X, l: LocalId) -> bool {
     }
     let mut found = false;
     super::xir_children(e, &mut |c| {
-        if !found && rebinds(c, l) {
+        if !found && mutates(c, l) {
             found = true;
         }
     });
