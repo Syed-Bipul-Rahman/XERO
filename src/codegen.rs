@@ -931,7 +931,14 @@ impl<'a> Codegen<'a> {
 
     fn function(&mut self, f: &'a Func) {
         self.func = Some(f);
-        let sp = self.dbg.as_mut().map(|d| d.subprogram(&f.name, f.span));
+        // the standard library's exported runtime functions (`memcpy`,
+        // `fmod`, ...) are left out: the linker drops those a program does
+        // not use, which would leave their debug info at address 0
+        let sp = self
+            .dbg
+            .as_mut()
+            .filter(|d| !(f.export && d.in_std(f.span)))
+            .map(|d| d.subprogram(&f.name, f.span));
         self.dbg_blocks.clear();
         self.dbg_splits.clear();
         self.dbg_local_scope.clear();
@@ -1280,6 +1287,10 @@ impl<'a> Codegen<'a> {
         let n = d.reserve();
         self.dbg_types.insert(t.clone(), n);
         let body = match t {
+            Ty::FnPtr(..) => {
+                // a code address
+                format!("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\", baseType: null, size: {pbits})")
+            }
             Ty::Ref(inner, _) | Ty::Ptr(inner) if !inner.is_unsized() => {
                 let base = self.dbg_type(inner);
                 format!("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\", baseType: !{base}, size: {pbits})")
@@ -1428,9 +1439,14 @@ impl<'a> Codegen<'a> {
         } else {
             dt
         };
+        // with a pointer as discriminator, show it as the pointer it is
+        let (dname, dt) = match &niche {
+            Some((_, _, pt)) => ("pointer", self.dbg_type(&pt.clone())),
+            None => ("tag", dt),
+        };
         let d = self.dbg.as_mut().unwrap();
         let discr = d.node(format!(
-            "!DIDerivedType(tag: DW_TAG_member, name: \"tag\", scope: !{n}, baseType: !{dt}, size: {disc_bits}, offset: 0, flags: DIFlagArtificial)"
+            "!DIDerivedType(tag: DW_TAG_member, name: \"{dname}\", scope: !{n}, baseType: !{dt}, size: {disc_bits}, offset: 0, flags: DIFlagArtificial)"
         ));
         let vp = d.reserve();
         let mut members = Vec::new();

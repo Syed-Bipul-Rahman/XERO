@@ -63,6 +63,11 @@ impl<'a> DebugInfo<'a> {
         d
     }
 
+    /// Whether `span` is in the embedded standard library.
+    pub fn in_std(&self, span: Span) -> bool {
+        (span.file as usize) < self.sm.files.len() && self.sm.file(span.file).path.starts_with('<')
+    }
+
     /// CodeView (Windows) rather than DWARF.
     pub fn codeview(&self) -> bool {
         self.codeview

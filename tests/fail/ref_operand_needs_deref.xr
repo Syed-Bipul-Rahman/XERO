@@ -1,0 +1,7 @@
+fn main() {
+    let x = 1
+    let r = &x
+    let y: i32 = r + 1
+}
+// error: cannot apply `+` to `&i32` and `i32`
+// help: the left side is a reference; dereference it: `*r + 1`

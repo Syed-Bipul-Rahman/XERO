@@ -782,6 +782,51 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    fn is_string(&self, t: &Ty) -> bool {
+        matches!(t.deref_all(), Ty::Adt(id, _) if self.ck.adts[*id as usize].name == "String")
+    }
+
+    /// `s == "a"` with `s: String`: compare as `&str`.
+    fn string_compare_help(
+        &self,
+        d: Diagnostic,
+        is_string: bool,
+        op: BinOp,
+        a: &ast::Expr,
+        b: &ast::Expr,
+    ) -> Diagnostic {
+        if !is_string || !d.message.starts_with("mismatched types") || !d.message.contains("str`") {
+            return d;
+        }
+        let mut d = d;
+        d.helps.clear();
+        match (self.ck.snippet(a.span), self.ck.snippet(b.span)) {
+            (Some(ac), Some(bc)) => d.help(format!(
+                "compare the text as a `&str`: `{ac}.as_str() {} {bc}`",
+                op.symbol()
+            )),
+            _ => d.help("compare the text as a `&str`, with `.as_str()`"),
+        }
+    }
+
+    /// `r == 1` with `r: &i32`: suggest dereferencing the reference side.
+    fn deref_operand_help(&self, d: Diagnostic, op: BinOp, l: &X, r: &X) -> Diagnostic {
+        let (lc, rc) = match (self.ck.snippet(l.span), self.ck.snippet(r.span)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return d,
+        };
+        let sym = op.symbol();
+        match (&l.ty, &r.ty) {
+            (Ty::Ref(a, _), b) if **a == *b => {
+                d.help(format!("dereference the reference: `*{lc} {sym} {rc}`"))
+            }
+            (a, Ty::Ref(b, _)) if *a == **b => {
+                d.help(format!("dereference the reference: `{lc} {sym} *{rc}`"))
+            }
+            _ => d,
+        }
+    }
+
     /// `function `f` takes 2 arguments, but 1 was given`
     pub fn arg_count_msg(what: &str, want: usize, got: usize) -> String {
         format!(
@@ -2371,13 +2416,21 @@ impl<'a> FnCx<'a> {
                         if let super::AdtKind::Struct(fs) = &a.kind {
                             self.ck.record_ref(name.span, fs[idx].name.span);
                             if fs[idx].vis != Vis::Pub && a.module != self.module {
-                                return self.err(
+                                let d = Diagnostic::new(
                                     name.span,
                                     format!(
                                         "field `{}` of struct `{}` is private",
                                         name.name, a.name
                                     ),
                                 );
+                                return Err(if self.method_exists(&bty, &name.name) {
+                                    d.help(format!(
+                                        "did you mean to call the method `{}()`?",
+                                        name.name
+                                    ))
+                                } else {
+                                    d
+                                });
                             }
                         }
                         let fty = a.fields[idx].subst(args);
@@ -2919,6 +2972,30 @@ impl<'a> FnCx<'a> {
                     return self.assoc_call(ty, gen, &cname, targs, &[], expected, span);
                 }
                 if !self.has_assoc_fn(&ty, gen, &name.name) {
+                    // `C.Gren` for `C.Green`
+                    let aid = match (&ty, gen) {
+                        (_, Some(a)) => Some(a),
+                        (Ty::Adt(a, _), None) => Some(*a),
+                        _ => None,
+                    };
+                    if let Some(aid) = aid.filter(|a| self.ck.adts[*a as usize].is_enum()) {
+                        let a = &self.ck.adts[aid as usize];
+                        let vs = a.variant_names();
+                        let d = Diagnostic::new(
+                            name.span,
+                            format!(
+                                "no variant or associated item named `{}` in `{}`",
+                                name.name, a.name
+                            ),
+                        );
+                        return Err(
+                            match super::suggest::similar(&name.name, vs.iter().map(|v| v.as_str()))
+                            {
+                                Some(v) => d.help(format!("did you mean the variant `{v}`?")),
+                                None => d,
+                            },
+                        );
+                    }
                     return self.err(
                         name.span,
                         format!("no associated constant or function named `{}`", name.name),
@@ -4822,8 +4899,11 @@ impl<'a> FnCx<'a> {
             // user types dispatch to the prelude's operator traits
             let l = match self.place(a)? {
                 Some((p, t)) if op.is_comparison() && self.overloadable(op, &t) => {
+                    let is_string = self.is_string(&t);
                     let lref = x(K::Borrow(p, false), Ty::reference(t, false), a.span);
-                    return self.overloaded_compare(op, lref, b, span);
+                    return self
+                        .overloaded_compare(op, lref, b, span)
+                        .map_err(|d| self.string_compare_help(d, is_string, op, a, b));
                 }
                 Some((p, t)) => {
                     self.check_sized(&t, a.span)?;
@@ -4833,8 +4913,11 @@ impl<'a> FnCx<'a> {
             };
             if self.overloadable(op, &l.ty) {
                 if op.is_comparison() {
+                    let is_string = self.is_string(&l.ty);
                     let lref = self.borrow_value(l, false);
-                    return self.overloaded_compare(op, lref, b, span);
+                    return self
+                        .overloaded_compare(op, lref, b, span)
+                        .map_err(|d| self.string_compare_help(d, is_string, op, a, b));
                 }
                 return self.overloaded_arith(op, l, b, span);
             }
@@ -4884,7 +4967,7 @@ impl<'a> FnCx<'a> {
                             ));
                         }
                     }
-                    return self.err(
+                    let d = Diagnostic::new(
                         span,
                         format!(
                             "cannot compare `{}` with `{}`",
@@ -4892,6 +4975,7 @@ impl<'a> FnCx<'a> {
                             self.ts(&r.ty)
                         ),
                     );
+                    return Err(self.deref_operand_help(d, op, &l, &r));
                 }
             }
             let lt = l.ty.clone();
@@ -4899,7 +4983,7 @@ impl<'a> FnCx<'a> {
                 Ty::Ptr(_) if matches!(op, BinOp::Add | BinOp::Sub) => {
                     self.expr(b, Some(&Ty::Int(IntTy::Usize)))?
                 }
-                _ => match self.defaulted_expr(&l) {
+                _ => match match self.defaulted_expr(&l) {
                     // `i < v.len()` with `i` from a literal: `i` becomes `usize`
                     Some(k) => {
                         let r = self.expr(b, Some(&lt))?;
@@ -4907,9 +4991,36 @@ impl<'a> FnCx<'a> {
                             let found = r.ty.clone();
                             self.want_literal_type(k, &lt, &found);
                         }
-                        self.coerce(r, &lt, b.span)?
+                        self.coerce(r, &lt, b.span)
                     }
-                    None => self.expr_as(b, &lt)?,
+                    None => self.expr_as(b, &lt),
+                } {
+                    Ok(r) => r,
+                    // `r + 1` with `r: &i32`: the reference needs `*`
+                    Err(mut d) if matches!(lt, Ty::Ref(..)) => {
+                        d.helps.clear();
+                        if let Ty::Ref(inner, _) = &lt {
+                            let inner_s = self.ts(inner);
+                            if d.message.ends_with(&format!("found `{inner_s}`")) {
+                                d.message = format!(
+                                    "cannot apply `{}` to `{}` and `{inner_s}`",
+                                    op.symbol(),
+                                    self.ts(&lt)
+                                );
+                                d.span = span;
+                            }
+                        }
+                        if let (Some(lc), Some(rc)) =
+                            (self.ck.snippet(l.span), self.ck.snippet(b.span))
+                        {
+                            d = d.help(format!(
+                                "the left side is a reference; dereference it: `*{lc} {} {rc}`",
+                                op.symbol()
+                            ));
+                        }
+                        return Err(d);
+                    }
+                    Err(d) => return Err(d),
                 },
             };
             (l, r)
@@ -4926,7 +5037,7 @@ impl<'a> FnCx<'a> {
             return Ok(x(K::Binary(op, Box::new(l), Box::new(r)), ty, span));
         }
         let bad = |cx: &Self| {
-            cx.err::<X>(
+            let d = Diagnostic::new(
                 span,
                 format!(
                     "cannot apply `{}` to `{}` and `{}`",
@@ -4934,7 +5045,18 @@ impl<'a> FnCx<'a> {
                     cx.ts(&lt),
                     cx.ts(&rt)
                 ),
-            )
+            );
+            let str_ref = Ty::reference(Ty::Str, false);
+            Err::<X, _>(if op == BinOp::Add && lt == str_ref && rt == str_ref {
+                match (cx.ck.snippet(a.span), cx.ck.snippet(b.span)) {
+                    (Some(ac), Some(bc)) => d.help(format!(
+                        "`+` appends to an owned `String`: `String.from({ac}) + {bc}`, or build one with `format(\"{{}}{{}}\", {ac}, {bc})`"
+                    )),
+                    _ => d.help("`+` appends to an owned `String`: start from `String.from(...)`, or use `format`"),
+                }
+            } else {
+                d
+            })
         };
         let ty = match op {
             BinOp::Add | BinOp::Sub if matches!(lt, Ty::Ptr(_)) => {
@@ -6345,7 +6467,12 @@ impl<'a> FnCx<'a> {
         let tmp = self.synthetic("try", vty.clone(), span);
         if let Some((rid, args)) = self.result_parts(&vty) {
             let Some((_, rargs)) = self.result_parts(&rt) else {
-                return self.err(span, format!("`try` on a `Result` requires the function to return `Result<_, {}>`, but it returns `{}`", self.ts(&args[1]), self.ts(&rt)));
+                let d = Diagnostic::new(span, format!("`try` on a `Result` requires the function to return `Result<_, {}>`, but it returns `{}`", self.ts(&args[1]), self.ts(&rt)));
+                return Err(if rt.is_unit() {
+                    d.help(format!("declare the function `-> Result<(), {}>` and end it with `Ok(())`, or handle the error here with `match` or `.unwrap()`", self.ts(&args[1])))
+                } else {
+                    d
+                });
             };
             if rargs[1] != args[1] {
                 return self.err(span, format!("`try` error type mismatch: expression has error type `{}`, function returns error type `{}`", self.ts(&args[1]), self.ts(&rargs[1])));
@@ -6400,7 +6527,12 @@ impl<'a> FnCx<'a> {
         }
         if let Some((oid, args)) = self.option_parts(&vty) {
             if self.option_parts(&rt).is_none() {
-                return self.err(span, format!("`try` on an `Option` requires the function to return `Option<_>`, but it returns `{}`", self.ts(&rt)));
+                let d = Diagnostic::new(span, format!("`try` on an `Option` requires the function to return `Option<_>`, but it returns `{}`", self.ts(&rt)));
+                return Err(if rt.is_unit() {
+                    d.help("handle the `None` case here with `match`, `if x is Some(v)` or `.unwrap_or(default)`")
+                } else {
+                    d
+                });
             }
             let a = &self.ck.adts[oid as usize];
             let (some, none) = (

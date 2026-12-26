@@ -573,10 +573,12 @@ pub fn load_with(
         } else if let Some((_, src)) = STD_MODULES.iter().find(|(n, _)| *n == name) {
             (format!("<{name}>"), src.to_string(), true)
         } else if name.starts_with("std.") {
-            return Err(Diagnostic::new(
-                span,
-                format!("unknown standard library module `{name}`"),
-            ));
+            let d = Diagnostic::new(span, format!("unknown standard library module `{name}`"));
+            let names = STD_MODULES.iter().map(|(n, _)| *n).chain(["std.os"]);
+            return Err(match crate::check::similar_name(name, names) {
+                Some(m) => d.help(format!("a module with a similar name exists: `{m}`")),
+                None => d,
+            });
         } else {
             let p = find_module(name, &root_dir, opts);
             let text = read(&p).map_err(|_| {

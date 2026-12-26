@@ -1,0 +1,5 @@
+import std.collections.{HashMapp}
+
+fn main() {}
+// error: module `std.collections` has no item named `HashMapp`
+// help: a similar name exists: `HashMap`
