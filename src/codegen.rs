@@ -372,6 +372,13 @@ impl<'a> Codegen<'a> {
                     "  %r = call i32 {}()\n  ret i32 %r\n}}",
                     quote(name)
                 );
+            } else if self.is_mem(ret) {
+                let _ = writeln!(
+                    self.out,
+                    "  %r = alloca {}\n  call void {}(ptr %r)\n  ret i32 0\n}}",
+                    self.llty(ret),
+                    quote(name)
+                );
             } else {
                 let _ = writeln!(
                     self.out,
@@ -881,6 +888,24 @@ impl<'a> Codegen<'a> {
         self.loops.clear();
 
         let mut params = Vec::new();
+        // a memory value is returned through a pointer from the caller
+        self.sret = !f.export && self.is_mem(&f.ret);
+        if self.sret {
+            params.push("ptr noalias %sret".to_string());
+        }
+        // memory-value parameters: the caller passes a pointer to a copy
+        // that the callee owns, which serves as the parameter's local
+        let by_ptr: Vec<bool> = f
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                f.async_frame.is_none()
+                    && !f.export
+                    && f.params.contains(&(i as LocalId))
+                    && self.is_mem(&l.ty)
+            })
+            .collect();
         if let Some((id, _)) = f.async_frame {
             // an async fn's `poll(frame, cx)`: its locals are frame fields
             params.push("ptr %frame".to_string());
@@ -910,6 +935,11 @@ impl<'a> Codegen<'a> {
                 break;
             }
             let t = &f.locals[p as usize].ty;
+            if by_ptr[p as usize] {
+                let (size, _) = self.layout(t);
+                params.push(format!("ptr noalias dereferenceable({size}) %l{p}"));
+                continue;
+            }
             let pty = if f.export {
                 self.abi_param(t)
             } else {
@@ -921,7 +951,9 @@ impl<'a> Codegen<'a> {
             if f.async_frame.is_some() {
                 break;
             }
-            let _ = writeln!(self.allocas, "  %l{i} = alloca {}", self.llty(&l.ty));
+            if !by_ptr[i] {
+                let _ = writeln!(self.allocas, "  %l{i} = alloca {}", self.llty(&l.ty));
+            }
             if sp.is_some() && !l.synthetic && !l.name.contains('#') && !l.ty.is_unsized() {
                 self.declare_variable(f, i);
             }
@@ -936,7 +968,9 @@ impl<'a> Codegen<'a> {
                 break;
             }
             let t = f.locals[p as usize].ty.clone();
-            let _ = writeln!(self.body, "  store {} %p{i}, ptr %l{p}", self.llty(&t));
+            if !by_ptr[p as usize] {
+                let _ = writeln!(self.body, "  store {} %p{i}, ptr %l{p}", self.llty(&t));
+            }
             if self.needs_drop(&t) {
                 let _ = writeln!(self.body, "  store i1 true, ptr %f{p}");
             }
@@ -968,7 +1002,11 @@ impl<'a> Codegen<'a> {
             self.out,
             "define {}{} {}({}) nounwind{}{dbg_attach} {{",
             linkage,
-            self.ret_llty(&f.ret),
+            if self.sret {
+                "void".to_string()
+            } else {
+                self.ret_llty(&f.ret)
+            },
             if f.export {
                 format!("@{}", f.name)
             } else {
@@ -2284,7 +2322,9 @@ impl<'a> Codegen<'a> {
         )
     }
 
-    /// A call; a memory-value result is stored at `dst`.
+    /// A call. Xero functions take memory values as pointers to copies the
+    /// callee owns and return them through a leading out pointer (`dst`);
+    /// C functions (`c_abi`) get and return them by value.
     fn call(
         &mut self,
         callee: &str,
@@ -2294,20 +2334,30 @@ impl<'a> Codegen<'a> {
         c_abi: bool,
         dst: Option<&str>,
     ) -> String {
-        let _ = c_abi;
+        let sret = !c_abi && self.is_mem(ret);
         let mut vals = Vec::new();
+        if sret {
+            let d = dst.expect("memory value without a destination");
+            vals.push(format!("ptr {d}"));
+        }
         for a in args {
             let v = self.expr(a);
             if !self.is_mem(&a.ty) {
                 vals.push(format!("{} {}", self.llty(&a.ty), v));
-            } else {
+            } else if c_abi {
                 let lt = self.llty(&a.ty);
                 let r = self.fresh();
                 self.ins(&format!("{r} = load {lt}, ptr {v}"));
                 vals.push(format!("{lt} {r}"));
+            } else {
+                vals.push(format!("ptr {v}"));
             }
         }
         let vals = vals.join(", ");
+        if sret {
+            self.ins(&format!("call void {callee}({vals})"));
+            return String::new();
+        }
         let rt = self.ret_llty(ret);
         let call_ty = sig.unwrap_or_else(|| rt.clone());
         if rt == "void" {
@@ -2321,6 +2371,7 @@ impl<'a> Codegen<'a> {
         let r = self.fresh();
         self.ins(&format!("{r} = call {call_ty} {callee}({vals})"));
         if let Some(d) = dst {
+            // a memory value from a C function
             self.ins(&format!("store {rt} {r}, ptr {d}"));
         }
         r
