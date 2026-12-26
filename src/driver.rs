@@ -588,6 +588,26 @@ pub fn load_with(
             (p.display().to_string(), text, false)
         };
         let ast = parse_file(sm, path, text)?;
+        // `module x` must name the module as it is imported (inside a
+        // package, without the package's name)
+        if let Some(decl) = &ast.name {
+            let first = name.split('.').next().unwrap_or("");
+            let in_package = opts.packages.iter().any(|(n, _)| n == first)
+                && name.len() > first.len()
+                && decl.name == name[first.len() + 1..];
+            if !is_std && decl.name != name && !in_package {
+                return Err(Diagnostic::new(
+                    decl.span,
+                    format!(
+                        "this file is imported as `{name}`, but it declares `module {}`",
+                        decl.name
+                    ),
+                )
+                .help(format!(
+                    "write `module {name}`, or leave the declaration out"
+                )));
+            }
+        }
         modules.push(ParsedModule {
             path: name.to_string(),
             ast,

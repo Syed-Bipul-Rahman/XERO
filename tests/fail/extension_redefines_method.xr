@@ -1,0 +1,14 @@
+// An extension method cannot replace a method the type already has.
+impl<T> Vec<T> {
+    fn len(&self) -> usize {
+        99
+    }
+}
+
+fn main() {
+    let v: Vec<i32> = Vec.new()
+    println(v.len())
+}
+// error: `Vec` already has a method `len`; an extension method cannot replace it
+// error: extension_redefines_method.xr:3:8
+// help: give the method another name

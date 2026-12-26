@@ -17,6 +17,6 @@ fn main() {
 // output:
 // first
 // 6
-// drop res
 // 7
+// drop res
 // end

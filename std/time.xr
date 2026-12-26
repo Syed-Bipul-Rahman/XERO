@@ -178,14 +178,6 @@ fn unit(out: &mut String, n: u64, per: u64, name: &str) {
     out.push_str(name)
 }
 
-impl Print for Duration {
-    fn write_to(&self, fd: i32) {
-        let mut s = String.new()
-        self.fmt(&mut s)
-        write_str(fd, s.as_str())
-    }
-}
-
 /// A point in time on a clock that never goes back, for measuring how
 /// long something takes.
 pub copy struct Instant {

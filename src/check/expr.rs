@@ -65,6 +65,9 @@ pub struct FnCx<'a> {
     /// inferred from defaulted literals (`fold(0, |a, b| ...)`), with the
     /// literal: such a parameter can still retype the literal.
     pub literal_params: Vec<(Ty, Span)>,
+    /// An instance of a generic function or a trait's default method:
+    /// what is copied here may be moved in another instance.
+    pub generic: bool,
     /// Untyped literals that took the default type (`i32`/`f64`).
     pub default_lits: std::collections::HashSet<Span>,
     /// First defaulted literal found to need a different type.
@@ -250,10 +253,12 @@ fn check_fn_inner(
         Some(t) => ck.resolve_type(t, module, &env)?,
         None => Ty::unit(),
     };
+    let generic = !env.names.is_empty() || matches!(owner, FnOwner::Trait(_));
     let mut cx = FnCx {
         ck,
         module,
         env,
+        generic,
         locals: Vec::new(),
         scopes: vec![Scope::default()],
         ret_ty: ret_ty.clone(),
@@ -661,6 +666,24 @@ impl<'a> FnCx<'a> {
             span,
             format!("no method named `{name}` found for type `{}`", self.ts(ty)),
         );
+        // an extension method of a module that is not imported here
+        let head = |t: &Ty| match t {
+            Ty::Adt(id, _) => Ty::Adt(*id, Vec::new()),
+            t => t.clone(),
+        };
+        let want = head(ty.deref_all());
+        for (iid, im) in self.ck.impls.iter().enumerate() {
+            if im.trait_id.is_none()
+                && im.methods.contains_key(name)
+                && head(&im.self_ty) == want
+                && !self.ck.impl_visible(iid, self.module)
+            {
+                let path = &self.ck.modules[im.module as usize].path;
+                return d.help(format!(
+                    "`{name}` is an extension method from module `{path}`, which is not imported here: add `import {path}`"
+                ));
+            }
+        }
         let mut names: Vec<String> = Vec::new();
         for t in std::iter::once(ty.deref_all()).chain(tried.iter().map(|t| t.deref_all())) {
             for m in self.ck.members_of(t) {
@@ -1832,6 +1855,21 @@ impl<'a> FnCx<'a> {
                 let Some((p, ty)) = self.place(inner)? else {
                     return self.err(span, "`move` applies to a variable or field");
                 };
+                // (in generic code it may move in another instance)
+                if self.ck.is_copy(&ty) && !self.generic {
+                    let what = match &inner.kind {
+                        E::Name(id, _) => format!("`{}`", id.name),
+                        _ => "this value".to_string(),
+                    };
+                    return Err(Diagnostic::new(
+                        span,
+                        format!(
+                            "{what} is copied, not moved: `{}` is a copy type",
+                            self.ts(&ty)
+                        ),
+                    )
+                    .help("remove `move`; a copy type is copied wherever it is used"));
+                }
                 Ok(x(
                     K::Use(
                         p,
@@ -3698,10 +3736,28 @@ impl<'a> FnCx<'a> {
                 return Err(d);
             }
         }
-        if let Err(d) =
+        if let Err(mut d) =
             self.ck
                 .check_bounds_in(&fn_generics, &slots[n_impl..], fmodule, span, base.clone())
         {
+            // a bound of a compiler helper (`fmt__display`): about the
+            // user's call, not the helper
+            if self.ck.is_internal_fn(fid) {
+                d.notes.clear();
+                if let Some(i) = d.message.find(" (required by `") {
+                    d.message.truncate(i);
+                }
+                let t = slots.get(n_impl).map(|t| self.ts(t)).unwrap_or_default();
+                match self.ck.fns[fid as usize].decl.name.name.as_str() {
+                    "fmt__float" => {
+                        d = Diagnostic::new(span, format!("a precision (`{{:.2}}`) is for numbers, but this argument is `{t}`"));
+                    }
+                    "fmt__radix" => {
+                        d = Diagnostic::new(span, format!("`{{:x}}`, `{{:X}}`, `{{:b}}` and `{{:o}}` are for integers, but this argument is `{t}`"));
+                    }
+                    _ => {}
+                }
+            }
             // an untyped literal argument (`m.get(&10)`) may just need another
             // numeric type: if one satisfies the bounds, check again with it
             for a in &xs {
@@ -3809,6 +3865,9 @@ impl<'a> FnCx<'a> {
             let Some(&fid) = im.methods.get(&name.name) else {
                 continue;
             };
+            if !self.ck.impl_visible(iid, self.module) {
+                continue;
+            }
             let impl_args = match gen {
                 Some(aid) => {
                     if !matches!(&im.self_ty, Ty::Adt(id, _) if *id == aid) {
@@ -3938,6 +3997,9 @@ impl<'a> FnCx<'a> {
             let Some(&fid) = self.ck.impls[iid].methods.get(name) else {
                 continue;
             };
+            if !self.ck.impl_visible(iid, self.module) {
+                continue;
+            }
             if let Some(args) = self.ck.match_impl(iid as ImplId, ty) {
                 return Some((fid, Some(args), None));
             }
@@ -6120,9 +6182,62 @@ impl<'a> FnCx<'a> {
                 a.body.ty = ty.clone();
             }
         }
+        if let Some(i) = super::exhaust::unreachable_arm(self.ck, &sty, &out) {
+            return Err(self.unreachable_arm_error(&sty, arms, i));
+        }
         super::exhaust::check(self.ck, &sty, &out, scrut.span)?;
         self.check_match_moves(&p, &out, span)?;
         Ok(self.with_pre(pre, x(K::Match(p, out), ty, span)))
+    }
+
+    /// Arm `i` can never match. A bare name before it is the usual cause:
+    /// a misspelt variant (`Grn`) is a binding that matches everything.
+    fn unreachable_arm_error(&self, sty: &Ty, arms: &[ast::Arm], i: usize) -> Diagnostic {
+        let mut d = Diagnostic::new(
+            arms[i].pat.span,
+            "this arm can never match: the arms before it already match every value it would",
+        );
+        let variants = match sty.deref_all() {
+            Ty::Adt(aid, _) if self.ck.adts[*aid as usize].is_enum() => {
+                self.ck.adts[*aid as usize].variant_names()
+            }
+            _ => Vec::new(),
+        };
+        // (a bare name that is a variant is not a binding)
+        let catch_all = arms[..i].iter().find_map(|a| match &a.pat.kind {
+            ast::PatKind::Bind(id, _)
+                if a.guard.is_none()
+                    && !variants.contains(&id.name)
+                    && !matches!(
+                        self.ck.lookup(self.module, &id.name),
+                        Some(Def::Variant(..))
+                    ) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        });
+        if let Some(id) = catch_all {
+            d = d.note(
+                id.span,
+                format!(
+                    "`{}` is a new variable here, which matches any value",
+                    id.name
+                ),
+            );
+            match super::suggest::similar(&id.name, variants.iter().map(|s| s.as_str())) {
+                Some(v) => d = d.help(format!("did you mean the variant `{v}`?")),
+                None if id.name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                    d = d.help(format!(
+                        "`{}` is not a variant of `{}`; a bare name in a pattern is a variant only if the matched type has one by that name",
+                        id.name,
+                        self.ts(sty)
+                    ))
+                }
+                None => {}
+            }
+        }
+        d
     }
 
     /// Moving bindings require the scrutinee to be an owned local.

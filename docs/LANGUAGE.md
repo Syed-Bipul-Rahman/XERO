@@ -84,7 +84,9 @@ type Pair<T> = (T, T)                         // type alias
 ### Modules
 
 Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
-the root file, and `import std.x` loads a module of the standard library. Items
+the root file, and `import std.x` loads a module of the standard library. A
+file may start with `module a.b`, which must then match the path it is
+imported by (in a package, the path inside the package). Items
 are private by default, and `pub` exports them. A name is looked up among the local
 variables first, then the module's items and imports, then the prelude:
 a local `helper` hides a module `helper` (`helper.f()` is then a method
@@ -92,7 +94,7 @@ call on the variable). Struct fields are private to
 their module unless they are marked `pub`.
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
-`Result`, `Ok`, `Err`, `Print`, `print`, `println`, `eprint`, `eprintln`,
+`Result`, `Ok`, `Err`, `Display`, `print`, `println`, `eprint`, `eprintln`,
 `format`, `panic`, `assert`, `assert_eq`, `assert_ne`, the operator and
 iterator traits, `Vec`, `String`, `Box`, `HashMap`, `HashSet`, `TreeMap` and
 `VecDeque` (section 10).
@@ -204,7 +206,8 @@ with null meaning `None`.
 Xero's safety model checks everything at compile time and adds nothing at run time.
 
 1. **Every value has one owner.** Assigning or passing a move-type value moves
-   it, and the source can no longer be used. `move x` spells the move out.
+   it, and the source can no longer be used. `move x` spells the move out; it
+   is an error on a copy type, which would be copied (outside generic code).
 2. **Values are destroyed deterministically.** When the owner goes out of scope,
    the value's `drop` block runs, and then its fields are dropped. Locals are
    dropped in reverse declaration order.
@@ -259,7 +262,8 @@ The rules in detail:
   type that has a `drop` block.
 * **Two-phase borrows**: `v.push(v.len())` is allowed. The receiver's `&mut`
   borrow only becomes active when the call starts.
-* `drop x` destroys `x` immediately.
+* `drop x` destroys `x` immediately. A type's destructor is its `drop { }`
+  block; there is no `Drop` trait, and `drop` is not a function.
 * Assigning to a variable that owns a value drops the old value first.
 * **References in values**: a struct, enum, closure or container that holds
   references (`Parser { input: &str }`, `Vec<&str>`, `Option<&T>`) keeps
@@ -380,6 +384,11 @@ impl i32 {                                    // extension methods on any type
 Method calls borrow or dereference the receiver automatically (`u.rename("y")`
 borrows `u` mutably). All calls are statically dispatched.
 
+An `impl` for a type of another module, or for a built-in type, adds
+**extension methods**. They can be called only in the module that defines
+them and in the modules that import it, and they cannot replace a method the
+type already has (or one another module adds under the same name).
+
 ### Closures
 
 ```xero
@@ -431,11 +440,11 @@ trait Solid extends Shape {                         // supertraits
 impl Shape for Circle { fn area(&self) -> f64 { ... } }
 
 fn total<T: Shape>(items: &[T]) -> f64 { ... }
-fn show<T>(x: T) where T: Shape + Print { ... }
+fn show<T>(x: T) where T: Shape + Display { ... }
 
 struct Stack<T> { items: Vec<T> }
 impl<T> Stack<T> { ... }
-impl<T: Print> Print for Stack<T> { ... }
+impl<T: Display> Display for Stack<T> { ... }
 ```
 
 * Generics are **monomorphized**: each instantiation compiles to specialized
@@ -684,6 +693,12 @@ automatically.
   `for` and `is` (in the condition of an `if` or `while`, wrap it in
   parentheses: `if p is (Point { x: 0, .. }) { ... }`).
 * Every alternative of `A | B` binds the same names: `Ok(s) | Err(s) => s`.
+* When the matched value is an enum, a bare name that is one of its variants
+  means that variant: `Red => ...` matches `Color.Red`. Any other bare name is
+  a binding, which matches everything.
+* An arm that can never match, because the arms before it already match
+  every value it would, is an error. This also catches a misspelt variant
+  (`Gren => ...` is a binding), unless it is the last arm.
 
 ### Integer semantics
 
@@ -775,7 +790,7 @@ pointers and `usize`. Pointer arithmetic: `p + n` and `p - n` advance by whole e
 
 | Module | Contents |
 |---|---|
-| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `Print`, `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
+| prelude | `Option` and `Result` (with `map`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `map_err`, `as_ref`, `take`, ...), `print`/`println`/`eprint`/`eprintln`, `format`, `Display`, `panic`, `assert`, `assert_eq`, `assert_ne`, `Copy`, `Clone`, operator traits (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `AddAssign`..., `Index`, `IndexMut`, `Deref`, `DerefMut`), `Ordering`, `compare`, `Hash`, `Hasher`, `Borrow`, `str` methods (below), `Iterator` (`next`; `map filter enumerate take skip zip chain`; `fold for_each count last any all find position min max sum collect`), `DoubleEndedIterator` (`next_back rev`, for ranges and slice iterators), `Range`, `RangeInclusive`, slice `iter`/`iter_mut`/`to_vec`/`contains`, `Future`, `Poll`, `Context`, `Waker` |
 | `str` | `len is_empty as_bytes byte_at find rfind contains starts_with ends_with trim trim_start trim_end split split_once split_whitespace lines bytes replace repeat to_upper to_lower to_string parse_int parse_float` |
 | `std.mem` | `Box<T>` (`new get get_mut set into_inner as_ptr`; method calls reach the boxed value), `alloc`, `realloc`, `dealloc`, `swap`, `replace`, `copy_values` |
 | `std.vec` | `Vec<T>`: `new with_capacity len capacity is_empty push pop get get_mut at at_mut set swap insert remove swap_remove extend_from_slice clone clear reserve as_slice as_mut_slice contains iter iter_mut into_iter`, `v[i]`, and with closures `map filter for_each any all count position sort_by sort` |
@@ -816,7 +831,11 @@ fn main() {
 
 `format` builds a `String` from a format string and arguments; `print`,
 `println`, `eprint` and `eprintln` take the same arguments. The format string
-must be a literal: it is checked, and turned into code, at compile time.
+must be a literal: it is checked, and turned into code, at compile time. A
+literal first argument is always a format string, so `println("{}")` is an
+error (no argument for `{}`) and `{{` is always `{`. Any other single argument
+`x` means `"{}", x`: `println(name)` prints `name` with `Display`, and, like
+every argument, borrows it (`name` stays usable).
 
 ```xero
 let name = "Ada"

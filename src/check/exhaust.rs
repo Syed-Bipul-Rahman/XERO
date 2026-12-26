@@ -175,6 +175,26 @@ fn useful(ck: &Checker, rows: Vec<Vec<Pat>>, q: Vec<Pat>, tys: &[Ty]) -> bool {
     }
 }
 
+/// The first arm that can never match: every value it matches is matched
+/// by an earlier arm without a guard.
+pub fn unreachable_arm(ck: &Checker, ty: &Ty, arms: &[Arm]) -> Option<usize> {
+    let mut rows: Vec<Vec<Pat>> = Vec::new();
+    for (i, a) in arms.iter().enumerate() {
+        if !useful(
+            ck,
+            rows.clone(),
+            vec![a.pat.clone()],
+            std::slice::from_ref(ty),
+        ) {
+            return Some(i);
+        }
+        if a.guard.is_none() {
+            rows.push(vec![a.pat.clone()]);
+        }
+    }
+    None
+}
+
 pub fn check(ck: &Checker, ty: &Ty, arms: &[Arm], span: Span) -> Result<()> {
     let rows: Vec<Vec<Pat>> = arms
         .iter()

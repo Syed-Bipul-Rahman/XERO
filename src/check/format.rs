@@ -74,6 +74,13 @@ fn parse(fmt: &str, nargs: usize, span: Span) -> Result<Vec<Piece>> {
                         }
                     }
                 };
+                if nargs == 0 {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("the format string has `{{{inner}}}`, but no argument is given for it"),
+                    )
+                    .help("add the value after the string: `println(\"{}\", value)`, or write `{{}}` for literal braces"));
+                }
                 if arg >= nargs {
                     return err(format!(
                         "the format string refers to argument {} but there {} {nargs}",
@@ -192,18 +199,21 @@ impl FnCx<'_> {
         if !is_prelude || args.is_empty() {
             return Ok(None);
         }
-        let E::Str(lit) = &args[0].kind else {
-            if args.len() > 1 {
+        // a literal first argument is always a format string; any other
+        // single argument `x` means `"{}", x` (borrowed, like every argument)
+        let (text, fmt_args) = match &args[0].kind {
+            E::Str(lit) => {
+                let text = String::from_utf8(lit.clone()).map_err(|_| {
+                    Diagnostic::new(args[0].span, "format string is not valid UTF-8")
+                })?;
+                (text, &args[1..])
+            }
+            _ if args.len() > 1 => {
                 return Err(Diagnostic::new(args[0].span, format!("`{name}` with arguments needs a string literal first: `{name}(\"{{}} and {{}}\", a, b)`")));
             }
-            return Ok(None);
+            _ => ("{}".to_string(), &args[..1]),
         };
-        let text = String::from_utf8(lit.clone())
-            .map_err(|_| Diagnostic::new(args[0].span, "format string is not valid UTF-8"))?;
-        if args.len() == 1 && (name != "format" || (!text.contains('{') && !text.contains('}'))) {
-            return Ok(None);
-        }
-        let pieces = parse(&text, args.len() - 1, args[0].span)?;
+        let pieces = parse(&text, fmt_args.len(), args[0].span)?;
         let used: Vec<usize> = pieces
             .iter()
             .filter_map(|p| match p {
@@ -211,15 +221,15 @@ impl FnCx<'_> {
                 _ => None,
             })
             .collect();
-        for k in 0..args.len() - 1 {
+        for (k, a) in fmt_args.iter().enumerate() {
             if !used.contains(&k) {
                 return Err(Diagnostic::new(
-                    args[k + 1].span,
+                    a.span,
                     "this argument is not used by the format string",
                 ));
             }
         }
-        let block = self.format_block(&pieces, &args[1..], name, span);
+        let block = self.format_block(&pieces, fmt_args, name, span);
         self.expr(&block, None).map(Some)
     }
 
@@ -233,6 +243,55 @@ impl FnCx<'_> {
         span: Span,
     ) -> ast::Expr {
         let mk = |kind| ast::Expr { kind, span };
+        let print = |text: ast::Expr| {
+            let (fd, nl) = match name {
+                "print" => (1, false),
+                "println" => (1, true),
+                "eprint" => (2, false),
+                _ => (2, true),
+            };
+            mk(E::Call(
+                Box::new(mk(E::Name(
+                    Ident {
+                        name: "#fmt__write".into(),
+                        span,
+                    },
+                    Vec::new(),
+                ))),
+                vec![mk(E::Int(fd, None)), text, mk(E::Bool(nl))],
+            ))
+        };
+        // only text: no `String` needed to print it
+        if pieces.iter().all(|p| matches!(p, Piece::Text(_))) {
+            let text: String = pieces
+                .iter()
+                .map(|p| match p {
+                    Piece::Text(t) => t.as_str(),
+                    _ => "",
+                })
+                .collect();
+            let lit = mk(E::Str(text.into_bytes()));
+            if name == "format" {
+                return mk(E::Call(
+                    Box::new(mk(E::Field(
+                        Box::new(mk(E::Name(
+                            Ident {
+                                name: "String".into(),
+                                span,
+                            },
+                            Vec::new(),
+                        ))),
+                        Ident {
+                            name: "from".into(),
+                            span,
+                        },
+                        Vec::new(),
+                    ))),
+                    vec![lit],
+                ));
+            }
+            return print(lit);
+        }
         let id = |n: &str| Ident {
             name: n.to_string(),
             span,
@@ -255,7 +314,10 @@ impl FnCx<'_> {
             stmts.push(let_(
                 &format!("fmt#a{k}"),
                 false,
-                mk(E::Ref(false, Box::new(a.clone()))),
+                ast::Expr {
+                    kind: E::Ref(false, Box::new(a.clone())),
+                    span: a.span,
+                },
             ));
         }
         let new_string = mk(E::Call(
@@ -267,7 +329,7 @@ impl FnCx<'_> {
             match p {
                 Piece::Text(t) => stmts.push(Stmt::Expr(
                     call(
-                        "fmt__piece",
+                        "#fmt__piece",
                         vec![out_mut(), mk(E::Str(t.clone().into_bytes()))],
                     ),
                     true,
@@ -287,13 +349,13 @@ impl FnCx<'_> {
                     }
                     let write = if s.radix != 0 {
                         call(
-                            "fmt__radix",
+                            "#fmt__radix",
                             vec![a, int(s.radix as u128), mk(E::Bool(s.upper)), out_mut()],
                         )
                     } else if let Some(pr) = s.precision {
-                        call("fmt__float", vec![a, int(pr as u128), out_mut()])
+                        call("#fmt__float", vec![a, int(pr as u128), out_mut()])
                     } else {
-                        call("fmt__display", vec![a, out_mut()])
+                        call("#fmt__display", vec![a, out_mut()])
                     };
                     stmts.push(Stmt::Expr(write, true));
                     if let Some(w) = s.width {
@@ -306,7 +368,7 @@ impl FnCx<'_> {
                         };
                         stmts.push(Stmt::Expr(
                             call(
-                                "fmt__pad_auto",
+                                "#fmt__pad_auto",
                                 vec![
                                     out_mut(),
                                     var("fmt#start"),
@@ -328,7 +390,7 @@ impl FnCx<'_> {
             stmts.push(Stmt::Expr(var("fmt#out"), false));
         } else {
             let printed = mk(E::Ref(false, Box::new(var("fmt#out"))));
-            stmts.push(Stmt::Expr(call(name, vec![printed]), false));
+            stmts.push(Stmt::Expr(print(printed), false));
         }
         mk(E::Block(ast::Block { stmts, span }))
     }

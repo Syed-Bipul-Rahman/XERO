@@ -4,4 +4,4 @@ fn main() {
     println(c)
     inc()
 }
-// error: cannot use `c` because it is mutably borrowed
+// error: cannot borrow `c` because it is mutably borrowed

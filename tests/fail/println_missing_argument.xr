@@ -1,0 +1,6 @@
+// A literal first argument is always a format string: `{}` needs a value.
+fn main() {
+    println("{}")
+}
+// error: the format string has `{}`, but no argument is given for it
+// help: add the value after the string: `println("{}", value)`, or write `{{}}` for literal braces

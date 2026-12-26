@@ -135,6 +135,8 @@ pub struct ModuleDef {
     pub file: u32,
     pub scope: HashMap<String, Binding>,
     pub is_std: bool,
+    /// The modules this one imports (for extension methods).
+    pub imports: Vec<ModId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +476,7 @@ impl Checker {
                 file: pm.ast.file,
                 scope: HashMap::new(),
                 is_std: pm.is_std,
+                imports: Vec::new(),
             });
             for item in pm.ast.items {
                 self.collect_item(mid, item, &mut impl_decls, &mut imports);
@@ -795,6 +798,9 @@ impl Checker {
             self.error(Diagnostic::new(span, format!("module `{full}` not found")));
             return;
         };
+        if !self.modules[mid as usize].imports.contains(&target) {
+            self.modules[mid as usize].imports.push(target);
+        }
         if let Some(last) = imp.path.last() {
             self.record_def(last.span, Def::Module(target));
         }
@@ -863,12 +869,18 @@ impl Checker {
 
     /// Look up a name visible in module `mid`: own scope, then the prelude.
     pub fn lookup(&self, mid: ModId, name: &str) -> Option<Def> {
+        // a helper named by compiler-generated code
+        if let Some(n) = name.strip_prefix('#') {
+            let p = self.prelude?;
+            return self.modules[p as usize].scope.get(n).map(|b| b.def);
+        }
         if let Some(b) = self.modules[mid as usize].scope.get(name) {
             return Some(b.def);
         }
         if let Some(p) = self.prelude {
             if let Some(b) = self.modules[p as usize].scope.get(name) {
-                if b.vis == Vis::Pub && !b.imported {
+                let hidden = is_internal_name(name) && !self.modules[mid as usize].is_std;
+                if b.vis == Vis::Pub && !b.imported && !hidden {
                     return Some(b.def);
                 }
             }
@@ -891,7 +903,14 @@ impl Checker {
 
     /// Look up `name` inside module `target` from module `from` (respecting `pub`).
     pub fn lookup_in(&self, from: ModId, target: ModId, name: &str, span: Span) -> Result<Def> {
-        match self.modules[target as usize].scope.get(name) {
+        let hidden = Some(target) == self.prelude
+            && is_internal_name(name)
+            && !self.modules[from as usize].is_std;
+        match self.modules[target as usize]
+            .scope
+            .get(name)
+            .filter(|_| !hidden)
+        {
             Some(b) if b.vis == Vis::Pub && !b.imported || from == target => Ok(b.def),
             Some(_) => Err(Diagnostic::new(
                 span,
@@ -1452,6 +1471,25 @@ impl Checker {
         });
     }
 
+    /// Can code in module `from` use the methods of inherent impl `iid`? An
+    /// extension (an impl outside the module of the type it is for, or a
+    /// user module's impl of a built-in type) is visible only in its own
+    /// module and in the modules that import it. The standard library's
+    /// impls are visible everywhere.
+    pub fn impl_visible(&self, iid: usize, from: ModId) -> bool {
+        let im = &self.impls[iid];
+        let m = im.module;
+        if im.trait_id.is_some() || self.modules[m as usize].is_std || m == from {
+            return true;
+        }
+        if let Ty::Adt(id, _) = &im.self_ty {
+            if self.adts[*id as usize].module == m {
+                return true;
+            }
+        }
+        self.modules[from as usize].imports.contains(&m)
+    }
+
     /// Two inherent impls (in any modules) for types that overlap must not
     /// define a method of the same name: both would be `Type.name`.
     fn check_duplicate_methods(&mut self, iid: usize) {
@@ -1469,14 +1507,32 @@ impl Checker {
             let mut errs = Vec::new();
             for (name, &fid) in names {
                 if let Some(&prev) = self.impls[other].methods.get(name) {
-                    let ty = self.ty_str(&self.impls[iid].self_ty);
-                    errs.push(
+                    // reported at the one outside the standard library
+                    let std_of =
+                        |f: FnId| self.modules[self.fns[f as usize].module as usize].is_std;
+                    let (here, there) = if std_of(fid) {
+                        (prev, fid)
+                    } else {
+                        (fid, prev)
+                    };
+                    let ty = match &self.impls[iid].self_ty {
+                        Ty::Adt(id, _) => self.adts[*id as usize].name.clone(),
+                        t => self.ty_str(t),
+                    };
+                    let span = self.fns[here as usize].decl.name.span;
+                    errs.push(if std_of(there) {
                         Diagnostic::new(
-                            self.fns[fid as usize].decl.name.span,
+                            span,
+                            format!("`{ty}` already has a method `{name}`; an extension method cannot replace it"),
+                        )
+                        .help("give the method another name")
+                    } else {
+                        Diagnostic::new(
+                            span,
                             format!("duplicate definitions of method `{name}` for `{ty}`"),
                         )
-                        .note(self.fns[prev as usize].decl.name.span, "first defined here"),
-                    );
+                        .note(self.fns[there as usize].decl.name.span, "first defined here")
+                    });
                 }
             }
             for e in errs {
@@ -2097,7 +2153,10 @@ impl Checker {
             return true;
         }
         match t {
-            Ty::Ptr(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            Ty::Param(_) | Ty::Assoc(_) | Ty::Dyn(_) | Ty::Frame(_) => true,
+            // memory reached through a raw pointer matters only if it can
+            // hold a reference (a `String`'s bytes cannot)
+            Ty::Ptr(e) => self.has_refs(e) || self.mutable_behind_in(e, depth + 1, seen),
             Ty::Ref(e, _) | Ty::Array(e, _) | Ty::Slice(e) => {
                 self.mutable_behind_in(e, depth + 1, seen)
             }
@@ -2329,6 +2388,13 @@ impl Checker {
             }
         }
         Some(args)
+    }
+
+    /// A prelude helper that only compiler-generated code calls (named
+    /// `fmt__...`); user code cannot name it.
+    pub fn is_internal_fn(&self, fid: FnId) -> bool {
+        let f = &self.fns[fid as usize];
+        Some(f.module) == self.prelude && is_internal_name(&f.decl.name.name)
     }
 
     /// Why no inherent method `name` applies to `t` when one exists but its
@@ -4031,6 +4097,14 @@ fn collect_expr_tys(e: &xir::Expr, out: &mut Vec<Ty>) {
 }
 
 /// Visit direct sub-expressions of an XIR expression.
+/// Names of prelude helpers that only the standard library and
+/// compiler-generated code use (`fmt__display`, `str_eq`): user code
+/// cannot name them. Generated code names them with a leading `#`
+/// (`#fmt__display`), which no identifier can have.
+pub fn is_internal_name(name: &str) -> bool {
+    name.starts_with("fmt__") || matches!(name, "write_str" | "str_eq" | "hash_of" | "borrow_as")
+}
+
 pub fn xir_children<'e>(e: &'e xir::Expr, f: &mut dyn FnMut(&'e xir::Expr)) {
     use xir::ExprKind as K;
     fn place<'e>(p: &'e xir::Place, f: &mut dyn FnMut(&'e xir::Expr)) {

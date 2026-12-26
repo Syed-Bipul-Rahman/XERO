@@ -1,0 +1,8 @@
+// `move` on a copy type would copy: an error, so `move` always means it.
+fn main() {
+    let a = 5
+    let b = move a
+    println("{}", a + b)
+}
+// error: `a` is copied, not moved: `i32` is a copy type
+// help: remove `move`; a copy type is copied wherever it is used

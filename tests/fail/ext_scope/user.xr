@@ -1,0 +1,7 @@
+module ext_scope.user
+
+import ext_scope.squares
+
+pub fn nine() -> i32 {
+    3.squared()
+}

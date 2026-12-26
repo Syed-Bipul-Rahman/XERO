@@ -671,6 +671,10 @@ pub fn scope_completion(a: &Analysis, off: usize) -> Vec<Json> {
             if !all && (!i.public || i.imported) {
                 continue;
             }
+            // the prelude's helpers for generated code cannot be named
+            if !all && crate::check::is_internal_name(&i.name) {
+                continue;
+            }
             if seen.insert(i.name.clone()) {
                 let detail = i.def.and_then(|d| a.decl_line(d));
                 let doc = i.def.and_then(|d| a.doc_comment(d));
