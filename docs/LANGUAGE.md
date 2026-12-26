@@ -725,6 +725,10 @@ println("{:08.3} {:x}", 3.14159, 255)          // 0003.142 ff
 | `{:x}` `{:X}` `{:b}` `{:o}` | an integer in hex, upper-case hex, binary or octal |
 | `{{` `}}` | a literal brace |
 
+Floats print the shortest digits that read back as the same value, in full
+rather than with an exponent (`0.1`, `1e20` as `100000000000000000000.0`,
+`1e-7` as `0.0000001`); `{:.2}` rounds the exact value half to even.
+
 Every argument must be used, and `{}` needs the `Display` trait. Implement it
 to format your own types:
 

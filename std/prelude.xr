@@ -1611,41 +1611,12 @@ pub fn write_i64(fd: i32, value: i64) {
 }
 
 pub fn write_f64(fd: i32, value: f64) {
-    if value != value {
-        write_str(fd, "NaN")
-        return
-    }
-    let mut v = value
-    if v < 0.0 {
-        write_str(fd, "-")
-        v = -v
-    }
-    if v > 18446744073709551615.0 {
-        write_str(fd, "inf")
-        return
-    }
-    // six decimal places, rounded
-    let scaled = v * 1000000.0 + 0.5
-    let whole = (scaled / 1000000.0) as u64
-    let mut frac = (scaled - (whole as f64) * 1000000.0) as u64
-    if frac >= 1000000 {
-        frac = 999999
-    }
-    write_u64(fd, whole)
-    write_str(fd, ".")
-    let mut digits = [0u8; 6]
-    let mut i: usize = 6
-    while i > 0 {
-        i -= 1
-        digits[i] = '0' + (frac % 10) as u8
-        frac /= 10
-    }
-    // trim trailing zeros, keep at least one digit
-    let mut n: usize = 6
-    while n > 1 && digits[n - 1] == '0' {
-        n -= 1
-    }
-    unsafe { write_str(fd, str_from_raw(&digits as *u8, n)) }
+    write_float(fd, value, false)
+}
+
+fn write_float(fd: i32, value: f64, single: bool) {
+    let t = flt_text(value, single, -1)
+    unsafe { write_str(fd, str_from_raw(&t.buf as *u8, t.len)) }
 }
 
 impl Print for str {
@@ -1730,7 +1701,7 @@ impl Print for f64 {
 }
 
 impl Print for f32 {
-    fn write_to(&self, fd: i32) { write_f64(fd, *self as f64) }
+    fn write_to(&self, fd: i32) { write_float(fd, *self as f64, true) }
 }
 
 impl<T: Print> Print for Option<T> {
@@ -2638,7 +2609,7 @@ impl Display for u32 { fn fmt(&self, out: &mut String) { push_uint(out, *self as
 impl Display for u64 { fn fmt(&self, out: &mut String) { push_uint(out, *self, 10, false) }; fn right_aligned(&self) -> bool { true } }
 impl Display for usize { fn fmt(&self, out: &mut String) { push_uint(out, *self as u64, 10, false) }; fn right_aligned(&self) -> bool { true } }
 impl Display for f64 { fn fmt(&self, out: &mut String) { push_float(out, *self, -1) }; fn right_aligned(&self) -> bool { true } }
-impl Display for f32 { fn fmt(&self, out: &mut String) { push_float(out, *self as f64, -1) }; fn right_aligned(&self) -> bool { true } }
+impl Display for f32 { fn fmt(&self, out: &mut String) { push_float32(out, *self) }; fn right_aligned(&self) -> bool { true } }
 
 impl<T: Display> Display for Option<T> {
     fn fmt(&self, out: &mut String) {
@@ -2674,57 +2645,470 @@ fn push_uint(out: &mut String, value: u64, radix: u64, upper: bool) {
     }
 }
 
-/// `value` with `prec` decimal places, or (`prec < 0`) up to six, trailing
-/// zeros trimmed.
+/// `value` with `prec` decimal places, or (`prec < 0`) the shortest digits
+/// that read back as the same value.
 fn push_float(out: &mut String, value: f64, prec: i32) {
-    if value != value {
-        out.push_str("NaN")
-        return
+    push_flt_text(out, &flt_text(value, false, prec))
+}
+
+/// An `f32`: the shortest digits that read back as the same `f32`.
+fn push_float32(out: &mut String, value: f32) {
+    push_flt_text(out, &flt_text(value as f64, true, -1))
+}
+
+fn push_flt_text(out: &mut String, t: &FltText) {
+    let mut i: usize = 0
+    while i < t.len {
+        out.push_byte(t.buf[i])
+        i += 1
     }
-    let mut v = value
-    if v < 0.0 {
-        out.push_byte('-')
-        v = -v
+    let mut z: usize = 0
+    while z < t.zeros {
+        out.push_byte('0')
+        z += 1
     }
-    if v > 18446744073709551615.0 {
-        out.push_str("inf")
-        return
+}
+
+// Exact decimal conversion of floats, shared by `print` and `format`. The
+// value is a fraction r / s of big integers (Steele & White's free-format
+// algorithm, "Dragon4"): the shortest digits that read back as the same
+// value, or a fixed number of digits after the point, rounded half to even.
+
+/// An unsigned big integer, 32 bits per limb (enough for any `f64` scaled
+/// by a power of ten).
+struct FltBig {
+    d: [u64; 40]
+    n: usize
+}
+
+impl FltBig {
+    fn of(v: u64) -> FltBig {
+        let mut b = FltBig { d: [0u64; 40], n: 0 }
+        let mut x = v
+        while x > 0 {
+            b.d[b.n] = x & 4294967295
+            b.n += 1
+            x = x >> 32
+        }
+        b
     }
-    let places: i32 = if prec < 0 { 6 } else if prec > 15 { 15 } else { prec }
-    let mut scale: f64 = 1.0
-    let mut k = 0
-    while k < places {
-        scale = scale * 10.0
-        k += 1
-    }
-    let scaled = v * scale + 0.5
-    let whole = (scaled / scale) as u64
-    let mut frac = (scaled - (whole as f64) * scale) as u64
-    if frac as f64 >= scale {
-        frac = scale as u64 - 1
-    }
-    push_uint(out, whole, 10, false)
-    if places == 0 {
-        return
-    }
-    let mut digits = [0u8; 15]
-    let mut i = places as usize
-    while i > 0 {
-        i -= 1
-        digits[i] = '0' + (frac % 10) as u8
-        frac /= 10
-    }
-    let mut n = places as usize
-    if prec < 0 {
-        while n > 1 && digits[n - 1] == '0' {
-            n -= 1
+
+    fn mul_small(&mut self, m: u64) {
+        let mut carry: u64 = 0
+        let mut i: usize = 0
+        while i < self.n {
+            let t = self.d[i] * m + carry
+            self.d[i] = t & 4294967295
+            carry = t >> 32
+            i += 1
+        }
+        while carry > 0 {
+            self.d[self.n] = carry & 4294967295
+            self.n += 1
+            carry = carry >> 32
         }
     }
-    out.push_byte('.')
-    let mut j: usize = 0
-    while j < n {
-        out.push_byte(digits[j])
-        j += 1
+
+    fn mul_pow10(&mut self, k: i32) {
+        let mut k = k
+        while k >= 9 {
+            self.mul_small(1000000000)
+            k -= 9
+        }
+        while k > 0 {
+            self.mul_small(10)
+            k -= 1
+        }
+    }
+
+    fn shl(&mut self, bits: i32) {
+        let mut b = bits
+        while b >= 16 {
+            self.mul_small(65536)
+            b -= 16
+        }
+        while b > 0 {
+            self.mul_small(2)
+            b -= 1
+        }
+    }
+
+    fn add(&self, o: &FltBig) -> FltBig {
+        let mut r = FltBig { d: [0u64; 40], n: 0 }
+        let n = if self.n > o.n { self.n } else { o.n }
+        let mut carry: u64 = 0
+        let mut i: usize = 0
+        while i < n {
+            let a = if i < self.n { self.d[i] } else { 0 }
+            let b = if i < o.n { o.d[i] } else { 0 }
+            let t = a + b + carry
+            r.d[i] = t & 4294967295
+            carry = t >> 32
+            i += 1
+        }
+        r.n = n
+        if carry > 0 {
+            r.d[n] = carry
+            r.n = n + 1
+        }
+        r
+    }
+
+    fn cmp(&self, o: &FltBig) -> i32 {
+        if self.n != o.n {
+            return if self.n > o.n { 1 } else { -1 }
+        }
+        let mut i = self.n
+        while i > 0 {
+            i -= 1
+            if self.d[i] != o.d[i] {
+                return if self.d[i] > o.d[i] { 1 } else { -1 }
+            }
+        }
+        0
+    }
+
+    /// `self -= o`, for `self >= o`.
+    fn sub(&mut self, o: &FltBig) {
+        let mut brw: u64 = 0
+        let mut i: usize = 0
+        while i < self.n {
+            let mut b = brw
+            if i < o.n {
+                b += o.d[i]
+            }
+            if self.d[i] >= b {
+                self.d[i] = self.d[i] - b
+                brw = 0
+            } else {
+                self.d[i] = self.d[i] + 4294967296 - b
+                brw = 1
+            }
+            i += 1
+        }
+        while self.n > 0 && self.d[self.n - 1] == 0 {
+            self.n -= 1
+        }
+    }
+
+    /// The quotient of `self / s` (a single digit here); `self` becomes the
+    /// remainder.
+    fn div_digit(&mut self, s: &FltBig) -> u8 {
+        let mut q: u8 = 0
+        while self.cmp(s) >= 0 {
+            self.sub(s)
+            q += 1
+        }
+        q
+    }
+
+    /// `self /= m`, returning the remainder.
+    fn div_small(&mut self, m: u64) -> u64 {
+        let mut rem: u64 = 0
+        let mut i = self.n
+        while i > 0 {
+            i -= 1
+            let cur = (rem << 32) | self.d[i]
+            self.d[i] = cur / m
+            rem = cur % m
+        }
+        while self.n > 0 && self.d[self.n - 1] == 0 {
+            self.n -= 1
+        }
+        rem
+    }
+}
+
+/// The digits of a float, written into a buffer: `len` bytes, then `zeros`
+/// more `0`s (digits past the buffer, which are always zeros).
+struct FltText {
+    buf: [u8; 1500]
+    len: usize
+    zeros: usize
+}
+
+impl FltText {
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b
+        self.len += 1
+    }
+
+    fn push_str(&mut self, s: &str) {
+        for b in s.as_bytes() {
+            self.push(*b)
+        }
+    }
+}
+
+/// `value` (an `f32` when `single`) as text: the shortest digits that read
+/// back as the same value (`prec < 0`), or `prec` digits after the point.
+fn flt_text(value: f64, single: bool, prec: i32) -> FltText {
+    let mut t = FltText { buf: [0u8; 1500], len: 0, zeros: 0 }
+    if value != value {
+        t.push_str("NaN")
+        return t
+    }
+    // sign, mantissa and exponent: value = f * 2^e
+    let mut neg = false
+    let mut f: u64 = 0
+    let mut e: i32 = 0
+    let mut hidden: u64 = 0
+    let mut min_e: i32 = 0
+    let mut inf = false
+    if single {
+        let x = value as f32
+        let bits = unsafe { *(&x as *f32 as *u32) }
+        neg = bits >> 31 != 0
+        let ex = ((bits >> 23) & 255) as i32
+        let fr = (bits & 8388607) as u64
+        hidden = 8388608
+        min_e = -149
+        inf = ex == 255
+        if ex == 0 {
+            f = fr
+            e = -149
+        } else {
+            f = fr | hidden
+            e = ex - 150
+        }
+    } else {
+        let bits = unsafe { *(&value as *f64 as *u64) }
+        neg = bits >> 63 != 0
+        let ex = ((bits >> 52) & 2047) as i32
+        let fr = bits & 4503599627370495
+        hidden = 4503599627370496
+        min_e = -1074
+        inf = ex == 2047
+        if ex == 0 {
+            f = fr
+            e = -1074
+        } else {
+            f = fr | hidden
+            e = ex - 1075
+        }
+    }
+    if neg {
+        t.push('-')
+    }
+    if inf {
+        t.push_str("inf")
+        return t
+    }
+    if prec >= 0 {
+        flt_fixed(&mut t, f, e, prec)
+    } else if f == 0 {
+        t.push_str("0.0")
+    } else {
+        flt_shortest(&mut t, f, e, hidden, min_e)
+    }
+    t
+}
+
+fn flt_shortest(t: &mut FltText, f: u64, e: i32, hidden: u64, min_e: i32) {
+    // r / s is the value, mp / s and mm / s the distances to the halfway
+    // points to its neighbors (the gap below is half as wide at a power of 2)
+    let even = f % 2 == 0
+    let unequal = f == hidden && e > min_e
+    let mut r = FltBig.of(f)
+    let mut s = FltBig.of(1)
+    let mut mp = FltBig.of(1)
+    let mut mm = FltBig.of(1)
+    if e >= 0 {
+        if unequal {
+            r.shl(e + 2)
+            s = FltBig.of(4)
+            mp.shl(e + 1)
+            mm.shl(e)
+        } else {
+            r.shl(e + 1)
+            s = FltBig.of(2)
+            mp.shl(e)
+            mm.shl(e)
+        }
+    } else if unequal {
+        r.shl(2)
+        s.shl(2 - e)
+        mp = FltBig.of(2)
+    } else {
+        r.shl(1)
+        s.shl(1 - e)
+    }
+    // k: the position of the decimal point; estimated from the bit length
+    // (at most one too small), then corrected
+    let mut len = 0
+    let mut x = f
+    while x > 0 {
+        len += 1
+        x = x >> 1
+    }
+    let est = ((e + len - 1) as f64) * 0.30102999566398114 - 0.0000000001
+    let mut k = est as i32
+    if (k as f64) < est {
+        k += 1
+    }
+    if k >= 0 {
+        s.mul_pow10(k)
+    } else {
+        r.mul_pow10(-k)
+        mp.mul_pow10(-k)
+        mm.mul_pow10(-k)
+    }
+    let c = r.add(&mp).cmp(&s)
+    if c > 0 || (c == 0 && even) {
+        k += 1
+        s.mul_small(10)
+    }
+    // digits until the rest is within the rounding interval
+    let mut digits = [0u8; 20]
+    let mut n: usize = 0
+    loop {
+        r.mul_small(10)
+        mp.mul_small(10)
+        mm.mul_small(10)
+        let mut d = r.div_digit(&s)
+        let cl = r.cmp(&mm)
+        let low = cl < 0 || (cl == 0 && even)
+        let ch = r.add(&mp).cmp(&s)
+        let high = ch > 0 || (ch == 0 && even)
+        if low && high {
+            // both neighbors' digits read back: the nearer one, ties to even
+            let c2 = r.add(&r).cmp(&s)
+            if c2 > 0 || (c2 == 0 && d % 2 == 1) {
+                d += 1
+            }
+        } else if high {
+            d += 1
+        }
+        digits[n] = '0' + d
+        n += 1
+        if low || high || n == 20 {
+            break
+        }
+    }
+    // 0.d1d2...dn * 10^k, without an exponent
+    if k <= 0 {
+        t.push_str("0.")
+        let mut z = 0
+        while z < -k {
+            t.push('0')
+            z += 1
+        }
+        let mut i: usize = 0
+        while i < n {
+            t.push(digits[i])
+            i += 1
+        }
+    } else if k as usize >= n {
+        let mut i: usize = 0
+        while i < n {
+            t.push(digits[i])
+            i += 1
+        }
+        let mut z = n
+        while z < k as usize {
+            t.push('0')
+            z += 1
+        }
+        t.push_str(".0")
+    } else {
+        let mut i: usize = 0
+        while i < n {
+            if i == k as usize {
+                t.push('.')
+            }
+            t.push(digits[i])
+            i += 1
+        }
+    }
+}
+
+fn flt_fixed(t: &mut FltText, f: u64, e: i32, prec: i32) {
+    let start = t.len
+    // the integer part, and the fraction r / s
+    let mut r = FltBig.of(0)
+    let mut s = FltBig.of(1)
+    let mut whole = FltBig.of(f)
+    if e >= 0 {
+        whole.shl(e)
+    } else {
+        s.shl(-e)
+        if e > -64 {
+            whole = FltBig.of(f >> (-e) as u64)
+            r = FltBig.of(f & ((1u64 << (-e) as u64) - 1))
+        } else {
+            whole = FltBig.of(0)
+            r = FltBig.of(f)
+        }
+    }
+    // integer digits, nine at a time from the right
+    let mut rev = [0u8; 320]
+    let mut nr: usize = 0
+    if whole.n == 0 {
+        rev[0] = '0'
+        nr = 1
+    }
+    while whole.n > 0 {
+        let mut chunk = whole.div_small(1000000000)
+        let mut j = 0
+        while j < 9 && (whole.n > 0 || chunk > 0) {
+            rev[nr] = '0' + (chunk % 10) as u8
+            nr += 1
+            chunk /= 10
+            j += 1
+        }
+    }
+    while nr > 0 {
+        nr -= 1
+        t.push(rev[nr])
+    }
+    // fraction digits; past the buffer they are all zeros (an `f64` has at
+    // most 1074 of them)
+    let mut places = prec as usize
+    if places > 1100 {
+        t.zeros = places - 1100
+        places = 1100
+    }
+    if places > 0 {
+        t.push('.')
+    }
+    let mut i: usize = 0
+    while i < places {
+        r.mul_small(10)
+        t.push('0' + r.div_digit(&s))
+        i += 1
+    }
+    // round half to even on what is left
+    if r.n == 0 {
+        return
+    }
+    let c = r.add(&r).cmp(&s)
+    let last = t.buf[t.len - 1]
+    if c < 0 || (c == 0 && (last - '0') % 2 == 0) {
+        return
+    }
+    let mut j = t.len
+    loop {
+        if j == start {
+            // all nines: one more digit in front
+            let mut m = t.len
+            while m > start {
+                t.buf[m] = t.buf[m - 1]
+                m -= 1
+            }
+            t.buf[start] = '1'
+            t.len += 1
+            return
+        }
+        j -= 1
+        if t.buf[j] == '.' {
+            continue
+        }
+        if t.buf[j] == '9' {
+            t.buf[j] = '0'
+        } else {
+            t.buf[j] += 1
+            return
+        }
     }
 }
 
