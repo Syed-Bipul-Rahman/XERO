@@ -3,6 +3,7 @@
 
 import std.net.{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, Ipv4Addr, SocketAddr, TcpListener, TcpStream}
 import std.sync.{AtomicBool}
+import std.os
 import std.task
 import std.task.{Executor}
 import std.time
@@ -25,15 +26,17 @@ impl<F: Future> Future for Watched<F> {
     }
 }
 
-async fn send_all(s: &mut AsyncTcpStream, data: &[u8], waited: &AtomicBool) -> usize {
+async fn send_all(s: &mut AsyncTcpStream, data: &[u8], waited: &AtomicBool, done: &AtomicBool) -> usize {
     Watched { f: s.write_all(data), waited: waited }.await.unwrap()
     s.shutdown_write().unwrap()
+    done.store(true)
     data.len()
 }
 
-async fn receive_all(s: &mut AsyncTcpStream, waited: &AtomicBool) -> Vec<u8> {
+async fn receive_all(s: &mut AsyncTcpStream, waited: &AtomicBool, done: &AtomicBool) -> Vec<u8> {
     // read nothing until the writer has filled the buffers and had to wait
-    while !waited.load() {
+    // (or is finished: Windows may take all of it into the kernel at once)
+    while !waited.load() && !done.load() {
         time.sleep_async(Duration.from_millis(1)).await
     }
     s.read_to_end().await.unwrap()
@@ -80,10 +83,12 @@ fn main() {
         data.push((i % 251) as u8)
     }
     let waited = AtomicBool.new(false)
-    let (sent, got) = task.block_on(task.join(send_all(&mut client, data.as_slice(), &waited), receive_all(&mut server, &waited)))
+    let done = AtomicBool.new(false)
+    let (sent, got) = task.block_on(task.join(send_all(&mut client, data.as_slice(), &waited, &done), receive_all(&mut server, &waited, &done)))
     println(sent)
     println(got.len())
-    println(waited.load())
+    // writing had to wait for the reader (Windows may buffer it all instead)
+    println(waited.load() || os.NAME == "windows")
     let mut same = got.len() == data.len()
     let mut i: usize = 0
     while same && i < got.len() {
