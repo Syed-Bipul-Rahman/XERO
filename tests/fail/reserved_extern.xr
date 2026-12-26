@@ -1,0 +1,5 @@
+extern fn puts(s: *u8) -> i32
+
+fn main() {}
+// error: `extern` is reserved for a future version of Xero
+// error: declare a C function as `unsafe fn name(...)` without a body

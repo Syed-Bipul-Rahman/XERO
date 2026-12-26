@@ -10,7 +10,6 @@ pub enum Kw {
     Import,
     Export,
     Pub,
-    Private,
     Let,
     Mut,
     Const,
@@ -32,8 +31,6 @@ pub enum Kw {
     Type,
     Where,
     Extends,
-    Own,
-    Borrow,
     Move,
     Copy,
     Drop,
@@ -51,6 +48,12 @@ pub enum Kw {
     Is,
     SelfValue,
     SelfType,
+    Dyn,
+    // reserved for later: not used by the grammar
+    Extern,
+    Yield,
+    Macro,
+    Union,
 }
 
 pub const KEYWORDS: &[(&str, Kw)] = &[
@@ -58,7 +61,6 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("import", Kw::Import),
     ("export", Kw::Export),
     ("pub", Kw::Pub),
-    ("private", Kw::Private),
     ("let", Kw::Let),
     ("mut", Kw::Mut),
     ("const", Kw::Const),
@@ -80,8 +82,6 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("type", Kw::Type),
     ("where", Kw::Where),
     ("extends", Kw::Extends),
-    ("own", Kw::Own),
-    ("borrow", Kw::Borrow),
     ("move", Kw::Move),
     ("copy", Kw::Copy),
     ("drop", Kw::Drop),
@@ -99,7 +99,17 @@ pub const KEYWORDS: &[(&str, Kw)] = &[
     ("is", Kw::Is),
     ("self", Kw::SelfValue),
     ("Self", Kw::SelfType),
+    ("dyn", Kw::Dyn),
+    ("extern", Kw::Extern),
+    ("yield", Kw::Yield),
+    ("macro", Kw::Macro),
+    ("union", Kw::Union),
 ];
+
+/// Keywords reserved for later features: an error wherever they appear.
+pub fn is_reserved(kw: Kw) -> bool {
+    matches!(kw, Kw::Extern | Kw::Yield | Kw::Macro | Kw::Union)
+}
 
 pub fn kw_name(kw: Kw) -> &'static str {
     KEYWORDS

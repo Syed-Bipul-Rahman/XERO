@@ -25,19 +25,20 @@ that are reserved but not implemented yet are marked **(reserved)**.
 
 | Group | Keywords |
 |---|---|
-| Modules | `module` `import` `export` `pub` `private` |
+| Modules | `module` `import` `export` `pub` |
 | Bindings | `let` `mut` `const` `static` |
 | Functions | `fn` `return` |
 | Control flow | `if` `else` `match` `for` `while` `loop` `break` `continue` |
-| Types | `struct` `enum` `trait` `impl` `type` `where` `extends` |
-| Ownership | `own` (reserved) `borrow` `move` `copy` `drop` `unsafe` |
+| Types | `struct` `enum` `trait` `impl` `type` `where` `extends` `dyn` |
+| Ownership | `move` `copy` `drop` `unsafe` |
 | Concurrency | `spawn` `async` `await` (postfix: `future.await`) |
 | Errors | `try` `catch` `throw` |
 | Literals | `true` `false` |
 | Misc | `as` `in` `is` `self` `Self` |
+| Reserved | `extern` `yield` `macro` `union` (for future versions; not usable as names) |
 
-Xero deliberately has no `class`, `new`, `null`, `extends` for classes,
-`implements`, `go` or `chan`. `struct`, `trait` and `impl` cover composition.
+Xero deliberately has no `class`, `new`, `null`, `implements`, `go` or
+`chan` (`extends` is only for supertraits: `trait Solid extends Shape`). `struct`, `trait` and `impl` cover composition.
 Concurrency is `spawn { ... }` plus library types such as `Channel<T>` and `Mutex<T>` (section 11),
 and `async fn`, `async { ... }` and `.await` (section 12).
 
@@ -66,8 +67,8 @@ type Pair<T> = (T, T)                         // type alias
 
 Each file is a module. `import a.b` loads `a/b.xr` relative to the directory of
 the root file, and `import std.x` loads a module of the standard library. Items
-are private by default. `pub` exports them, and `private` states the default
-explicitly. Struct fields are private to their module unless they are marked `pub`.
+are private by default, and `pub` exports them. Struct fields are private to
+their module unless they are marked `pub`.
 
 The **prelude** is imported everywhere. It provides `Option`, `Some`, `None`,
 `Result`, `Ok`, `Err`, `Print`, `print`, `println`, `eprint`, `eprintln`,
@@ -184,8 +185,8 @@ Xero's safety model checks everything at compile time and adds nothing at run ti
 2. **Values are destroyed deterministically.** When the owner goes out of scope,
    the value's `drop` block runs, and then its fields are dropped. Locals are
    dropped in reverse declaration order.
-3. **Borrowing**: `&x` (or `borrow x`) creates a shared reference and `&mut x`
-   (or `borrow mut x`) creates an exclusive one. While a `&mut` borrow is live,
+3. **Borrowing**: `&x` creates a shared reference and `&mut x` creates an
+   exclusive one. While a `&mut` borrow is live,
    nothing else may use the value. While a `&` borrow is live, the value may not
    be mutated or moved. A borrow lasts until the last use of the reference.
 4. **No dangling references.** A reference can't outlive its referent. A
